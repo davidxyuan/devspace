@@ -215,31 +215,70 @@ switch ($Mode) {
     $hashFunction = $coreAst.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-WatchdogFileSha256'}, $true)
     . ([scriptblock]::Create($hashFunction.Extent.Text))
     function Write-WatchdogAtomicJson { param($Path,$Value) $global:RuntimeRollbackFixture.events.Add('write-record'); [IO.File]::WriteAllText($Path, ($Value | ConvertTo-Json -Depth 10)) }
+    $copyDefinition = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Copy-UpdateFile'}, $true)
+    . ([scriptblock]::Create($copyDefinition.Extent.Text))
+    $copyFile = (Get-Command Copy-UpdateFile -CommandType Function).ScriptBlock
     function Copy-UpdateFile {
-        param($Source,$Destination)
+        param($Source,$Destination,$ExpectedHash,[switch]$CreateNew)
         if ($global:RuntimeRollbackFixture.running) { throw 'attempted overwrite while fixture role was running' }
         $global:RuntimeRollbackFixture.events.Add($(if ($Source -like '*backup*') {'restore'} else {'copy-new'}))
-        [IO.File]::Copy($Source,$Destination,$true)
+        & $copyFile $Source $Destination $ExpectedHash -CreateNew:$CreateNew
         if ($global:RuntimeRollbackFixture.copyFails -and $Source -notlike '*backup*') { throw 'fixture copy failed after replacing its destination' }
     }
-    foreach ($scenario in @('healthy','readiness-failure','partial-start-failure','copy-failure','stop-failure','check-failure','rollback-readiness-failure')) {
+    foreach ($scenario in @('healthy','readiness-failure','partial-start-failure','copy-failure','stop-failure','check-failure','rollback-readiness-failure','corrupt-record-backup','corrupt-later-backup','changed-source','addition-rollback','addition-conflict','existing-file-conflict','receipt-conflict')) {
         $global:RuntimeRollbackFixture = @{events=[Collections.Generic.List[string]]::new(); running=$false; ready=$scenario -eq 'healthy'; startFails=$scenario -eq 'partial-start-failure'; copyFails=$scenario -eq 'copy-failure'; stopFails=$scenario -eq 'stop-failure'; checkFails=$scenario -eq 'check-failure'}
         $configPath = Join-Path $InstallDir 'fixture.json'; $config=@{}; $record=@{}; $recordPath=Join-Path $InstallDir 'record.json'
-        $payloadFiles=@('payload.ps1'); $changes=@([pscustomobject]@{name='payload.ps1'})
+        $payloadFiles=@('payload.ps1')
         $installedMap=@{'payload.ps1'=@{sha256='old'}}; $supervisorSpec=@{name='fixture-supervisor'}
         $backupDir=Join-Path $fixtureRoot 'backup'
         [void][IO.Directory]::CreateDirectory($backupDir)
         foreach ($directory in @($InstallDir,$backupDir)) { [IO.File]::WriteAllText((Join-Path $directory 'payload.ps1'),'old payload'); [IO.File]::WriteAllText((Join-Path $directory 'record.json'),'old record') }
         [IO.File]::WriteAllText((Join-Path $SourceDir 'payload.ps1'),'new payload')
+        $changes=@([pscustomobject]@{name='payload.ps1';targetExisted=$true;targetHash=(Get-WatchdogFileSha256 (Join-Path $InstallDir 'payload.ps1'));sourceHash=(Get-WatchdogFileSha256 (Join-Path $SourceDir 'payload.ps1'))})
+        if ($scenario -eq 'changed-source') { [IO.File]::WriteAllText((Join-Path $SourceDir 'payload.ps1'),'changed after planning') }
         $payloadBackup=Join-Path $backupDir 'payload.ps1'
-        $backupFiles=@(@{name='payload.ps1';existed=$true;path=$payloadBackup;sha256=(Get-WatchdogFileSha256 $payloadBackup)})
+        $backupFiles=@(@{name='payload.ps1';existed=$true;path=$payloadBackup;sha256=(Get-WatchdogFileSha256 $payloadBackup);sourceSha256=$changes[0].sourceHash})
+        if ($scenario -in @('addition-rollback','addition-conflict')) {
+            $extra=Join-Path $InstallDir 'added.ps1'
+            $newFile=Join-Path $SourceDir 'added.ps1'
+            [IO.File]::WriteAllText($newFile,'candidate addition')
+            $changes += [pscustomobject]@{name='added.ps1';targetExisted=$false;sourceHash=(Get-WatchdogFileSha256 $newFile)}
+            $backupFiles += @{name='added.ps1';existed=$false}
+            if ($scenario -eq 'addition-conflict') { [IO.File]::WriteAllText($extra,'user addition') }
+        }
         $recordBackup=Join-Path $backupDir 'record.json'; $recordBackupHash=Get-WatchdogFileSha256 $recordBackup; $supervisorActionChanged=$false
+        if ($scenario -eq 'existing-file-conflict') { [IO.File]::WriteAllText((Join-Path $InstallDir 'payload.ps1'),'user edit') }
+        if ($scenario -eq 'receipt-conflict') { [IO.File]::WriteAllText($recordPath,'user receipt') }
+        if ($scenario -eq 'corrupt-record-backup') { [IO.File]::WriteAllText($recordBackup,'damaged receipt') }
+        if ($scenario -eq 'corrupt-later-backup') {
+            $later = Join-Path $backupDir 'second.ps1'
+            [IO.File]::WriteAllText($later,'original')
+            $backupFiles += @{name='second.ps1';existed=$true;path=$later;sha256=(Get-WatchdogFileSha256 $later)}
+            [IO.File]::WriteAllText($later,'damaged')
+        }
         $lease='fixture-lease'; $rolesStopped=$false; $failureMessage=''
         try { . $transactionBlock } catch { $failureMessage=$_.Exception.Message }
         $events=$global:RuntimeRollbackFixture.events
         if ($scenario -eq 'healthy') {
             if ($failureMessage -or $events.Contains('restore')) { throw "Healthy update failed: $failureMessage" }
             if ([IO.File]::ReadAllText((Join-Path $InstallDir 'payload.ps1')) -ne 'new payload') { throw 'Successful update did not copy its payload.' }
+        } elseif ($scenario -eq 'existing-file-conflict') {
+            if ($failureMessage -notlike '*Rollback also needs attention*' -or [IO.File]::ReadAllText((Join-Path $InstallDir 'payload.ps1')) -cne 'user edit') {
+                throw 'An existing file edited after backup was overwritten.'
+            }
+        } elseif ($scenario -eq 'receipt-conflict') {
+            if ($failureMessage -notlike '*Rollback also needs attention*' -or [IO.File]::ReadAllText($recordPath) -cne 'user receipt') {
+                throw 'An install receipt edited after backup was overwritten.'
+            }
+        } elseif ($scenario -eq 'addition-conflict') {
+            if ($failureMessage -notlike '*Rollback also needs attention*' -or [IO.File]::ReadAllText($extra) -cne 'user addition') {
+                throw 'A file created after planning was overwritten or removed.'
+            }
+        } elseif ($scenario -in @('corrupt-record-backup','corrupt-later-backup')) {
+            if ($failureMessage -notlike '*backup hash mismatch*' -or $events.Contains('restore') -or
+                [IO.File]::ReadAllText((Join-Path $InstallDir 'payload.ps1')) -ne 'new payload') {
+                throw "Invalid rollback input changed a destination or went unreported: $scenario"
+            }
         } elseif ($scenario -in @('stop-failure','check-failure')) {
             if ($failureMessage -notlike '*Rollback also needs attention*' -or $events.Contains('restore')) { throw 'Unconfirmed shutdown must preserve the files.' }
         } elseif ($scenario -eq 'rollback-readiness-failure') {
@@ -249,6 +288,8 @@ switch ($Mode) {
                 throw "Rollback reported recovery without confirming the restored installation was ready: $failureMessage"
             }
         } else {
+            if ($scenario -eq 'addition-rollback' -and [IO.File]::Exists($extra)) { throw 'Rollback retained the verified candidate addition.' }
+            if ($scenario -eq 'changed-source' -and $failureMessage -notlike '*Staged file hash mismatch*') { throw 'Changed source was accepted.' }
             if ($failureMessage -notlike '*payload was restored*' -or -not $events.Contains('restore')) { throw "$scenario did not safely restore: $failureMessage" }
             $firstRestore=$events.IndexOf('restore')
             if ($events[$firstRestore-1] -ne 'CheckStopped') { throw "$scenario restored without stopped-role proof." }
