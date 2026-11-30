@@ -82,6 +82,10 @@ jobs:
           if ($manifest.head -ne "$env:GITHUB_SHA") { throw "ZIP HEAD $($manifest.head) does not match workflow SHA $env:GITHUB_SHA" }
           if ([bool]$manifest.dirty) { throw "ZIP manifest reports a dirty source tree." }
           if ($manifest.fingerprint -ne "$env:ZIP_FINGERPRINT") { throw "ZIP fingerprint changed after build." }
+          $paths = @($manifest.files | ForEach-Object { $_.path })
+          for ($i = 1; $i -lt $paths.Count; $i++) {
+            if ([StringComparer]::Ordinal.Compare($paths[$i-1], $paths[$i]) -ge 0) { throw "ZIP paths must be unique and in ordinal order." }
+          }
 
       - name: Upload verified candidate ZIP
         if: success()

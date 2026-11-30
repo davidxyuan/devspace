@@ -20,8 +20,13 @@ try {
     if($LASTEXITCODE -ne 0){throw 'Package extraction failed.'}
     $payload=Join-Path $stage 'package'
     Copy-Item -LiteralPath (Join-Path $packageRoot 'package-lock.json') -Destination $payload
-    $files=@(Get-ChildItem -LiteralPath $payload -File -Recurse | Sort-Object FullName | ForEach-Object {
-        @{path=$_.FullName.Substring($payload.Length+1).Replace('\','/');sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}
+    [string[]]$relativePaths = @(Get-ChildItem -LiteralPath $payload -File -Recurse | ForEach-Object {
+        $_.FullName.Substring($payload.Length + 1).Replace('\', '/')
+    })
+    [Array]::Sort($relativePaths, [StringComparer]::Ordinal)
+    $files = @(foreach ($relativePath in $relativePaths) {
+        $hash = Get-FileHash -LiteralPath (Join-Path $payload $relativePath) -Algorithm SHA256
+        @{path=$relativePath;sha256=$hash.Hash.ToLowerInvariant()}
     })
     $canonical=($files | ForEach-Object {$_.path+':'+$_.sha256}) -join "`n"
     $sha=[Security.Cryptography.SHA256]::Create()
