@@ -24,6 +24,17 @@ const sourceDir = path.join(root, "source");
 fs.mkdirSync(installDir, { recursive: true });
 fs.mkdirSync(sourceDir, { recursive: true });
 try {
+  if (process.platform === "win32") {
+    const { spawnSync } = require("node:child_process");
+    const shell = path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const script = path.join(__dirname, "update-installed-watchdog-runtime.ps1");
+    const preview = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-File", script, "-InstallDir", installDir],
+      { cwd: root, encoding: "utf8", windowsHide: true });
+    assert.ifError(preview.error);
+    assert.equal(preview.status, 1);
+    assert.match(preview.stderr.replace(/\s+/g, ""), /requiresanexistingverifiedWatchdogTrayinstallation/,
+      "without -SourceDir the updater must load the packaged scripts before checking the empty installation");
+  }
   for (const name of [...PAYLOAD_FILES, ...BACKEND_FILES]) {
     const text = `fixture ${name}\r\nline two\r\n`;
     fs.writeFileSync(path.join(installDir, name), text, "utf8");

@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$InstallDir = "$env:USERPROFILE\.devspace",
-    [string]$SourceDir = $PSScriptRoot,
+    [string]$SourceDir,
     [string]$ExpectedMachineSlug = "",
     [int]$StartupTimeoutSeconds = 30,
     [switch]$AllowHermesBusyTransport,
@@ -9,6 +9,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $PSBoundParameters.ContainsKey('SourceDir')) { $SourceDir = $PSScriptRoot }
 $InstallDir = [IO.Path]::GetFullPath($InstallDir)
 $SourceDir = [IO.Path]::GetFullPath($SourceDir)
 if ($StartupTimeoutSeconds -lt 10 -or $StartupTimeoutSeconds -gt 60) { throw 'StartupTimeoutSeconds must be from 10 through 60.' }
