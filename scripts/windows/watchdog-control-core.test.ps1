@@ -424,13 +424,30 @@ try {
     Assert-Equal "OpenCodex tray detected" $presentTools.openCodex.trayRunning $true
     Assert-Equal "running OpenCodex tray needs no repair" $presentTools.openCodex.repairTrayAvailable $false
 
+    # Existing installations may have been saved with a BOM by Windows PowerShell.
+    [IO.File]::WriteAllText($configPath, [IO.File]::ReadAllText($configPath), [Text.UTF8Encoding]::new($true))
+    [IO.File]::WriteAllText($devspaceConfigPath, [IO.File]::ReadAllText($devspaceConfigPath), [Text.Encoding]::Unicode)
+    $watchdogBeforeHash = Get-WatchdogFileSha256 $configPath
+    $devspaceBeforeHash = Get-WatchdogFileSha256 $devspaceConfigPath
     $applyInput = Copy-Editable $config; $applyInput.devspaceDisplayName = "Changed Display"
     $applied = Set-WatchdogConfiguration $configPath $applyInput
     Assert-True "configuration backup created" ([System.IO.File]::Exists((Join-Path (Join-Path (Get-WatchdogBackupRoot $tempRoot) $applied.backup.id) "manifest.json")))
     Assert-Equal "configuration applied" (Get-WatchdogEditableConfig (Read-WatchdogJson $configPath)).devspaceDisplayName "Changed Display"
     Assert-True "backup listed" (@(Get-WatchdogConfigurationBackups $tempRoot).Count -ge 1)
+    $manifestPath = Join-Path (Join-Path (Get-WatchdogBackupRoot $tempRoot) $applied.backup.id) "manifest.json"
+    $partial = Read-WatchdogJson $manifestPath
+    $partial.files = @($partial.files | Where-Object { $_.key -ne 'watchdogConfig' })
+    Write-WatchdogAtomicJson $manifestPath $partial 20
+    $activeWatchdogHash = Get-WatchdogFileSha256 $configPath
+    $activeDevspaceHash = Get-WatchdogFileSha256 $devspaceConfigPath
+    Assert-Throws "partial manifest cannot report successful restore" { Restore-WatchdogConfigurationBackup $configPath $applied.backup.id } 'exactly one watchdog configuration'
+    Assert-Equal "failed restore preserves current watchdog file" (Get-WatchdogFileSha256 $configPath) $activeWatchdogHash
+    Assert-Equal "failed restore preserves current DevSpace file" (Get-WatchdogFileSha256 $devspaceConfigPath) $activeDevspaceHash
+    Write-WatchdogAtomicJson $manifestPath $applied.backup 20
     [void](Restore-WatchdogConfigurationBackup $configPath $applied.backup.id)
     Assert-Equal "configuration rollback restored before state" (Get-WatchdogEditableConfig (Read-WatchdogJson $configPath)).devspaceDisplayName "Alpha DevSpace"
+    Assert-Equal "rollback restores UTF-8 BOM bytes" (Get-WatchdogFileSha256 $configPath) $watchdogBeforeHash
+    Assert-Equal "rollback restores UTF-16 bytes" (Get-WatchdogFileSha256 $devspaceConfigPath) $devspaceBeforeHash
 
     $cloudApplyInput = Copy-Editable (Read-WatchdogJson $configPath)
     $cloudApplyInput.endpointMode = "CloudEndpoint"

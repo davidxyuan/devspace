@@ -1,5 +1,9 @@
 . (Join-Path $PSScriptRoot "stack-operation.ps1")
 $script:WatchdogServiceNames = @("devspace", "hermes", "router", "ngrok")
+$script:WatchdogJsonReadOptions = @{}
+if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) {
+    $script:WatchdogJsonReadOptions.DateKind = 'String'
+}
 
 function Get-WatchdogProperty($Object, [string]$Name, $Default = $null) {
     if ($null -eq $Object) { return $Default }
@@ -21,7 +25,7 @@ function Set-WatchdogProperty($Object, [string]$Name, $Value) {
 }
 
 function Copy-WatchdogObject($Value) {
-    return ($Value | ConvertTo-Json -Depth 30 | ConvertFrom-Json)
+    return ($Value | ConvertTo-Json -Depth 30 | ConvertFrom-Json @WatchdogJsonReadOptions)
 }
 
 function ConvertTo-WatchdogIso([DateTimeOffset]$Value) {
@@ -96,6 +100,10 @@ function Write-WatchdogCaptureEvent([string]$ConfigPath, [string]$Event, $Detail
 }
 
 function Write-WatchdogAtomicText([string]$Path, [string]$Text) {
+    Write-WatchdogAtomicBytes $Path ([System.Text.Encoding]::UTF8.GetBytes($Text))
+}
+
+function Write-WatchdogAtomicBytes([string]$Path, [byte[]]$Bytes) {
     $fullPath = [System.IO.Path]::GetFullPath($Path)
     $directory = Split-Path -Parent $fullPath
     if (-not [System.IO.Directory]::Exists($directory)) {
@@ -103,9 +111,8 @@ function Write-WatchdogAtomicText([string]$Path, [string]$Text) {
     }
     $temporary = Join-Path $directory ("." + [System.IO.Path]::GetFileName($fullPath) + "." + [Guid]::NewGuid().ToString("N") + ".tmp")
     $replacementBackup = Join-Path $directory ("." + [System.IO.Path]::GetFileName($fullPath) + "." + [Guid]::NewGuid().ToString("N") + ".bak")
-    $encoding = New-Object System.Text.UTF8Encoding($false)
     try {
-        [System.IO.File]::WriteAllText($temporary, $Text, $encoding)
+        [System.IO.File]::WriteAllBytes($temporary, $Bytes)
         if ([System.IO.File]::Exists($fullPath)) {
             [System.IO.File]::Replace($temporary, $fullPath, $replacementBackup, $true)
             if ([System.IO.File]::Exists($replacementBackup)) { [System.IO.File]::Delete($replacementBackup) }
@@ -126,7 +133,7 @@ function Write-WatchdogAtomicJson([string]$Path, $Value, [int]$Depth = 20) {
 }
 
 function Read-WatchdogJson([string]$Path) {
-    try { return ((Read-WatchdogText ([System.IO.Path]::GetFullPath($Path))) | ConvertFrom-Json) }
+    try { return ((Read-WatchdogText ([System.IO.Path]::GetFullPath($Path))) | ConvertFrom-Json @WatchdogJsonReadOptions) }
     catch [IO.FileNotFoundException] { throw "Missing JSON file: $Path" }
 }
 
@@ -724,7 +731,7 @@ function New-WatchdogConfigurationBackup([string]$ConfigPath, $CurrentConfig, $A
         }
     }
     foreach ($item in $known) {
-        if (-not [System.IO.File]::Exists($item.source)) { continue }
+        if ($item.key -ne 'watchdogConfig' -and -not [System.IO.File]::Exists($item.source)) { continue }
         $destination = Join-Path $directory $item.name
         [System.IO.File]::Copy($item.source, $destination, $false)
         $files += [pscustomobject]@{ key=$item.key; name=$item.name; sha256=(Get-WatchdogFileSha256 $destination) }
@@ -768,17 +775,24 @@ function Restore-WatchdogBackupPayload([string]$ConfigPath, [string]$StateDir, [
         devspaceConfig = Join-Path $StateDir "config.json"
     }
     $writes = @()
+    if (@($Manifest.files | Where-Object { $_.key -eq 'watchdogConfig' }).Count -ne 1) {
+        throw "Backup must contain exactly one watchdog configuration."
+    }
     foreach ($file in @($Manifest.files)) {
         $name = [System.IO.Path]::GetFileName([string]$file.name)
         $source = Join-Path $Directory $name
         if (-not [System.IO.File]::Exists($source)) { throw "Backup payload missing: $name" }
-        if ((Get-WatchdogFileSha256 $source) -ne [string]$file.sha256) { throw "Backup payload hash mismatch: $name" }
         $target = $allowedTargets[[string]$file.key]
         if (-not $target -and [string]$file.key -in @("cloudEndpointPolicyPath", "cloudEndpointRulePath") -and $name -match '^ngrok-cloud-endpoint-[a-z0-9]+(?:-[a-z0-9]+)*\.(policy|rule)\.yml$') {
             $target = Join-Path $StateDir $name
         }
         if (-not $target) { throw "Backup contains an unsupported target." }
-        $writes += [pscustomobject]@{ source=$source; target=$target }
+        $bytes = [System.IO.File]::ReadAllBytes($source)
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try { $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace("-", "") }
+        finally { $sha.Dispose() }
+        if ($hash -ne [string]$file.sha256) { throw "Backup payload hash mismatch: $name" }
+        $writes += [pscustomobject]@{ bytes=$bytes; target=$target }
     }
     $deletes = @()
     foreach ($nameValue in @(Get-WatchdogProperty $Manifest "removeOnRestore" @())) {
@@ -788,7 +802,7 @@ function Restore-WatchdogBackupPayload([string]$ConfigPath, [string]$StateDir, [
         }
         $deletes += (Join-Path $StateDir $name)
     }
-    foreach ($item in $writes) { Write-WatchdogAtomicText $item.target ([System.IO.File]::ReadAllText($item.source, [System.Text.Encoding]::UTF8)) }
+    foreach ($item in $writes) { Write-WatchdogAtomicBytes $item.target $item.bytes }
     foreach ($target in $deletes) { if ([System.IO.File]::Exists($target)) { [System.IO.File]::Delete($target) } }
 }
 
