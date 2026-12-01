@@ -45,8 +45,7 @@ Assert-NotContains 'does not disable legacy scheduled task' 'Disable-ScheduledTa
 Assert-NotContains 'does not unregister legacy scheduled task' 'Unregister-ScheduledTask'
 Assert-Contains 'migrates only verified supervisor action' 'Convert-InstallSupervisorTaskAction $InstallDir'
 Assert-Contains 'backs up supervisor XML before action migration' '$previousSupervisorTaskXml = Export-ScheduledTask'
-Assert-Contains 'restores prior supervisor XML on rollback' 'Register-ScheduledTask -TaskName $supervisorSpec.name'
-Assert-Contains 'rollback uses backed-up supervisor XML' '-Xml $previousSupervisorTaskXml'
+Assert-Contains 'rollback checks the migrated supervisor before restoring the original' 'Restore-InstallSupervisorTaskXml $supervisorSpec.name $previousSupervisorTaskXml $supervisorChange'
 Assert-NotContains 'does not stop DevSpace service' "Stop-WatchdogManagedService 'devspace'"
 Assert-NotContains 'does not stop Hermes service' "Stop-WatchdogManagedService 'hermes'"
 Assert-NotContains 'does not stop ngrok service' "Stop-WatchdogManagedService 'ngrok'"
@@ -226,14 +225,30 @@ switch ($Mode) {
     foreach ($dir in @($SourceDir,$InstallDir)) { [IO.File]::WriteAllText((Join-Path $dir 'devspace-watchdog-bootstrap.ps1'),$bootstrap) }
     function Enter-StackOperation { param($Path) if ($global:RuntimeRollbackFixture.leaseFails) { throw 'fixture lease busy' }; 'fixture-lease' }
     function Exit-StackOperation { param($Lease) $global:RuntimeRollbackFixture.events.Add('unlock') }
+    . (Join-Path $PSScriptRoot 'watchdog-install-transaction.ps1')
     function Wait-InstallSupervisorTaskStopped { param($Path) $global:RuntimeRollbackFixture.events.Add('supervisor-stopped') }
-    function Convert-InstallSupervisorTaskAction { param($Path) @{changed=$false} }
+    function Convert-InstallSupervisorTaskAction {
+        param($Path,$Change)
+        if ($scenario -like 'task-rollback-*') {
+            if ($Change) { $Change.changed=$true; $Change.expectedXml=$candidateXml }
+            $global:RuntimeRollbackFixture.taskXml=$candidateXml
+            return @{changed=$true}
+        }
+        @{changed=$false}
+    }
     function Start-ScheduledTask { param($TaskName,$TaskPath,$ErrorAction) $global:RuntimeRollbackFixture.events.Add('start-supervisor') }
-    function Register-ScheduledTask { throw 'Unexpected task registration' }
+    function Export-ScheduledTask { param($TaskName,$TaskPath) $global:RuntimeRollbackFixture.taskXml }
+    function Register-ScheduledTask {
+        param($TaskName,$TaskPath,$Xml,[switch]$Force)
+        if ($scenario -notlike 'task-rollback-*') { throw 'Unexpected task registration' }
+        $global:RuntimeRollbackFixture.taskXml=$Xml
+        $global:RuntimeRollbackFixture.events.Add('restore-task')
+    }
     function Wait-UpdateRolesReady {
         param($Port)
         $global:RuntimeRollbackFixture.events.Add('readiness')
         if ($global:RuntimeRollbackFixture.events.Contains('restore')) { return $scenario -ne 'rollback-readiness-failure' }
+        if ($scenario -eq 'task-rollback-conflict') { $global:RuntimeRollbackFixture.taskXml=$foreignXml }
         return $global:RuntimeRollbackFixture.ready
     }
     function Get-WatchdogControlSettings { param($Config) @{dashboardPort=18777} }
@@ -251,7 +266,10 @@ switch ($Mode) {
         & $copyFile $Source $Destination $ExpectedHash -CreateNew:$CreateNew
         if ($global:RuntimeRollbackFixture.copyFails -and $Source -notlike '*backup*') { throw 'fixture copy failed after replacing its destination' }
     }
-    foreach ($scenario in @('healthy','readiness-failure','partial-start-failure','copy-failure','stop-failure','check-failure','rollback-readiness-failure','corrupt-record-backup','corrupt-later-backup','changed-source','addition-rollback','addition-conflict','existing-file-conflict','receipt-conflict')) {
+    $previousSupervisorTaskXml='<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><RegistrationInfo><Description>original</Description></RegistrationInfo><Actions><Exec><Command>original.exe</Command></Exec></Actions></Task>'
+    $candidateXml=$previousSupervisorTaskXml.Replace('original.exe','candidate.exe')
+    $foreignXml=$candidateXml.Replace('>original<','>user edit<')
+    foreach ($scenario in @('healthy','readiness-failure','partial-start-failure','copy-failure','stop-failure','check-failure','rollback-readiness-failure','corrupt-record-backup','corrupt-later-backup','changed-source','addition-rollback','addition-conflict','existing-file-conflict','receipt-conflict','task-rollback-conflict','task-rollback-owned')) {
         $global:RuntimeRollbackFixture = @{events=[Collections.Generic.List[string]]::new(); running=$false; ready=$scenario -eq 'healthy'; startFails=$scenario -eq 'partial-start-failure'; copyFails=$scenario -eq 'copy-failure'; stopFails=$scenario -eq 'stop-failure'; checkFails=$scenario -eq 'check-failure'}
         $configPath = Join-Path $InstallDir 'fixture.json'; $config=@{}; $record=@{}; $recordPath=Join-Path $InstallDir 'record.json'
         $payloadFiles=@('payload.ps1')
@@ -278,7 +296,8 @@ switch ($Mode) {
                 throw 'Backup manifest omitted the candidate hash for a newly introduced file.'
             }
         }
-        $recordBackup=Join-Path $backupDir 'record.json'; $recordBackupHash=Get-WatchdogFileSha256 $recordBackup; $supervisorActionChanged=$false
+        $recordBackup=Join-Path $backupDir 'record.json'; $recordBackupHash=Get-WatchdogFileSha256 $recordBackup
+        $supervisorChange=@{expectedXml=$previousSupervisorTaskXml;changed=$false}
         if ($scenario -eq 'existing-file-conflict') { [IO.File]::WriteAllText((Join-Path $InstallDir 'payload.ps1'),'user edit') }
         if ($scenario -eq 'receipt-conflict') { [IO.File]::WriteAllText($recordPath,'user receipt') }
         if ($scenario -eq 'corrupt-record-backup') { [IO.File]::WriteAllText($recordBackup,'damaged receipt') }
@@ -294,6 +313,10 @@ switch ($Mode) {
         if ($scenario -eq 'healthy') {
             if ($failureMessage -or $events.Contains('restore')) { throw "Healthy update failed: $failureMessage" }
             if ([IO.File]::ReadAllText((Join-Path $InstallDir 'payload.ps1')) -ne 'new payload') { throw 'Successful update did not copy its payload.' }
+        } elseif ($scenario -eq 'task-rollback-conflict') {
+            if ($failureMessage -notlike '*Rollback also needs attention*Supervisor task definition changed*' -or $events.Contains('restore-task') -or $events.Contains('restore') -or $global:RuntimeRollbackFixture.taskXml -cne $foreignXml) {
+                throw "Task conflict was mishandled during rollback: $failureMessage"
+            }
         } elseif ($scenario -eq 'existing-file-conflict') {
             if ($failureMessage -notlike '*Rollback also needs attention*' -or [IO.File]::ReadAllText((Join-Path $InstallDir 'payload.ps1')) -cne 'user edit') {
                 throw 'An existing file edited after backup was overwritten.'
@@ -320,10 +343,11 @@ switch ($Mode) {
                 throw "Rollback reported recovery without confirming the restored installation was ready: $failureMessage"
             }
         } else {
+            if ($scenario -eq 'task-rollback-owned' -and $global:RuntimeRollbackFixture.taskXml -cne $previousSupervisorTaskXml) { throw 'Rollback did not restore the original task.' }
             if ($scenario -eq 'addition-rollback' -and [IO.File]::Exists($extra)) { throw 'Rollback retained the verified candidate addition.' }
             if ($scenario -eq 'changed-source' -and $failureMessage -notlike '*Staged file hash mismatch*') { throw 'Changed source was accepted.' }
             if ($failureMessage -notlike '*payload was restored*' -or -not $events.Contains('restore')) { throw "$scenario did not safely restore: $failureMessage" }
-            $firstRestore=$events.IndexOf('restore')
+            $firstRestore=if ($events.Contains('restore-task')) { $events.IndexOf('restore-task') } else { $events.IndexOf('restore') }
             if ($events[$firstRestore-1] -ne 'CheckStopped') { throw "$scenario restored without stopped-role proof." }
             if ([IO.File]::ReadAllText((Join-Path $InstallDir 'payload.ps1')) -ne 'old payload' -or [IO.File]::ReadAllText($recordPath) -ne 'old record') { throw "$scenario did not restore the actual files." }
         }

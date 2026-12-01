@@ -229,7 +229,7 @@ $supervisorSpec = Get-InstallSupervisorTaskSpec $InstallDir
 $supervisorTask = Get-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction Stop
 Assert-InstallSupervisorTask $supervisorTask $supervisorSpec -AllowLegacyAction
 $previousSupervisorTaskXml = Export-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction Stop
-$supervisorActionChanged = $false
+$supervisorChange = @{ expectedXml=$previousSupervisorTaskXml; changed=$false }
 if ([string]$supervisorTask.State -notin @('Running','Ready')) { throw "Supervisor task is not in a usable state: $($supervisorTask.State)" }
 
 $installedMap = @{}
@@ -326,8 +326,7 @@ try {
     if ((Get-WatchdogFileSha256 $recordPath) -ne $recordBackupHash) { throw 'Install record changed after backup.' }
     Write-WatchdogAtomicJson $recordPath $record
     $updatedRecordHash = Get-WatchdogFileSha256 $recordPath
-    $supervisorAction = Convert-InstallSupervisorTaskAction $InstallDir
-    $supervisorActionChanged = [bool]$supervisorAction.changed
+    [void](Convert-InstallSupervisorTaskAction $InstallDir $supervisorChange)
 
     # Run may partially start a role before throwing; rollback must quiesce it again.
     $rolesStopped = $false
@@ -359,6 +358,9 @@ try {
                 throw "Rollback found an unrecognized added file: $target"
             }
         }
+        if ($supervisorChange.changed) {
+            Restore-InstallSupervisorTaskXml $supervisorSpec.name $previousSupervisorTaskXml $supervisorChange
+        }
         foreach ($item in $backupFiles) {
             $target = Join-Path $InstallDir $item.name
             if ([bool]$item.existed) {
@@ -369,9 +371,6 @@ try {
             }
         }
         Copy-UpdateFile $recordBackup $recordPath $recordBackupHash
-        if ($supervisorActionChanged -and $previousSupervisorTaskXml) {
-            Register-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -Xml $previousSupervisorTaskXml -Force -ErrorAction Stop | Out-Null
-        }
         & (Join-Path $InstallDir 'devspace-watchdog-bootstrap.ps1') -Mode Run -ConfigPath $configPath
         Start-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction Stop
         if (-not (Wait-UpdateRolesReady ([int](Get-WatchdogControlSettings $config).dashboardPort))) {
