@@ -6,7 +6,7 @@ const path = require("node:path");
 const net = require("node:net");
 const { spawn } = require("node:child_process");
 const { once } = require("node:events");
-const { randomBytes } = require("node:crypto");
+const { randomBytes, randomInt } = require("node:crypto");
 const { devspaceEntrypoint } = require("./stack-node-build.cjs");
 
 async function smoke(packageRoot) {
@@ -14,7 +14,16 @@ async function smoke(packageRoot) {
   const probe = net.createServer();
   let child, output = "";
   try {
-    await new Promise((resolve, reject) => { probe.once("error", reject); probe.listen(0, "127.0.0.1", resolve); });
+    // A customized OS ephemeral range can return a Fetch-blocked service port such as 5061.
+    for (let attempt = 1; ; attempt++) {
+      probe.listen(randomInt(49152, 65536), "127.0.0.1");
+      try {
+        await once(probe, "listening");
+        break;
+      } catch (error) {
+        if (attempt >= 10 || !["EADDRINUSE", "EACCES"].includes(error.code)) throw error;
+      }
+    }
     const port = probe.address().port;
     await new Promise(resolve => probe.close(resolve));
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(DEVSPACE_|PORT$|HOST$)/i.test(key)));

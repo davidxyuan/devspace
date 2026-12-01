@@ -132,7 +132,7 @@ jobs:
             ${{ runner.temp }}/watchdog-native-update/**
 
       - name: Start the built CLI in isolated state
-        run: node scripts/windows/stack-runtime-smoke.cjs
+        run: node --test scripts/windows/stack-runtime-smoke.test.cjs
 
       - name: Doctor
         run: node dist/cli.js doctor
