@@ -143,7 +143,7 @@ try {
     $databasePath = $null
     if ($candidate.kind -eq 'devspace') {
         $resolver = Join-Path $PSScriptRoot 'stack-database-path.cjs'
-        $newPathOutput = & ([string]$change.config.nodePath) $resolver ([string]$change.config.cliPath) $InstallDir
+        $newPathOutput = & ([string]$change.config.nodePath) $resolver ([string]$change.config.cliPath) $InstallDir --managed-profile
         if ($LASTEXITCODE -ne 0) { throw 'Cannot verify the candidate uses the managed config.json and supports database rollback; update is blocked.' }
         $databasePath = [string](($newPathOutput | ConvertFrom-Json).databasePath)
         if ([string]$config.cliPath) {

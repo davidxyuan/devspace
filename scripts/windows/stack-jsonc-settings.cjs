@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
-const { pathToFileURL } = require("node:url");
+const { loadDevspaceModule } = require("./stack-node-build.cjs");
 
 function readSettings(file) {
   const bytes = fs.readFileSync(file);
@@ -35,28 +35,8 @@ function readSettings(file) {
     sha256: crypto.createHash("sha256").update(bytes).digest("hex") };
 }
 
-async function settingsApi(cli) {
-  const entry = fs.realpathSync(cli);
-  let root = path.dirname(entry);
-  while (!fs.existsSync(path.join(root, "package.json"))) {
-    const parent = path.dirname(root);
-    if (parent === root) throw new Error("Cannot identify the installed DevSpace package.");
-    root = parent;
-  }
-  const launcher = require("./stack-node-build.cjs").devspaceEntrypoint(root);
-  if (entry !== fs.realpathSync(launcher) && entry !== path.join(root, "dist", "cli.js")) {
-    throw new Error("Unexpected DevSpace package entrypoint.");
-  }
-  if (entry === path.join(root, "bin", "devspace.js") && fs.existsSync(path.join(root, "src", "cli.ts"))) {
-    const requireRuntime = require("node:module").createRequire(entry);
-    const { tsImport } = requireRuntime("tsx/esm/api");
-    return tsImport(pathToFileURL(path.join(root, "src", "user-config.ts")).href, pathToFileURL(entry).href);
-  }
-  return import(pathToFileURL(path.join(root, "dist", "user-config.js")).href);
-}
-
 async function prepare(file, cli, request) {
-  const api = await settingsApi(cli);
+  const api = await loadDevspaceModule(cli, "user-config");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "devspace-setup-jsonc-"));
   const staged = path.join(dir, "config.jsonc");
   try {
@@ -106,7 +86,7 @@ if (require.main === module) {
   (async () => {
     if (mode === "read") return readSettings(file);
     if (mode === "format") {
-      const api = await settingsApi(cli);
+      const api = await loadDevspaceModule(cli, "user-config");
       const configPath = api.devspaceConfigPath({ DEVSPACE_CONFIG_DIR: path.resolve(file) });
       const name = path.relative(path.resolve(file), configPath);
       if (!["config.json", "config.jsonc"].includes(name)) throw new Error("Unrecognized runtime settings path.");

@@ -2,6 +2,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
+const { pathToFileURL } = require("node:url");
 
 function candidateEnvironment(dir) {
   return { ...process.env, DEVSPACE_CONFIG_DIR: path.join(dir, "config"), DEVSPACE_STATE_DIR: path.join(dir, "state"),
@@ -24,6 +25,26 @@ function devspaceEntrypoint(root) {
   const canonicalRoot = fs.realpathSync(root) + path.sep;
   if (!cli.startsWith(path.resolve(root) + path.sep) || !fs.existsSync(cli) || !fs.realpathSync(cli).startsWith(canonicalRoot) || !fs.statSync(cli).isFile()) throw new Error("DevSpace entrypoint must be inside its package.");
   return cli;
+}
+
+async function loadDevspaceModule(cli, name) {
+  const entry = fs.realpathSync(cli);
+  let root = path.dirname(entry);
+  while (!fs.existsSync(path.join(root, "package.json"))) {
+    const parent = path.dirname(root);
+    if (parent === root) throw new Error("Cannot identify the installed DevSpace package.");
+    root = parent;
+  }
+  const launcher = devspaceEntrypoint(root);
+  if (entry !== fs.realpathSync(launcher) && entry !== path.join(root, "dist", "cli.js")) {
+    throw new Error("Unexpected DevSpace package entrypoint.");
+  }
+  if (entry === path.join(root, "bin", "devspace.js") && fs.existsSync(path.join(root, "src", "cli.ts"))) {
+    const requireRuntime = require("node:module").createRequire(entry);
+    const { tsImport } = requireRuntime("tsx/esm/api");
+    return tsImport(pathToFileURL(path.join(root, "src", name + ".ts")).href, pathToFileURL(entry).href);
+  }
+  return import(pathToFileURL(path.join(root, "dist", name + ".js")).href);
 }
 
 // The source controls its build contract. Install a declared manager only inside
@@ -61,4 +82,4 @@ async function buildNodeCandidate({ root, stage, node, npm, invoke, windowsTests
   if (windowsTests) await run(["run", "test:windows-watchdog"]);
   return { packageManager: declared || "npm", lockfile: manager === "pnpm" ? "pnpm-lock.yaml" : "package-lock.json" };
 }
-module.exports = { buildNodeCandidate, devspaceEntrypoint, probeDevspaceHelp };
+module.exports = { buildNodeCandidate, devspaceEntrypoint, loadDevspaceModule, probeDevspaceHelp };

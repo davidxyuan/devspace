@@ -86,6 +86,11 @@ jobs:
         if: matrix.os == 'windows-latest'
         run: npm run test:windows-watchdog
 
+      - name: Verify the Windows launchers select the managed profile
+        if: matrix.os == 'windows-latest'
+        shell: powershell
+        run: ./scripts/windows/watchdog-devspace-profile.test.ps1 -RuntimeCli (Resolve-Path dist/cli.js)
+
       - name: Candidate preparation boundaries
         if: matrix.os == 'windows-latest'
         run: python -I -B scripts/windows/prepare-hermes-pm-candidate.test.py
