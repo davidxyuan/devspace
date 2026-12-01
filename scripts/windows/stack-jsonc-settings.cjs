@@ -11,7 +11,7 @@ function readSettings(file) {
   const errors = [];
   const data = require("jsonc-parser").parse(bytes.toString("utf8"), errors, { allowTrailingComma: true });
   if (errors.length || data?.configVersion !== 1) throw new Error("Invalid or unsupported DevSpace config.jsonc.");
-  for (const group of ["server", "workspaces"]) {
+  for (const group of ["server", "workspaces", "skills", "subagents"]) {
     if (group in data && (!data[group] || typeof data[group] !== "object" || Array.isArray(data[group]))) {
       throw new Error("Invalid DevSpace settings group: " + group);
     }
@@ -25,7 +25,13 @@ function readSettings(file) {
   if (!Array.isArray(allowedRoots) || !allowedRoots.every(root => typeof root === "string" && root.trim())) {
     throw new Error("Invalid DevSpace workspace roots.");
   }
-  return { allowedRoots, publicBaseUrl, port,
+  for (const group of [data.skills, data.subagents]) {
+    if (group && Object.hasOwn(group, "enabled") && typeof group.enabled !== "boolean") {
+      throw new Error("Invalid DevSpace capability switch.");
+    }
+  }
+  return { allowedRoots, publicBaseUrl, port, skillsEnabled: data.skills?.enabled ?? null,
+    subagentsEnabled: data.subagents?.enabled ?? null,
     sha256: crypto.createHash("sha256").update(bytes).digest("hex") };
 }
 
@@ -67,10 +73,19 @@ async function prepare(file, cli, request) {
       if (readSettings(staged).sha256 !== request.sha256) throw new Error("DevSpace settings changed during setup.");
     }
     const settings = api.loadDevspaceFiles(env).config;
+    const stored = readSettings(staged);
     const edits = [];
-    for (const [group, key] of [["server", "port"], ["server", "publicBaseUrl"], ["workspaces", "allowedRoots"]]) {
-      if (Object.hasOwn(request, key) && JSON.stringify(request[key]) !== JSON.stringify(settings[group][key])) {
-        edits.push({ path: [group, key], value: request[key] });
+    for (const [group, key, input = key] of [["server", "port"], ["server", "publicBaseUrl"],
+      ["workspaces", "allowedRoots"], ["skills", "enabled", "skillsEnabled"], ["subagents", "enabled", "subagentsEnabled"]]) {
+      if (!Object.hasOwn(request, input)) continue;
+      if (key === "enabled" && typeof request[input] !== "boolean") throw new Error("Expected a boolean capability switch.");
+      if (group === "subagents" && !settings.subagents) {
+        // Seed only the providers supported by the legacy managed switch. Keep any existing list, including an empty one.
+        const providers = ["codex", "claude", "opencode", "pi", "cursor", "copilot", "grok"];
+        edits.push({ path: [group, "providers"], value: providers.map(id => ({ id, enabled: true })) });
+      }
+      if ((key === "enabled" && stored[input] === null) || JSON.stringify(request[input]) !== JSON.stringify(settings[group]?.[key])) {
+        edits.push({ path: [group, key], value: request[input] });
       }
     }
     if (!edits.length && !fresh) return { changed: false };

@@ -716,9 +716,17 @@ $capabilityParameters = @{
     HermesSkillWrite='skillWrite'; HermesPrivateNetwork='privateNetwork'; HermesFilesystemScope='filesystemScope'; HermesAllowedRoots='allowedRoots'
 }
 foreach ($entry in $capabilityParameters.GetEnumerator()) {
+    if ($PSBoundParameters.ContainsKey($entry.Key)) { continue }
+    if ($hadJsonc -and $entry.Key -in @('DevSpaceSkills','DevSpaceSubagents')) {
+        $nativeValue = $existingConfig.($entry.Value + 'Enabled')
+        if ($null -ne $nativeValue) {
+            Set-Variable -Name $entry.Key -Value $(if ($nativeValue) { 'On' } else { 'Off' })
+            continue
+        }
+    }
     $group = if ($entry.Key.StartsWith('DevSpace')) { $existingWatchdogConfig.capabilities.devspace } else { $existingWatchdogConfig.capabilities.hermes }
     $property = if ($group) { $group.PSObject.Properties[$entry.Value] } else { $null }
-    if (-not $PSBoundParameters.ContainsKey($entry.Key) -and $property) {
+    if ($property) {
         $value = if ($property.Value -is [bool]) { if ($property.Value) { 'On' } else { 'Off' } } else { $property.Value }
         Set-Variable -Name $entry.Key -Value $value
     }
@@ -921,7 +929,7 @@ if ($installDevSpace) {
     if ($PSBoundParameters.ContainsKey('AllowedRoots') -or $PSBoundParameters.ContainsKey('FullAccess')) { $devspaceConfig['allowedRoots'] = $allowedRootList }
     if ($PSBoundParameters.ContainsKey('PublicBaseUrl') -or $PSBoundParameters.ContainsKey('MachineName')) { $devspaceConfig['publicBaseUrl'] = $PublicBaseUrl }
     if ($usesJsonc) {
-        $request = @{sha256=$existingConfig.sha256; port=$Port}
+        $request = @{sha256=$existingConfig.sha256; port=$Port; skillsEnabled=$devspaceCapabilities.skills; subagentsEnabled=$devspaceCapabilities.subagents}
         if ($PSBoundParameters.ContainsKey('PublicBaseUrl') -or $PSBoundParameters.ContainsKey('MachineName') -or -not $existingConfig.publicBaseUrl) { $request.publicBaseUrl = $PublicBaseUrl }
         if (-not $hadJsonc -or $PSBoundParameters.ContainsKey('AllowedRoots') -or $PSBoundParameters.ContainsKey('FullAccess')) { $request.allowedRoots = @($allowedRootList) }
         $prepared = & {
@@ -1134,6 +1142,7 @@ if ($existingWatchdogConfig) {
         $preservedCapabilities[$group] = $capabilities
     }
     $watchdogConfig['capabilities'] = $preservedCapabilities
+    if ($installHermes) { $watchdogConfig['hermesFullAccess'] = $candidate.hermesFullAccess }
 }
 $ManagementPackageRoot = if ($ManagementPackageRoot) { [IO.Path]::GetFullPath($ManagementPackageRoot) } elseif ($existingWatchdogConfig.managementPackageRoot) { [IO.Path]::GetFullPath([string]$existingWatchdogConfig.managementPackageRoot) } else { $repoRoot }
 if ($installHermes -and $watchdogConfig.hermesHome) {
