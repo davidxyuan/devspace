@@ -13,11 +13,12 @@ import { writeTestDevspaceConfig } from "./test-support/config.js";
 
 test("HTTP MCP enforces canonical and exact alias bearer resources", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "devspace-http-oauth-"));
-  const canonical = "https://agent.example.com/mcp";
+  const publicBaseUrl = "https://agent.example.com/site/devspace";
+  const canonical = `${publicBaseUrl}/mcp`;
   const alias = "https://tunnel.example.com/v1/mcp/tunnel_123";
 
   const config = loadConfig(writeTestDevspaceConfig(join(root, "config"), {
-    server: { publicBaseUrl: "https://agent.example.com" },
+    server: { publicBaseUrl },
     storage: { stateDir: join(root, "state") },
     workspaces: { allowedRoots: [root] },
     oauth: { allowedResourceUrls: [alias] },
@@ -32,6 +33,7 @@ test("HTTP MCP enforces canonical and exact alias bearer resources", async (t) =
 
   const cases = [
     { resource: canonical, accepted: true },
+    { resource: "https://agent.example.com/mcp", accepted: false },
     { resource: alias, accepted: true },
     { resource: `${alias}/child`, accepted: false },
     { resource: `${alias}?other=1`, accepted: false },
@@ -57,6 +59,15 @@ test("HTTP MCP enforces canonical and exact alias bearer resources", async (t) =
   await once(listener, "listening");
   const address = listener.address();
   assert.ok(address && !isJsonString(address));
+
+  const protectedPath = "/.well-known/oauth-protected-resource/site/devspace/mcp";
+  const local = `http://127.0.0.1:${address.port}`;
+  const challenge = await fetch(`${local}/mcp`);
+  assert.equal(challenge.status, 401);
+  assert.ok(challenge.headers.get("www-authenticate")?.includes(`resource_metadata="https://agent.example.com${protectedPath}"`));
+  const metadata = await fetch(`${local}${protectedPath}`);
+  assert.equal(metadata.status, 200);
+  assert.equal((await metadata.json()).resource, canonical);
 
   for (const { resource, accepted } of cases) {
     const response: Response = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
