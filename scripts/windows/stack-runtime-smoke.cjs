@@ -20,12 +20,17 @@ async function smoke(packageRoot) {
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(DEVSPACE_|PORT$|HOST$)/i.test(key)));
     const configDir = path.join(temp, "config"), stateDir = path.join(temp, "state");
     fs.mkdirSync(configDir);
-    fs.writeFileSync(path.join(configDir, "config.json"), JSON.stringify({ allowedRoots: [temp], stateDir }));
     const base = `http://127.0.0.1:${port}`;
+    const prefix = "/validation/" + randomBytes(8).toString("hex");
+    const publicBaseUrl = base + prefix;
+    // Older runtimes use environment overrides. Newer ones migrate the saved configuration.
+    fs.writeFileSync(path.join(configDir, "config.json"), JSON.stringify({
+      host: "127.0.0.1", port, publicBaseUrl, allowedRoots: [temp], stateDir,
+    }));
     Object.assign(env, {
       HOST: "127.0.0.1", PORT: String(port), DEVSPACE_CONFIG_DIR: configDir,
       DEVSPACE_STATE_DIR: stateDir, DEVSPACE_WORKTREE_ROOT: path.join(temp, "worktrees"),
-      DEVSPACE_AGENT_DIR: path.join(temp, "agents"), DEVSPACE_PUBLIC_BASE_URL: base,
+      HOME: temp, USERPROFILE: temp, DEVSPACE_AGENT_DIR: path.join(temp, "agents"), DEVSPACE_PUBLIC_BASE_URL: publicBaseUrl,
       DEVSPACE_OAUTH_OWNER_TOKEN: randomBytes(32).toString("hex"), DEVSPACE_SUBAGENTS: "0", DEVSPACE_SKILLS: "0",
     });
     const pkg = JSON.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8"));
@@ -53,8 +58,15 @@ async function smoke(packageRoot) {
     assert.equal(new URL(document.token_endpoint).origin, base);
     const protectedRequest = await fetch(base + "/mcp", { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "release-smoke", version: "1" } } }), signal: AbortSignal.timeout(5000) });
     assert.equal(protectedRequest.status, 401, "MCP must require authentication");
+    const metadataPath = "/.well-known/oauth-protected-resource" + prefix + "/mcp";
+    const challenge = protectedRequest.headers.get("www-authenticate") || "";
+    const advertisedMetadata = /\bresource_metadata\s*=\s*"([^"]+)"/i.exec(challenge)?.[1];
+    assert.equal(advertisedMetadata, base + metadataPath, "MCP challenge must advertise the configured route");
+    const resourceMetadata = await fetch(base + metadataPath, { redirect: "error", signal: AbortSignal.timeout(5000) });
+    assert.equal(resourceMetadata.status, 200);
+    assert.equal((await resourceMetadata.json()).resource, publicBaseUrl + "/mcp", "MCP resource must preserve the configured route");
     assert.ok(fs.existsSync(path.join(stateDir, "devspace.sqlite")), "candidate must initialize its isolated database");
-    return { success: true, version: pkg.version, checks: ["real-cli-start", "healthz", "oauth-discovery", "mcp-auth-required", "isolated-database"], scope: "local candidate startup; not ChatGPT streaming or a soak" };
+    return { success: true, version: pkg.version, checks: ["real-cli-start", "healthz", "oauth-discovery", "mcp-auth-required", "routed-resource-metadata", "isolated-database"], scope: "local candidate startup; not ChatGPT streaming or a soak" };
   } finally {
     if (probe.listening) await new Promise(resolve => probe.close(resolve));
     if (child && child.exitCode === null && child.pid) {
