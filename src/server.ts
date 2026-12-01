@@ -1076,7 +1076,7 @@ export function createServer(
     ...optionalFields(allowedHosts ? { allowedHosts } : undefined),
   });
 
-  const mcpUrl = new URL("/mcp", config.publicBaseUrl);
+  const mcpUrl = new URL(`${config.publicBaseUrl}/mcp`);
   const resourceServerUrl = resourceUrlFromServerUrl(mcpUrl);
   const oauthProvider = new SingleUserOAuthProvider(config.oauth, mcpUrl, config.stateDir);
 
