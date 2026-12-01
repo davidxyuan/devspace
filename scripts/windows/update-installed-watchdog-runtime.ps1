@@ -135,16 +135,17 @@ function Wait-UpdateRolesReady([int]$DashboardPort) {
 function Test-UpdateServiceAcceptable([string]$Name, $Service) {
     if (-not $Service -or $Service.enabled -isnot [bool]) { return $false }
     if (-not $Service.enabled) { return $true }
-    if ($Service.identityConflict) { return $false }
+    if ($Service.identityConflict -or $Service.healthy -isnot [bool]) { return $false }
     if ($Service.healthy) { return $true }
-    if ($Name -eq 'hermes' -and $AllowHermesBusyTransport -and $Service.processFound -and $Service.listenerFound -and $Service.busyIndeterminate) { return $true }
+    if ($Name -eq 'hermes' -and $AllowHermesBusyTransport -and
+        $true.Equals($Service.processFound) -and $true.Equals($Service.listenerFound) -and $true.Equals($Service.busyIndeterminate)) { return $true }
     return $false
 }
 function Assert-UpdateServiceHealth($Snapshot) {
-    if (-not $Snapshot -or -not $Snapshot.services) { throw 'Watchdog health snapshot is unavailable; refusing runtime payload update.' }
+    if (-not $Snapshot -or -not $Snapshot.services) { throw 'Watchdog health snapshot is unavailable.' }
     foreach ($name in @('devspace','hermes','router','ngrok')) {
         $service = Get-WatchdogProperty $Snapshot.services $name $null
-        if (-not (Test-UpdateServiceAcceptable $name $service)) { throw "$name is not healthy or has an identity conflict; refusing runtime payload update." }
+        if (-not (Test-UpdateServiceAcceptable $name $service)) { throw "$name did not report an acceptable service state." }
     }
 }
 function Wait-UpdateServiceHealth {
@@ -161,6 +162,18 @@ function Wait-UpdateServiceHealth {
         }
         Start-Sleep -Milliseconds 500
     } while ($true)
+}
+function Confirm-UpdatedServices([bool]$RouterChanged, [string]$BackupDirectory) {
+    try {
+        if ($RouterChanged) {
+            $liveConfig = Read-WatchdogJson $configPath
+            $restart = Restart-WatchdogManagedService 'router' $configPath $liveConfig
+            if (-not $restart.success) { throw "Router restart failed: $($restart.error)" }
+        }
+        Wait-UpdateServiceHealth
+    } catch {
+        throw "Runtime files were updated, but service verification failed: $($_.Exception.Message) Backup: $BackupDirectory"
+    }
 }
 function Get-UpdateStableHealth([int]$Attempts = 8, [int]$DelayMilliseconds = 750) {
     $consecutiveHealthy = 0
@@ -368,13 +381,6 @@ try {
     throw "Runtime update failed and payload was restored: $failure. Backup: $backupDir"
 }
 
-if ($routerChanged) {
-    $liveConfig = Read-WatchdogJson $configPath
-    $restart = Restart-WatchdogManagedService 'router' $configPath $liveConfig
-    if (-not $restart.success) {
-        throw "Runtime files were updated, but Router restart failed: $($restart.error). Backup: $backupDir"
-    }
-}
-Wait-UpdateServiceHealth
+Confirm-UpdatedServices -RouterChanged $routerChanged -BackupDirectory $backupDir
 Write-Host "Watchdog runtime update complete. Backup: $backupDir" -ForegroundColor Green
 } finally { Exit-StackOperation $lease }

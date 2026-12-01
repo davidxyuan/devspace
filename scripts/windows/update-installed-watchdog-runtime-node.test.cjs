@@ -87,8 +87,12 @@ try {
   fs.copyFileSync(path.join(sourceDir, legacy), path.join(installDir, legacy));
   assert.match(supervisorTaskName(installDir), /^DevSpaceWatchdogSupervisor-[a-f0-9]{12}$/, "supervisor task name should be stable and bounded");
 
-  for (const service of [undefined, null, {}, { healthy: true }, { enabled: null }, { enabled: 0 }, { enabled: "false", healthy: true }]) {
+  for (const service of [undefined, null, {}, { healthy: true }, { enabled: null }, { enabled: 0 }, { enabled: "false", healthy: true }, { enabled: true, healthy: "false" }, { enabled: true, healthy: 1 }]) {
     assert.equal(serviceAcceptable("devspace", service, false), false, "missing or invalid service state must block updates");
+  }
+  for (const field of ["processFound", "listenerFound", "busyIndeterminate"]) {
+    const busy = { enabled: true, healthy: false, processFound: true, listenerFound: true, busyIndeterminate: true };
+    assert.equal(serviceAcceptable("hermes", { ...busy, [field]: "false" }, true), false, field);
   }
   assert.equal(serviceAcceptable("devspace", { enabled: false }, false), true, "explicitly disabled services remain supported");
   assert.equal(serviceAcceptable("devspace", { enabled: true, healthy: true }, false), true);

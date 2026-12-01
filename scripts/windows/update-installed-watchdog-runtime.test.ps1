@@ -77,8 +77,14 @@ Assert-NotContains 'does not stop ngrok service' "Stop-WatchdogManagedService 'n
     $healthFunction = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-UpdateServiceAcceptable'}, $true)
     . ([scriptblock]::Create($healthFunction.Extent.Text))
     $AllowHermesBusyTransport = $false
-    foreach ($service in @($null, @{}, @{healthy=$true}, @{enabled=$null}, @{enabled=0}, @{enabled='false';healthy=$true})) {
+    foreach ($service in @($null, @{}, @{healthy=$true}, @{enabled=$null}, @{enabled=0}, @{enabled='false';healthy=$true}, @{enabled=$true;healthy='false'}, @{enabled=$true;healthy=1})) {
         if (Test-UpdateServiceAcceptable 'devspace' $service) { throw 'Missing or invalid service state must block updates.' }
+    }
+    $AllowHermesBusyTransport = $true
+    foreach ($field in 'processFound','listenerFound','busyIndeterminate') {
+        $service = @{enabled=$true;healthy=$false;processFound=$true;listenerFound=$true;busyIndeterminate=$true}
+        $service[$field] = 'false'
+        if (Test-UpdateServiceAcceptable 'hermes' $service) { throw "Text in $field was accepted as proof of a busy Hermes transport." }
     }
     if (-not (Test-UpdateServiceAcceptable 'devspace' @{enabled=$false})) { throw 'Explicitly disabled services must remain supported.' }
     if (-not (Test-UpdateServiceAcceptable 'devspace' @{enabled=$true;healthy=$true})) { throw 'Healthy services must remain supported.' }
@@ -115,6 +121,24 @@ Assert-NotContains 'does not stop ngrok service' "Stop-WatchdogManagedService 'n
     $StartupTimeoutSeconds = 0
     $reads.Enqueue($snapshot)
     Wait-UpdateServiceHealth
+}
+
+& {
+    $definition = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Confirm-UpdatedServices'}, $true)
+    if (-not $definition) { throw 'Cannot verify the final service checks.' }
+    . ([scriptblock]::Create($definition.Extent.Text))
+    $backupDir = 'C:\fixture path\configuration-backups\runtime-update-one'
+    function Read-WatchdogJson { @{} }
+    function Restart-WatchdogManagedService { @{success=$false;error='fixture router restart failed'} }
+    function Wait-UpdateServiceHealth { throw 'fixture service is unhealthy' }
+    foreach ($changed in @($true,$false)) {
+        $expected = if ($changed) { 'fixture router restart failed' } else { 'fixture service is unhealthy' }
+        $message = ''
+        try { Confirm-UpdatedServices -RouterChanged $changed -BackupDirectory $backupDir } catch { $message=$_.Exception.Message }
+        if (-not $message.Contains($expected) -or -not $message.Contains($backupDir) -or -not $message.Contains('Runtime files were updated')) {
+            throw "Final service check omitted the installed state, failure, or backup: $message"
+        }
+    }
 }
 
 & {
