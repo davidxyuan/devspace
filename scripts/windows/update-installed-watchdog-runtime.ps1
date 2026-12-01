@@ -282,7 +282,7 @@ foreach ($change in $changes) {
         if ($hash -ne $change.targetHash) { throw "Backup hash mismatch for $($change.name)" }
         $backupFiles += [pscustomobject]@{name=$change.name;path=$backup;sha256=$hash;existed=$true;sourceSha256=$change.sourceHash}
     } else {
-        $backupFiles += [pscustomobject]@{name=$change.name;path='';sha256='';existed=$false}
+        $backupFiles += [pscustomobject]@{name=$change.name;path='';sha256='';existed=$false;sourceSha256=$change.sourceHash}
     }
 }
 $recordBackup = Join-Path $backupDir 'watchdog-tray-install.json'

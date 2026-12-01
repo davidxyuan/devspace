@@ -196,6 +196,8 @@ Assert-NotContains 'does not stop ngrok service' "Stop-WatchdogManagedService 'n
 $transaction = $ast.FindAll({param($node) $node -is [Management.Automation.Language.TryStatementAst] -and $node.Body.Extent.Text.Contains('$sourceBootstrap = Join-Path $SourceDir') -and -not $node.Body.Extent.Text.Contains('$lease = Enter-StackOperation $InstallDir')}, $true) | Select-Object -First 1
 if (-not $transaction) { throw 'Runtime update transaction was not found.' }
 $transactionBlock = [scriptblock]::Create($transaction.Extent.Text)
+$backupLoop = $ast.Find({param($node) $node -is [Management.Automation.Language.ForEachStatementAst] -and $node.Body.Extent.Text.Contains('$backupFiles +=')}, $true)
+$backupBlock = [scriptblock]::Create($backupLoop.Extent.Text)
 $fixtureRoot = Join-Path ([IO.Path]::GetTempPath()) ('watchdog-update-rollback-' + [guid]::NewGuid().ToString('N'))
 try {
     $SourceDir = Join-Path $fixtureRoot 'source'
@@ -254,21 +256,27 @@ switch ($Mode) {
         $configPath = Join-Path $InstallDir 'fixture.json'; $config=@{}; $record=@{}; $recordPath=Join-Path $InstallDir 'record.json'
         $payloadFiles=@('payload.ps1')
         $installedMap=@{'payload.ps1'=@{sha256='old'}}; $supervisorSpec=@{name='fixture-supervisor'}
-        $backupDir=Join-Path $fixtureRoot 'backup'
+        $backupDir=Join-Path $fixtureRoot "backup-$scenario"
         [void][IO.Directory]::CreateDirectory($backupDir)
-        foreach ($directory in @($InstallDir,$backupDir)) { [IO.File]::WriteAllText((Join-Path $directory 'payload.ps1'),'old payload'); [IO.File]::WriteAllText((Join-Path $directory 'record.json'),'old record') }
+        [IO.File]::WriteAllText((Join-Path $InstallDir 'payload.ps1'),'old payload')
+        foreach ($directory in @($InstallDir,$backupDir)) { [IO.File]::WriteAllText((Join-Path $directory 'record.json'),'old record') }
         [IO.File]::WriteAllText((Join-Path $SourceDir 'payload.ps1'),'new payload')
         $changes=@([pscustomobject]@{name='payload.ps1';targetExisted=$true;targetHash=(Get-WatchdogFileSha256 (Join-Path $InstallDir 'payload.ps1'));sourceHash=(Get-WatchdogFileSha256 (Join-Path $SourceDir 'payload.ps1'))})
         if ($scenario -eq 'changed-source') { [IO.File]::WriteAllText((Join-Path $SourceDir 'payload.ps1'),'changed after planning') }
-        $payloadBackup=Join-Path $backupDir 'payload.ps1'
-        $backupFiles=@(@{name='payload.ps1';existed=$true;path=$payloadBackup;sha256=(Get-WatchdogFileSha256 $payloadBackup);sourceSha256=$changes[0].sourceHash})
         if ($scenario -in @('addition-rollback','addition-conflict')) {
             $extra=Join-Path $InstallDir 'added.ps1'
             $newFile=Join-Path $SourceDir 'added.ps1'
             [IO.File]::WriteAllText($newFile,'candidate addition')
             $changes += [pscustomobject]@{name='added.ps1';targetExisted=$false;sourceHash=(Get-WatchdogFileSha256 $newFile)}
-            $backupFiles += @{name='added.ps1';existed=$false}
             if ($scenario -eq 'addition-conflict') { [IO.File]::WriteAllText($extra,'user addition') }
+        }
+        $backupFiles=@()
+        . $backupBlock
+        if ($scenario -eq 'addition-rollback') {
+            $addedEntry = @($backupFiles | Where-Object name -EQ 'added.ps1')
+            if ($addedEntry.Count -ne 1 -or $addedEntry[0].existed -ne $false -or $addedEntry[0].sourceSha256 -ne (Get-WatchdogFileSha256 $newFile)) {
+                throw 'Backup manifest omitted the candidate hash for a newly introduced file.'
+            }
         }
         $recordBackup=Join-Path $backupDir 'record.json'; $recordBackupHash=Get-WatchdogFileSha256 $recordBackup; $supervisorActionChanged=$false
         if ($scenario -eq 'existing-file-conflict') { [IO.File]::WriteAllText((Join-Path $InstallDir 'payload.ps1'),'user edit') }
