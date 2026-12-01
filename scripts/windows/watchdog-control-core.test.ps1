@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param()
+param([string]$JsoncCliPath, [string]$NodePath)
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "watchdog-control-core.ps1")
@@ -452,6 +452,48 @@ try {
     Assert-Equal "configuration rollback restored before state" (Get-WatchdogEditableConfig (Read-WatchdogJson $configPath)).devspaceDisplayName "Alpha DevSpace"
     Assert-Equal "rollback restores UTF-8 BOM bytes" (Get-WatchdogFileSha256 $configPath) $watchdogBeforeHash
     Assert-Equal "rollback restores UTF-16 bytes" (Get-WatchdogFileSha256 $devspaceConfigPath) $devspaceBeforeHash
+
+    $jsoncPath = Join-Path $tempRoot 'config.jsonc'
+    $jsoncText = @"
+{
+  // User-selected route
+  "configVersion": 1,
+  "server": { "publicBaseUrl": "$($config.publicBaseUrl)" },
+  "workspaces": { "allowedRoots": ["D:/example"] },
+}
+"@
+    [IO.File]::WriteAllText($jsoncPath, $jsoncText)
+    $jsoncHash = Get-WatchdogFileSha256 $jsoncPath
+    $jsoncBackup = New-WatchdogConfigurationBackup $configPath $config (Copy-Editable $config) 'test'
+    Assert-Equal "active JSONC backed up" @($jsoncBackup.files | Where-Object name -eq 'config.jsonc').Count 1
+    Assert-Throws "legacy snapshot cannot restore across a runtime format change" { Restore-WatchdogConfigurationBackup $configPath $applied.backup.id } 'format'
+    Assert-Equal "incompatible restore leaves active settings intact" (Get-WatchdogFileSha256 $jsoncPath) $jsoncHash
+    Assert-Throws "missing JSONC editor cannot apply a new route" { Set-WatchdogConfiguration $configPath $domainInput } 'missing'
+    Assert-Equal "failed route edit leaves watchdog unchanged" (Get-WatchdogFileSha256 $configPath) $watchdogBeforeHash
+    if ($JsoncCliPath) {
+        if (-not $NodePath) { $NodePath = (Get-Command node.exe).Source }
+        $jsoncConfig = Read-WatchdogJson $configPath
+        $jsoncConfig.nodePath = $NodePath
+        $jsoncConfig.cliPath = (Resolve-Path -LiteralPath $JsoncCliPath).Path
+        Write-WatchdogAtomicJson $configPath $jsoncConfig
+        $changed = Set-WatchdogConfiguration $configPath $domainInput
+        $editedText = [IO.File]::ReadAllText($jsoncPath)
+        Assert-Contains "JSONC retains user comments" $editedText '// User-selected route'
+        $effective = Invoke-WithWatchdogEnvironment @{DEVSPACE_CONFIG_DIR=$tempRoot} {
+            $output = & $NodePath $jsoncConfig.cliPath config get
+            if ($LASTEXITCODE -ne 0) { throw 'Real runtime could not read the edited configuration.' }
+            return ($output -join "`n" | ConvertFrom-Json)
+        }
+        Assert-Equal "runtime reads the new public route" $effective.server.publicBaseUrl $changed.config.publicBaseUrl
+        Assert-Equal "runtime keeps allowed roots" $effective.workspaces.allowedRoots[0] "D:/example"
+        Assert-Equal "inactive legacy settings remain byte-identical" (Get-WatchdogFileSha256 $devspaceConfigPath) $devspaceBeforeHash
+        [void](Restore-WatchdogConfigurationBackup $configPath $changed.backup.id)
+        Assert-Equal "JSONC restores all original bytes" (Get-WatchdogFileSha256 $jsoncPath) $jsoncHash
+    }
+    [IO.File]::WriteAllText($jsoncPath, 'damaged settings')
+    [void](Restore-WatchdogConfigurationBackup $configPath $jsoncBackup.id)
+    Assert-Equal "damaged JSONC restored byte for byte" (Get-WatchdogFileSha256 $jsoncPath) $jsoncHash
+    [IO.File]::Delete($jsoncPath)
 
     $cloudApplyInput = Copy-Editable (Read-WatchdogJson $configPath)
     $cloudApplyInput.endpointMode = "CloudEndpoint"

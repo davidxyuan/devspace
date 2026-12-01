@@ -718,10 +718,12 @@ function New-WatchdogConfigurationBackup([string]$ConfigPath, $CurrentConfig, $A
     $directory = Join-Path $root $id
     [void][System.IO.Directory]::CreateDirectory($directory)
     $files = @()
-    $known = @(
-        [pscustomobject]@{ key="watchdogConfig"; source=[System.IO.Path]::GetFullPath($ConfigPath); name="devspace-watchdog.config.json" },
-        [pscustomobject]@{ key="devspaceConfig"; source=(Join-Path $stateDir "config.json"); name="config.json" }
-    )
+    $known = @([pscustomobject]@{ key="watchdogConfig"; source=[System.IO.Path]::GetFullPath($ConfigPath); name="devspace-watchdog.config.json" })
+    if ([IO.File]::Exists((Join-Path $stateDir 'config.jsonc'))) {
+        $known += [pscustomobject]@{ key='devspaceJsonc'; source=(Join-Path $stateDir 'config.jsonc'); name='config.jsonc' }
+    } else {
+        $known += [pscustomobject]@{ key='devspaceConfig'; source=(Join-Path $stateDir 'config.json'); name='config.json' }
+    }
     foreach ($file in Get-WatchdogConfiguredCloudFiles $CurrentConfig $stateDir) {
         $known += [pscustomobject]@{ key=$file.key; source=$file.path; name=$file.name }
     }
@@ -779,6 +781,7 @@ function Restore-WatchdogBackupPayload([string]$ConfigPath, [string]$StateDir, [
     $allowedTargets = @{
         watchdogConfig = [System.IO.Path]::GetFullPath($ConfigPath)
         devspaceConfig = Join-Path $StateDir "config.json"
+        devspaceJsonc = Join-Path $StateDir "config.jsonc"
     }
     $writes = @()
     if (@($Manifest.files | Where-Object { $_.key -eq 'watchdogConfig' }).Count -ne 1) {
@@ -812,6 +815,33 @@ function Restore-WatchdogBackupPayload([string]$ConfigPath, [string]$StateDir, [
     foreach ($target in $deletes) { if ([System.IO.File]::Exists($target)) { [System.IO.File]::Delete($target) } }
 }
 
+function Get-WatchdogUpdatedJsoncBytes($Config, [string]$StateDir, [string]$Url) {
+    if (-not [IO.File]::Exists($Config.nodePath) -or -not [IO.File]::Exists($Config.cliPath)) {
+        throw 'The configured DevSpace editor is missing.'
+    }
+    $path = Join-Path $StateDir 'config.jsonc'
+    $stage = Join-Path $StateDir ('.config-edit-' + [Guid]::NewGuid().ToString('N'))
+    $copy = Join-Path $stage 'config.jsonc'
+    $legacy = Join-Path $stage 'config.json'
+    [void][IO.Directory]::CreateDirectory($stage)
+    try {
+        [IO.File]::Copy($path, $copy)
+        $before = Get-WatchdogFileSha256 $copy
+        # A legacy CLI writes config.json. Give it only a copy so it cannot modify user files.
+        $environment = @{ DEVSPACE_CONFIG_DIR=$stage }
+        $code = Invoke-WatchdogNativeAndWait $Config.nodePath @($Config.cliPath,'config','set','publicBaseUrl',$Url) 15000 $environment
+        if ($code -ne 0 -or [IO.File]::Exists($legacy)) { throw 'DevSpace could not edit the active JSONC configuration.' }
+        $settings = Invoke-WatchdogNativeAndWait $Config.nodePath @($Config.cliPath,'config','get') 15000 $environment -ReadOutput | ConvertFrom-Json
+        if ([string]$settings.server.publicBaseUrl -cne $Url) { throw 'DevSpace did not confirm the requested public URL.' }
+        if ((Get-WatchdogFileSha256 $path) -ne $before) { throw 'DevSpace settings changed during the edit. Refresh before applying.' }
+        return ,([IO.File]::ReadAllBytes($copy))
+    } finally {
+        [IO.File]::Delete($copy)
+        [IO.File]::Delete($legacy)
+        [IO.Directory]::Delete($stage)
+    }
+}
+
 function Set-WatchdogConfiguration([string]$ConfigPath, $RequestedInput) {
     $current = Read-WatchdogJson $ConfigPath
     $editable = ConvertTo-WatchdogEditableConfig $RequestedInput $current
@@ -819,8 +849,14 @@ function Set-WatchdogConfiguration([string]$ConfigPath, $RequestedInput) {
     if (@($impact.changes).Count -eq 0) { throw "No configuration changes to apply." }
     $proposed = New-WatchdogProposedConfig $current $editable
     $currentCloudFiles = @(Get-WatchdogConfiguredCloudFiles $current ([string]$current.stateDir))
-    $backup = New-WatchdogConfigurationBackup $ConfigPath $current $editable "apply"
     $stateDir = [System.IO.Path]::GetFullPath([string]$proposed.stateDir)
+    $jsoncPath = Join-Path $stateDir 'config.jsonc'
+    $usesJsonc = [IO.File]::Exists($jsoncPath)
+    $updatedJsonc = $null
+    if ($usesJsonc -and [string]$proposed.publicBaseUrl -cne [string]$current.publicBaseUrl) {
+        $updatedJsonc = Get-WatchdogUpdatedJsoncBytes $current $stateDir ([string]$proposed.publicBaseUrl)
+    }
+    $backup = New-WatchdogConfigurationBackup $ConfigPath $current $editable "apply"
     try {
         if ($editable.endpointMode -eq "CloudEndpoint") {
             $routePaths = @($editable.devspaceRoutePath, $editable.hermesRoutePath)
@@ -828,7 +864,9 @@ function Set-WatchdogConfiguration([string]$ConfigPath, $RequestedInput) {
             Write-WatchdogAtomicText ([string]$proposed.cloudEndpointRulePath) ((New-WatchdogNgrokRule $editable.machineSlug $editable.internalAgentEndpoint $routePaths) + [Environment]::NewLine)
         }
         $devspaceConfigPath = Join-Path $stateDir "config.json"
-        if ([System.IO.File]::Exists($devspaceConfigPath)) {
+        if ($null -ne $updatedJsonc) {
+            Write-WatchdogAtomicBytes $jsoncPath $updatedJsonc
+        } elseif (-not $usesJsonc -and [System.IO.File]::Exists($devspaceConfigPath)) {
             $devspaceConfig = Read-WatchdogJson $devspaceConfigPath
             Set-WatchdogProperty $devspaceConfig "publicBaseUrl" ([string]$proposed.publicBaseUrl)
             Write-WatchdogAtomicJson $devspaceConfigPath $devspaceConfig 10
@@ -862,6 +900,11 @@ function Restore-WatchdogConfigurationBackup([string]$ConfigPath, [string]$Backu
         throw "Backup was not found."
     }
     $manifest = Read-WatchdogJson (Join-Path $directory "manifest.json")
+    $jsoncCount = @($manifest.files | Where-Object { $_.key -eq 'devspaceJsonc' }).Count
+    $usesJsonc = [IO.File]::Exists((Join-Path $stateDir 'config.jsonc'))
+    if ($jsoncCount -ne [int]$usesJsonc -or ($usesJsonc -and @($manifest.files | Where-Object { $_.key -eq 'devspaceConfig' }).Count)) {
+        throw 'Backup does not match the active DevSpace configuration format.'
+    }
     $safetyBackup = New-WatchdogConfigurationBackup $ConfigPath $current (Get-WatchdogEditableConfig $current) "rollback-before-$BackupId"
     $createdByRestore = @(
         $manifest.files |
@@ -1469,18 +1512,28 @@ function Get-WatchdogActiveConsoleSessionId {
     return [int]$value
 }
 
-function Invoke-WatchdogNativeAndWait([string]$FilePath, [string[]]$Arguments, [int]$TimeoutMilliseconds = 10000) {
+function Invoke-WatchdogNativeAndWait([string]$FilePath, [string[]]$Arguments, [int]$TimeoutMilliseconds = 10000, [hashtable]$Environment = @{}, [switch]$ReadOutput) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $FilePath
     $psi.Arguments = (@($Arguments) | ForEach-Object { ConvertTo-WatchdogNativeArgument ([string]$_) }) -join " "
     $psi.WorkingDirectory = $PSScriptRoot
     $psi.UseShellExecute = $false
+    if ($ReadOutput) {
+        $psi.RedirectStandardOutput = $true
+        $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+    }
+    foreach ($key in $Environment.Keys) { $psi.EnvironmentVariables[$key] = $Environment[$key] }
     $psi.CreateNoWindow = $true
     $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
     $process = [System.Diagnostics.Process]::Start($psi)
     if (-not $process) { throw "Failed to start $FilePath" }
     try {
+        if ($ReadOutput) { $outputTask = $process.StandardOutput.ReadToEndAsync() }
         if (-not $process.WaitForExit($TimeoutMilliseconds)) { throw "$FilePath did not finish within $TimeoutMilliseconds ms." }
+        if ($ReadOutput) {
+            if ($process.ExitCode -ne 0 -or -not $outputTask.Wait($TimeoutMilliseconds)) { throw 'Unable to read the command output.' }
+            return $outputTask.Result
+        }
         return [int]$process.ExitCode
     } finally { $process.Dispose() }
 }
