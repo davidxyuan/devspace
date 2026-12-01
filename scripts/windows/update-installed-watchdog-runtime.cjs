@@ -111,9 +111,10 @@ function httpJson({ port, method = "GET", pathname = "/api/status", body, timeou
 function serviceAcceptable(name, service, allowHermesBusy) {
   if (!service || typeof service.enabled !== "boolean") return false;
   if (!service.enabled) return true;
-  if (service.identityConflict) return false;
+  if (service.identityConflict || typeof service.healthy !== "boolean") return false;
   if (service.healthy) return true;
-  return name === "hermes" && allowHermesBusy && service.busyIndeterminate && service.processFound && service.listenerFound;
+  return name === "hermes" && allowHermesBusy === true &&
+    service.busyIndeterminate === true && service.processFound === true && service.listenerFound === true;
 }
 async function stableHealth(port, allowHermesBusy, attempts = 5) {
   let consecutive = 0;

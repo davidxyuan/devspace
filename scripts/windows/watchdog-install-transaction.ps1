@@ -95,13 +95,49 @@ function Assert-InstallSupervisorTask($Task, $Spec, [switch]$AllowLegacyAction) 
     }
 }
 
-function Convert-InstallSupervisorTaskAction([string]$InstallDir) {
+function Get-InstallSupervisorTaskXml([string]$Name, [string[]]$ExpectedXml) {
+    $current = Export-ScheduledTask -TaskName $Name -TaskPath '\' -ErrorAction Stop
+    if ([string]::IsNullOrWhiteSpace($current)) { throw "Supervisor task definition is empty: $Name" }
+    if (-not $PSBoundParameters.ContainsKey('ExpectedXml') -or $ExpectedXml -ccontains $current) { return $current }
+    # Windows can reorder settings and materialize defaults when it registers a definition.
+    $scheduler = New-Object -ComObject Schedule.Service
+    $scheduler.Connect()
+    $definition = $scheduler.NewTask(0)
+    $definition.XmlText = $current
+    $normalized = $definition.XmlText
+    foreach ($expected in $ExpectedXml) {
+        if ([string]::IsNullOrWhiteSpace($expected)) { continue }
+        $definition.XmlText = $expected
+        if ($definition.XmlText -ceq $normalized) { return $current }
+    }
+    throw "Supervisor task definition changed; preserving the current task: $Name"
+}
+
+function Set-InstallSupervisorTaskXml([string]$Name, [string]$FromXml, [string]$ToXml, [hashtable]$Change) {
+    [void](Get-InstallSupervisorTaskXml $Name $FromXml)
+    # Keep both possible outcomes if registration or the following readiness check fails.
+    $Change.previousXml = $FromXml
+    $Change.expectedXml = $ToXml
+    $Change.changed = $true
+    Register-ScheduledTask -TaskName $Name -TaskPath '\' -Xml $ToXml -Force -ErrorAction Stop | Out-Null
+    $Change.expectedXml = Get-InstallSupervisorTaskXml $Name $ToXml
+}
+
+function Restore-InstallSupervisorTaskXml([string]$Name, [string]$OriginalXml, [hashtable]$Change) {
+    $current = Get-InstallSupervisorTaskXml $Name @($OriginalXml,$Change.previousXml,$Change.expectedXml)
+    if ($current -cne $OriginalXml) {
+        Register-ScheduledTask -TaskName $Name -TaskPath '\' -Xml $OriginalXml -Force -ErrorAction Stop | Out-Null
+        [void](Get-InstallSupervisorTaskXml $Name $OriginalXml)
+    }
+}
+
+function Convert-InstallSupervisorTaskAction([string]$InstallDir, [hashtable]$Change = @{}) {
     $spec = Get-InstallSupervisorTaskSpec $InstallDir
     $task = Get-ScheduledTask -TaskName $spec.name -TaskPath '\' -ErrorAction Stop
     Assert-InstallSupervisorTask $task $spec -AllowLegacyAction
+    $xmlText = if ($Change.expectedXml) { Get-InstallSupervisorTaskXml $spec.name $Change.expectedXml } else { Get-InstallSupervisorTaskXml $spec.name }
     if (Test-InstallSupervisorTaskAction $task $spec) { return [pscustomobject]@{ task=$task; changed=$false } }
     if ([string]$task.State -in @('Running','Queued')) { throw 'Supervisor task must be stopped before migrating its hidden launcher action.' }
-    $xmlText = Export-ScheduledTask -TaskName $spec.name -TaskPath '\' -ErrorAction Stop
     [xml]$xml = $xmlText
     $namespace = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
     $namespace.AddNamespace('t', 'http://schemas.microsoft.com/windows/2004/02/mit/task')
@@ -109,18 +145,19 @@ function Convert-InstallSupervisorTaskAction([string]$InstallDir) {
     if (-not $exec) { throw 'Supervisor task action XML is missing.' }
     $exec.Command = [string]$spec.executable
     $exec.Arguments = [string]$spec.arguments
-    Register-ScheduledTask -TaskName $spec.name -TaskPath '\' -Xml $xml.OuterXml -Force -ErrorAction Stop | Out-Null
+    Set-InstallSupervisorTaskXml $spec.name $xmlText $xml.OuterXml $Change
     $updated = Get-ScheduledTask -TaskName $spec.name -TaskPath '\' -ErrorAction Stop
     Assert-InstallSupervisorTask $updated $spec
     return [pscustomobject]@{ task=$updated; changed=$true }
 }
 
-function Ensure-InstallSupervisorRecoveryPolicy([string]$InstallDir) {
+function Ensure-InstallSupervisorRecoveryPolicy([string]$InstallDir, [hashtable]$Change = @{}) {
     $spec = Get-InstallSupervisorTaskSpec $InstallDir
     $task = Get-ScheduledTask -TaskName $spec.name -TaskPath '\' -ErrorAction Stop
     Assert-InstallSupervisorTask $task $spec
+    $fromXml = if ($Change.expectedXml) { Get-InstallSupervisorTaskXml $spec.name $Change.expectedXml } else { Get-InstallSupervisorTaskXml $spec.name }
     if (Test-InstallSupervisorRecoveryPolicy $task) { return [pscustomobject]@{ task=$task; changed=$false } }
-    $xml = Export-ScheduledTask -TaskName $spec.name -TaskPath '\' -ErrorAction Stop
+    $xml = $fromXml
     if (-not $xml.Contains('<Triggers />')) { throw 'Supervisor task has an unexpected trigger representation.' }
     if (-not $xml.Contains('<RestartOnFailure>')) {
         $marker = '<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>'
@@ -131,7 +168,7 @@ function Ensure-InstallSupervisorRecoveryPolicy([string]$InstallDir) {
     $start = [DateTime]::Today.ToString('yyyy-MM-ddT00:00:00')
     $triggerXml = '<Triggers><CalendarTrigger><Repetition><Interval>PT1M</Interval><Duration>P1D</Duration><StopAtDurationEnd>false</StopAtDurationEnd></Repetition><StartBoundary>' + $start + '</StartBoundary><Enabled>true</Enabled><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger></Triggers>'
     $xml = $xml.Replace('<Triggers />', $triggerXml)
-    Register-ScheduledTask -TaskName $spec.name -TaskPath '\' -Xml $xml -Force -ErrorAction Stop | Out-Null
+    Set-InstallSupervisorTaskXml $spec.name $fromXml $xml $Change
     $updated = Get-ScheduledTask -TaskName $spec.name -TaskPath '\' -ErrorAction Stop
     Assert-InstallSupervisorTask $updated $spec
     if (-not (Test-InstallSupervisorRecoveryPolicy $updated)) { throw 'Supervisor recovery policy did not activate after task update.' }
@@ -153,12 +190,13 @@ function Wait-InstallSupervisorTaskStopped([string]$InstallDir) {
     throw 'Supervisor task has not exited after lifecycle stop; retaining task and payload.'
 }
 
-function Remove-InstallSupervisorTask([string]$InstallDir) {
+function Remove-InstallSupervisorTask([string]$InstallDir, [string[]]$ExpectedXml) {
     Wait-InstallSupervisorTaskStopped $InstallDir
     $spec = Get-InstallSupervisorTaskSpec $InstallDir
     $task = Get-ScheduledTask -TaskName $spec.name -TaskPath '\' -ErrorAction SilentlyContinue
     if (-not $task) { return }
     Assert-InstallSupervisorTask $task $spec -AllowLegacyAction
+    if ($PSBoundParameters.ContainsKey('ExpectedXml')) { [void](Get-InstallSupervisorTaskXml $spec.name $ExpectedXml) }
     Unregister-ScheduledTask -TaskName $spec.name -TaskPath '\' -Confirm:$false -ErrorAction Stop
 }
 

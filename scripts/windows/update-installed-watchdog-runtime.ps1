@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$InstallDir = "$env:USERPROFILE\.devspace",
-    [string]$SourceDir = $PSScriptRoot,
+    [string]$SourceDir,
     [string]$ExpectedMachineSlug = "",
     [int]$StartupTimeoutSeconds = 30,
     [switch]$AllowHermesBusyTransport,
@@ -9,6 +9,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $PSBoundParameters.ContainsKey('SourceDir')) { $SourceDir = $PSScriptRoot }
 $InstallDir = [IO.Path]::GetFullPath($InstallDir)
 $SourceDir = [IO.Path]::GetFullPath($SourceDir)
 if ($StartupTimeoutSeconds -lt 10 -or $StartupTimeoutSeconds -gt 60) { throw 'StartupTimeoutSeconds must be from 10 through 60.' }
@@ -77,24 +78,26 @@ function Test-UpdateKasperskyEndpointSecurity {
     }
     return $false
 }
-function Copy-UpdateFile([string]$Source, [string]$Destination) {
+function Copy-UpdateFile([string]$Source, [string]$Destination, [string]$ExpectedHash, [switch]$CreateNew) {
     $temporary = "$Destination.update-$PID-$([guid]::NewGuid().ToString('N').Substring(0,8))"
     try {
         [IO.File]::Copy($Source, $temporary, $true)
-        $sourceHash = Get-WatchdogFileSha256 $Source
-        if ((Get-WatchdogFileSha256 $temporary) -ne $sourceHash) { throw "Staged file hash mismatch: $Source" }
+        if ((Get-WatchdogFileSha256 $temporary) -ne $ExpectedHash) { throw "Staged file hash mismatch: $Source" }
         $lastError = ''
         for ($attempt = 0; $attempt -lt 25; $attempt++) {
             try {
-                [IO.File]::Copy($temporary, $Destination, $true)
+                [IO.File]::Copy($temporary, $Destination, (-not $CreateNew))
                 $lastError = ''
                 break
-            } catch [IO.IOException] { $lastError = $_.Exception.Message }
+            } catch [IO.IOException] {
+                if ($CreateNew -and [IO.File]::Exists($Destination)) { throw }
+                $lastError = $_.Exception.Message
+            }
             catch [UnauthorizedAccessException] { $lastError = $_.Exception.Message }
             Start-Sleep -Milliseconds 200
         }
         if ($lastError) { throw "Could not replace $Destination after retrying transient locks: $lastError" }
-        if ((Get-WatchdogFileSha256 $Destination) -ne $sourceHash) { throw "Installed file hash mismatch after copy: $Destination" }
+        if ((Get-WatchdogFileSha256 $Destination) -ne $ExpectedHash) { throw "Installed file hash mismatch after copy: $Destination" }
     } finally { if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) } }
 }
 function Read-UpdateHeartbeat([string]$Name) {
@@ -132,16 +135,17 @@ function Wait-UpdateRolesReady([int]$DashboardPort) {
 function Test-UpdateServiceAcceptable([string]$Name, $Service) {
     if (-not $Service -or $Service.enabled -isnot [bool]) { return $false }
     if (-not $Service.enabled) { return $true }
-    if ($Service.identityConflict) { return $false }
+    if ($Service.identityConflict -or $Service.healthy -isnot [bool]) { return $false }
     if ($Service.healthy) { return $true }
-    if ($Name -eq 'hermes' -and $AllowHermesBusyTransport -and $Service.processFound -and $Service.listenerFound -and $Service.busyIndeterminate) { return $true }
+    if ($Name -eq 'hermes' -and $AllowHermesBusyTransport -and
+        $true.Equals($Service.processFound) -and $true.Equals($Service.listenerFound) -and $true.Equals($Service.busyIndeterminate)) { return $true }
     return $false
 }
 function Assert-UpdateServiceHealth($Snapshot) {
-    if (-not $Snapshot -or -not $Snapshot.services) { throw 'Watchdog health snapshot is unavailable; refusing runtime payload update.' }
+    if (-not $Snapshot -or -not $Snapshot.services) { throw 'Watchdog health snapshot is unavailable.' }
     foreach ($name in @('devspace','hermes','router','ngrok')) {
         $service = Get-WatchdogProperty $Snapshot.services $name $null
-        if (-not (Test-UpdateServiceAcceptable $name $service)) { throw "$name is not healthy or has an identity conflict; refusing runtime payload update." }
+        if (-not (Test-UpdateServiceAcceptable $name $service)) { throw "$name did not report an acceptable service state." }
     }
 }
 function Wait-UpdateServiceHealth {
@@ -158,6 +162,18 @@ function Wait-UpdateServiceHealth {
         }
         Start-Sleep -Milliseconds 500
     } while ($true)
+}
+function Confirm-UpdatedServices([bool]$RouterChanged, [string]$BackupDirectory) {
+    try {
+        if ($RouterChanged) {
+            $liveConfig = Read-WatchdogJson $configPath
+            $restart = Restart-WatchdogManagedService 'router' $configPath $liveConfig
+            if (-not $restart.success) { throw "Router restart failed: $($restart.error)" }
+        }
+        Wait-UpdateServiceHealth
+    } catch {
+        throw "Runtime files were updated, but service verification failed: $($_.Exception.Message) Backup: $BackupDirectory"
+    }
 }
 function Get-UpdateStableHealth([int]$Attempts = 8, [int]$DelayMilliseconds = 750) {
     $consecutiveHealthy = 0
@@ -206,13 +222,14 @@ foreach ($name in $allFiles) {
 $config = Read-WatchdogJson $configPath
 if ([IO.Path]::GetFullPath([string]$config.stateDir) -ne $InstallDir) { throw 'Watchdog stateDir does not match InstallDir.' }
 if ($ExpectedMachineSlug -and [string]$config.machineSlug -cne $ExpectedMachineSlug) { throw "Machine slug mismatch: expected $ExpectedMachineSlug, found $($config.machineSlug)." }
+$plannedRecordHash = Get-WatchdogFileSha256 $recordPath
 $record = Read-WatchdogJson $recordPath
 if ([IO.Path]::GetFullPath([string]$record.installDir) -ne $InstallDir) { throw 'Tray install record belongs to another installation directory.' }
 $supervisorSpec = Get-InstallSupervisorTaskSpec $InstallDir
 $supervisorTask = Get-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction Stop
 Assert-InstallSupervisorTask $supervisorTask $supervisorSpec -AllowLegacyAction
 $previousSupervisorTaskXml = Export-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction Stop
-$supervisorActionChanged = $false
+$supervisorChange = @{ expectedXml=$previousSupervisorTaskXml; changed=$false }
 if ([string]$supervisorTask.State -notin @('Running','Ready')) { throw "Supervisor task is not in a usable state: $($supervisorTask.State)" }
 
 $installedMap = @{}
@@ -221,7 +238,6 @@ foreach ($name in $payloadFiles) {
     if (-not $installedMap.ContainsKey($name)) { throw "Tray install record does not track $name; use the full installer instead." }
     $target = Join-Path $InstallDir $name
     if (-not [IO.File]::Exists($target)) { throw "Installed payload is missing: $target" }
-    if ((Get-WatchdogFileSha256 $target) -ne [string]$installedMap[$name].sha256) { throw "Installed payload changed since the install record: $name" }
 }
 foreach ($name in $backendFiles) {
     $target = Join-Path $InstallDir $name
@@ -237,6 +253,7 @@ foreach ($name in $allFiles) {
     $sourceHash = Get-WatchdogFileSha256 $source
     $targetExists = [IO.File]::Exists($target)
     $targetHash = if ($targetExists) { Get-WatchdogFileSha256 $target } else { '' }
+    if ($name -in $payloadFiles -and $targetHash -ne [string]$installedMap[$name].sha256) { throw "Installed payload changed since the install record: $name" }
     if (-not $targetExists -or -not (Test-UpdateContentEqual $source $target)) {
         if ($name -in $backendFiles -and -not (Test-UpdateBackendBaseline $name $target $targetHash $record $config)) {
             throw "Cannot verify installed backend against its previous version: $name. Preserve the current file and review its changes."
@@ -263,14 +280,15 @@ foreach ($change in $changes) {
         [IO.File]::Copy($target, $backup, $false)
         $hash = Get-WatchdogFileSha256 $backup
         if ($hash -ne $change.targetHash) { throw "Backup hash mismatch for $($change.name)" }
-        $backupFiles += [pscustomobject]@{name=$change.name;path=$backup;sha256=$hash;existed=$true}
+        $backupFiles += [pscustomobject]@{name=$change.name;path=$backup;sha256=$hash;existed=$true;sourceSha256=$change.sourceHash}
     } else {
-        $backupFiles += [pscustomobject]@{name=$change.name;path='';sha256='';existed=$false}
+        $backupFiles += [pscustomobject]@{name=$change.name;path='';sha256='';existed=$false;sourceSha256=$change.sourceHash}
     }
 }
 $recordBackup = Join-Path $backupDir 'watchdog-tray-install.json'
 [IO.File]::Copy($recordPath, $recordBackup, $false)
 $recordBackupHash = Get-WatchdogFileSha256 $recordBackup
+if ($recordBackupHash -ne $plannedRecordHash) { throw 'Install record changed before backup.' }
 $taskBackup = Join-Path $backupDir 'previous-supervisor-task.xml'
 if ([string]::IsNullOrWhiteSpace($previousSupervisorTaskXml)) { throw 'Cannot back up an empty supervisor task definition.' }
 [IO.File]::WriteAllText($taskBackup, $previousSupervisorTaskXml, [Text.Encoding]::Unicode)
@@ -284,22 +302,32 @@ Write-WatchdogAtomicJson (Join-Path $backupDir 'runtime-update-manifest.json') (
 $rolesStopped = $false
 $routerChanged = [bool]($changes.name -contains 'mcp-router.cjs')
 try {
+    $addedFiles = @{}
+    $updatedRecordHash = $null
     $sourceBootstrap = Join-Path $SourceDir 'devspace-watchdog-bootstrap.ps1'
     & $sourceBootstrap -Mode Stop -ConfigPath $configPath -RuntimeDirectory $InstallDir
     Wait-InstallSupervisorTaskStopped $InstallDir
     & $sourceBootstrap -Mode CheckStopped -ConfigPath $configPath -RuntimeDirectory $InstallDir
     $rolesStopped = $true
 
-    foreach ($change in $changes) { Copy-UpdateFile (Join-Path $SourceDir $change.name) (Join-Path $InstallDir $change.name) }
-    foreach ($name in $payloadFiles) {
-        if ($changes.name -notcontains $name) { continue }
-        $entry = $installedMap[$name]
-        $entry.sha256 = Get-WatchdogFileSha256 (Join-Path $InstallDir $name)
+    foreach ($change in $changes) {
+        if ($change.targetExisted -and (Get-WatchdogFileSha256 (Join-Path $InstallDir $change.name)) -ne $change.targetHash) {
+            throw "Installed file changed after backup: $($change.name)"
+        }
+        Copy-UpdateFile (Join-Path $SourceDir $change.name) (Join-Path $InstallDir $change.name) $change.sourceHash -CreateNew:(-not $change.targetExisted)
+        if (-not $change.targetExisted) { $addedFiles[$change.name] = $change.sourceHash }
+    }
+    foreach ($change in $changes) {
+        if ((Get-WatchdogFileSha256 (Join-Path $InstallDir $change.name)) -ne $change.sourceHash) {
+            throw "Installed file changed before writing the install record: $($change.name)"
+        }
+        if ($change.name -in $payloadFiles) { $installedMap[$change.name].sha256 = $change.sourceHash }
     }
     $record | Add-Member -NotePropertyName backendFileHashes -NotePropertyValue $backendHashes -Force
-    Write-WatchdogAtomicJson $recordPath $record
-    $supervisorAction = Convert-InstallSupervisorTaskAction $InstallDir
-    $supervisorActionChanged = [bool]$supervisorAction.changed
+    if ((Get-WatchdogFileSha256 $recordPath) -ne $recordBackupHash) { throw 'Install record changed after backup.' }
+    $updatedRecordHash = Write-WatchdogAtomicJson $recordPath $record -PassThruHash
+    if ((Get-WatchdogFileSha256 $recordPath) -ne $updatedRecordHash) { throw 'Install record changed immediately after writing.' }
+    [void](Convert-InstallSupervisorTaskAction $InstallDir $supervisorChange)
 
     # Run may partially start a role before throwing; rollback must quiesce it again.
     $rolesStopped = $false
@@ -315,20 +343,35 @@ try {
             Wait-InstallSupervisorTaskStopped $InstallDir
         }
         & (Join-Path $SourceDir 'devspace-watchdog-bootstrap.ps1') -Mode CheckStopped -ConfigPath $configPath -RuntimeDirectory $InstallDir
+        if ((Get-WatchdogFileSha256 $recordBackup) -ne $recordBackupHash) { throw 'Install-record rollback backup hash mismatch.' }
+        $currentRecordHash = Get-WatchdogFileSha256 $recordPath
+        if ($currentRecordHash -notin @($recordBackupHash,$updatedRecordHash)) { throw 'Rollback found an unrecognized install record.' }
+        foreach ($item in $backupFiles) {
+            if ($item.existed -and (Get-WatchdogFileSha256 $item.path) -ne $item.sha256) {
+                throw "Rollback backup hash mismatch: $($item.name)"
+            }
+            $target = Join-Path $InstallDir $item.name
+            if ($item.existed -and (Get-WatchdogFileSha256 $target) -notin @($item.sha256,$item.sourceSha256)) {
+                throw "Rollback found an unrecognized installed file: $target"
+            }
+            if (-not $item.existed -and [IO.File]::Exists($target) -and
+                ((-not $addedFiles.ContainsKey($item.name)) -or (Get-WatchdogFileSha256 $target) -ne $addedFiles[$item.name])) {
+                throw "Rollback found an unrecognized added file: $target"
+            }
+        }
+        if ($supervisorChange.changed) {
+            Restore-InstallSupervisorTaskXml $supervisorSpec.name $previousSupervisorTaskXml $supervisorChange
+        }
         foreach ($item in $backupFiles) {
             $target = Join-Path $InstallDir $item.name
             if ([bool]$item.existed) {
-                if ((Get-WatchdogFileSha256 $item.path) -ne [string]$item.sha256) { throw "Rollback backup hash mismatch: $($item.name)" }
-                Copy-UpdateFile $item.path $target
+                Copy-UpdateFile $item.path $target $item.sha256
             } elseif ([IO.File]::Exists($target)) {
+                if ((Get-WatchdogFileSha256 $target) -ne $addedFiles[$item.name]) { throw "Added file changed during rollback: $target" }
                 [IO.File]::Delete($target)
             }
         }
-        if ((Get-WatchdogFileSha256 $recordBackup) -ne $recordBackupHash) { throw 'Install-record rollback backup hash mismatch.' }
-        Copy-UpdateFile $recordBackup $recordPath
-        if ($supervisorActionChanged -and $previousSupervisorTaskXml) {
-            Register-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -Xml $previousSupervisorTaskXml -Force -ErrorAction Stop | Out-Null
-        }
+        Copy-UpdateFile $recordBackup $recordPath $recordBackupHash
         & (Join-Path $InstallDir 'devspace-watchdog-bootstrap.ps1') -Mode Run -ConfigPath $configPath
         Start-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction Stop
         if (-not (Wait-UpdateRolesReady ([int](Get-WatchdogControlSettings $config).dashboardPort))) {
@@ -338,13 +381,6 @@ try {
     throw "Runtime update failed and payload was restored: $failure. Backup: $backupDir"
 }
 
-if ($routerChanged) {
-    $liveConfig = Read-WatchdogJson $configPath
-    $restart = Restart-WatchdogManagedService 'router' $configPath $liveConfig
-    if (-not $restart.success) {
-        throw "Runtime files were updated, but Router restart failed: $($restart.error). Backup: $backupDir"
-    }
-}
-Wait-UpdateServiceHealth
+Confirm-UpdatedServices -RouterChanged $routerChanged -BackupDirectory $backupDir
 Write-Host "Watchdog runtime update complete. Backup: $backupDir" -ForegroundColor Green
 } finally { Exit-StackOperation $lease }

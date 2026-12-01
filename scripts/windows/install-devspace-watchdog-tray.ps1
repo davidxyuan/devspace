@@ -235,9 +235,8 @@ $previousRecord = if ([IO.File]::Exists($recordPath)) { [IO.File]::ReadAllBytes(
 $recordChanged = $false
 $supervisorTask = Get-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction SilentlyContinue
 if ($supervisorTask) { Assert-InstallSupervisorTask $supervisorTask $supervisorSpec -AllowLegacyAction }
-$previousSupervisorTaskXml = if ($supervisorTask) { Export-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction Stop } else { $null }
-$supervisorRecoveryPolicyChanged = $false
-$supervisorActionChanged = $false
+$previousSupervisorTaskXml = if ($supervisorTask) { Get-InstallSupervisorTaskXml $supervisorSpec.name } else { $null }
+$supervisorChange = @{ expectedXml=$previousSupervisorTaskXml; changed=$false }
 
 try {
     if (-not $PSCmdlet.ShouldProcess($InstallDir, "install and start DevSpace Watchdog Tray")) { return }
@@ -402,15 +401,14 @@ try {
         $taskSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
         Register-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -Action $action -Principal $principal -Settings $taskSettings -ErrorAction Stop | Out-Null
         $supervisorTaskCreated = $true
+        $supervisorChange.expectedXml = Get-InstallSupervisorTaskXml $supervisorSpec.name
     }
     if ($supervisorTask) {
-        $supervisorAction = Convert-InstallSupervisorTaskAction $InstallDir
+        $supervisorAction = Convert-InstallSupervisorTaskAction $InstallDir $supervisorChange
         $supervisorTask = $supervisorAction.task
-        $supervisorActionChanged = [bool]$supervisorAction.changed
     }
-    $supervisorRecovery = Ensure-InstallSupervisorRecoveryPolicy $InstallDir
+    $supervisorRecovery = Ensure-InstallSupervisorRecoveryPolicy $InstallDir $supervisorChange
     $supervisorTask = $supervisorRecovery.task
-    $supervisorRecoveryPolicyChanged = [bool]$supervisorRecovery.changed
     Assert-InstallSupervisorTask $supervisorTask $supervisorSpec
     Write-InstallerJson $recordPath $manifest
     $recordChanged = $true
@@ -457,15 +455,18 @@ try {
     $rolesStopped = $false
     try { $rolesStopped = Invoke-InstalledWatchdogBootstrap "CheckStopped" } catch { }
     if ($rolesStopped -and -not $trayStillRunning -and -not $hostStillRunning -and -not $remainingDashboardOwners.Count) {
-        if ($supervisorTaskCreated) { Remove-InstallSupervisorTask $InstallDir }
-        elseif ($supervisorTask) {
-            Wait-InstallSupervisorTaskStopped $InstallDir
-            if (($supervisorRecoveryPolicyChanged -or $supervisorActionChanged) -and $previousSupervisorTaskXml) {
-                Register-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -Xml $previousSupervisorTaskXml -Force -ErrorAction Stop | Out-Null
-                $supervisorTask = Get-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction Stop
-                Assert-InstallSupervisorTask $supervisorTask $supervisorSpec -AllowLegacyAction
+        try {
+            if ($supervisorTaskCreated) {
+                Remove-InstallSupervisorTask $InstallDir -ExpectedXml @($supervisorChange.expectedXml,$supervisorChange.previousXml)
+            } elseif ($supervisorTask) {
+                Wait-InstallSupervisorTaskStopped $InstallDir
+                if ($supervisorChange.changed) {
+                    Restore-InstallSupervisorTaskXml $supervisorSpec.name $previousSupervisorTaskXml $supervisorChange
+                    $supervisorTask = Get-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction Stop
+                    Assert-InstallSupervisorTask $supervisorTask $supervisorSpec -AllowLegacyAction
+                }
             }
-        }
+        } catch { throw "Tray installation failed: $($failure.Exception.Message). Supervisor rollback needs attention: $($_.Exception.Message). Backup: $backupPath" }
         foreach ($item in $overwritten) {
             $source = Join-Path $payloadPath $item.name; $target = Join-Path $InstallDir $item.name
             if (-not [System.IO.File]::Exists($source) -or (Get-WatchdogFileSha256 $source) -ne $item.sha256) { throw "Rollback backup is missing or corrupt: $source" }

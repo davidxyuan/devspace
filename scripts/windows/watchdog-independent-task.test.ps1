@@ -40,11 +40,28 @@ Write-Host 'Independent supervisor task: exact identity, cleanup, changed action
 # Exercise legacy supervisor recovery-policy migration without registering a real task.
 $script:task = [pscustomobject]@{TaskName=$spec.name;TaskPath='\';Actions=@([pscustomobject]@{Execute=$spec.executable;Arguments=$spec.arguments});Principal=[pscustomobject]@{UserId=$spec.user;LogonType='Interactive';RunLevel='Limited'};Triggers=@();Settings=[pscustomobject]@{Enabled=$true;MultipleInstances='IgnoreNew';ExecutionTimeLimit='PT0S';RestartCount=0;RestartInterval=$null}}
 $script:migrationXml=''
-function Export-ScheduledTask { param($TaskName,$TaskPath) return '<?xml version="1.0" encoding="UTF-16"?><Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Settings><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy></Settings><Triggers /></Task>' }
+function Export-ScheduledTask {
+    param($TaskName,$TaskPath)
+    if ($script:migrationXml) { return $script:migrationXml }
+    return '<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><RegistrationInfo><Description>original</Description></RegistrationInfo><Triggers /><Settings><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy></Settings><Actions><Exec><Command>fixture.exe</Command></Exec></Actions></Task>'
+}
 function Register-ScheduledTask { param($TaskName,$TaskPath,$Xml,[switch]$Force) $script:migrationXml=$Xml; $script:task.Settings.RestartCount=3; $script:task.Settings.RestartInterval='PT1M'; $script:task.Triggers=@([pscustomobject]@{Enabled=$true;DaysInterval=1;StartBoundary='2026-09-10T00:00:00';CimClass=[pscustomobject]@{CimClassName='MSFT_TaskDailyTrigger'};Repetition=[pscustomobject]@{Interval='PT1M';Duration='P1D';StopAtDurationEnd=$false}}); return $script:task }
-$migrated=Ensure-InstallSupervisorRecoveryPolicy (Join-Path $env:TEMP 'devspace task test')
+$originalXml=Export-ScheduledTask
+$change=@{expectedXml=$originalXml;changed=$false}
+$migrated=Ensure-InstallSupervisorRecoveryPolicy (Join-Path $env:TEMP 'devspace task test') $change
 if (-not $migrated.changed -or -not (Test-InstallSupervisorRecoveryPolicy $migrated.task) -or $script:migrationXml -notmatch '<RestartOnFailure>' -or $script:migrationXml -notmatch '<CalendarTrigger>') { throw 'Legacy supervisor recovery policy migration failed.' }
 Write-Host 'Supervisor recovery policy migration to minute trigger passed.'
+$managedXml=$script:migrationXml
+$script:migrationXml=$managedXml.Replace('>original<','>edited<')
+$beforeRemoval=$script:removed
+try {
+    Remove-InstallSupervisorTask (Join-Path $env:TEMP 'devspace task test') -ExpectedXml @($change.expectedXml,$change.previousXml)
+    throw 'Edited task accepted for removal.'
+} catch { if ($_.Exception.Message -notlike 'Supervisor task definition changed*') { throw } }
+if ($script:removed -ne $beforeRemoval) { throw 'Cleanup removed the edited task.' }
+$script:migrationXml=$managedXml
+Restore-InstallSupervisorTaskXml $spec.name $originalXml $change
+if ($script:migrationXml -cne $originalXml) { throw 'Recovery policy rollback lost the original task.' }
 # Exercise actual installer registration and record rollback branches without scheduling anything.
 $tokens=$null; $errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'install-devspace-watchdog-tray.ps1'),[ref]$tokens,[ref]$errors)
@@ -71,6 +88,7 @@ if ($errors.Count) { throw $errors[0] }
 }
 $create=$ast.Find({param($n) $n -is [Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '-not $supervisorTask'},$true)
 $supervisorSpec=$spec; $supervisorTask=$null; $supervisorTaskCreated=$false; $script:registrations=0; $script:failRegistration=$false
+$supervisorChange=@{expectedXml=$null;changed=$false}
 function New-ScheduledTaskAction { param($Execute,$Argument) if ($Execute -ne $spec.executable -or $Argument -cne $spec.arguments) { throw 'Wrong action' }; return @{} }
 function New-ScheduledTaskPrincipal { param($UserId,$LogonType,$RunLevel) if ($UserId -ne $spec.user -or $LogonType -ne 'Interactive' -or $RunLevel -ne 'Limited') { throw 'Wrong principal' }; return @{} }
 function New-ScheduledTaskSettingsSet { param($ExecutionTimeLimit,$MultipleInstances,[switch]$AllowStartIfOnBatteries,[switch]$DontStopIfGoingOnBatteries,$RestartCount,$RestartInterval) if ($ExecutionTimeLimit -ne [TimeSpan]::Zero -or $MultipleInstances -ne 'IgnoreNew' -or -not $AllowStartIfOnBatteries -or -not $DontStopIfGoingOnBatteries -or $RestartCount -ne 3 -or $RestartInterval -ne (New-TimeSpan -Minutes 1)) { throw 'Wrong settings' }; return @{} }
