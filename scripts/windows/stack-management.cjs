@@ -5,7 +5,7 @@ const path = require("node:path");
 const os = require("node:os");
 const crypto = require("node:crypto");
 const { execFile } = require("node:child_process");
-const { buildNodeCandidate, devspaceEntrypoint } = require("./stack-node-build.cjs");
+const { buildNodeCandidate, devspaceEntrypoint, probeDevspaceHelp } = require("./stack-node-build.cjs");
 const { readReleasePolicy, installationTarget } = require("./stack-release-policy.cjs");
 const RELEASE_POLICY = readReleasePolicy();
 
@@ -206,6 +206,15 @@ async function collectInventory(options = {}) {
   const cache = options.cache || {}, remoteCache = cache.remote || (cache.remote = {});
   const configPath = path.join(installDir, "devspace-watchdog.config.json"), config = json(configPath);
   const blockers = exists(configPath) && !config ? ["既有 Watchdog 設定損壞；請先修復，未覆寫設定。"] : [];
+  const jsoncPath = path.join(installDir, "config.jsonc");
+  const settingsPath = exists(jsoncPath) ? jsoncPath : path.join(installDir, "config.json");
+  let settings;
+  try {
+    settings = settingsPath === jsoncPath ? require("./stack-jsonc-settings.cjs").readSettings(settingsPath) : json(settingsPath);
+  } catch { settings = null; }
+  const settingsValid = Boolean(settings && typeof settings === "object" && !Array.isArray(settings));
+  if (exists(settingsPath) && !settingsValid) blockers.push("既有 DevSpace 設定無法讀取，請先修復。");
+  const installedConfig = Boolean(config && settingsValid);
   const w = config || {}, home = options.homeDir || os.homedir(), local = env.LOCALAPPDATA || path.join(home, "AppData", "Local");
   const manifest = json(path.join(packageRoot, "scripts", "windows", "tested-stack-manifest.json")) || {};
   const toolPaths = {
@@ -324,7 +333,6 @@ async function collectInventory(options = {}) {
       const latest = entry.latest, current = latest.state === "current" && now - Date.parse(latest.checkedAt) < TTL;
       const updateAvailable = entry.source.kind === "npm" ? newerVersion(latest.version, entry.installedVersion) === true : latest.comparison === "ahead";
       const devspaceConflict = entry.id === "devspace-official" && activeRoot && !samePath(activeRoot, entry.path);
-      const installedConfig = Boolean(config && json(path.join(installDir, "config.json")));
       const installReason = devspaceConflict ? "另一個 DevSpace 來源已啟用，禁止隱含切換。" : !installedConfig ? "請先使用一鍵安裝精靈設定工作目錄與連線。" : !current && entry.id !== "devspace-tray-fork" ? "先檢查更新，取得可驗證的安裝版本。" : null;
       entry.actions = [
         { id: "install", label: "安裝", enabled: missing && !installReason && !blockers.length, reason: missing ? installReason : "已偵測到安裝，不重複安裝。" },
@@ -346,6 +354,7 @@ async function collectInventory(options = {}) {
   }
   components.sort((a, b) => Object.keys(LABELS).indexOf(a.id) - Object.keys(LABELS).indexOf(b.id));
   const evidence = { installDir, packageRoot, configurationFingerprint: hash(textFile(configPath)), components: components.map(({ id, installState, installedVersion, path: p, source, activationKind, previousManagementRoot }) => ({ id, installState, installedVersion, path: p, source, activationKind, previousManagementRoot })) };
+  evidence.devspaceSettings = [path.basename(settingsPath), fileHash(settingsPath)];
   const inventory = { schemaVersion: 1, release: { id: RELEASE_POLICY.id, channel: RELEASE_POLICY.channel }, installDir, packageRoot, revision: hash(JSON.stringify(evidence)), configurationFingerprint: evidence.configurationFingerprint, checkedAt, remoteCheckedAt: components.map((c) => c.latest.checkedAt).filter(Boolean).sort().at(-1) || null, refreshing: false, components, blockers };
   return inventory;
 }
@@ -476,7 +485,7 @@ async function executeComponentAction(plan, callbacks = {}) {
       candidate = { kind: plan.componentId === "devspace-tray-fork" && plan.activationKind === "management" ? "management" : "devspace", componentId: plan.componentId, root, version: productVersion(root), commit: target.commit, cliPath: devspaceEntrypoint(root), nodePath: tool("node").path, installerPath: path.join(root, "scripts", "windows", plan.componentId === "devspace-tray-fork" ? "install-devspace-watchdog-tray.ps1" : "install-devspace-watchdog.ps1") };
       if (!exists(candidate.cliPath)) throw new Error("候選 DevSpace 執行入口不存在。");
       await invoke(tool("node").path, ["--check", candidate.cliPath]);
-      await invoke(tool("node").path, [candidate.cliPath, "help"], { cwd: root });
+      await probeDevspaceHelp(tool("node").path, candidate.cliPath, invoke);
       if (plan.componentId === "devspace-tray-fork" && (!exists(candidate.installerPath) || !exists(path.join(root, "scripts", "windows", "devspace-watchdog-tray-ui.ps1")))) throw new Error("此 Fork 版本未包含所需 Tray 安裝檔。");
     }
     if (target.version && candidate.version !== target.version) throw new Error("候選程式版本與遠端資訊不符。");

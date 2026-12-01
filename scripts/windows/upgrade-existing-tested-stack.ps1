@@ -291,6 +291,7 @@ foreach ($required in @($CapabilityHelper, $WatchdogSource, $MigrationSource)) {
 . $CapabilityHelper
 
 $InstallDir = [IO.Path]::GetFullPath($InstallDir)
+if ([IO.File]::Exists((Join-Path $InstallDir 'config.jsonc'))) { Fail 'The historical tested pair cannot manage config.jsonc. Open the current DevSpace Stack Setup.' }
 $config = Read-Json (Join-Path $InstallDir "config.json")
 $auth = Read-Json (Join-Path $InstallDir "auth.json")
 $watchdogPath = Join-Path $InstallDir "devspace-watchdog.config.json"

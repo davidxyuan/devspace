@@ -23,8 +23,14 @@ param(
 
 $ErrorActionPreference = "Stop"
 $FallbackRawBase = "https://raw.githubusercontent.com/davidxyuan/devspace/codex/windows-fixed-port-conflicts"
-$configExists = Test-Path (Join-Path $InstallDir "config.json")
-$watchdogExists = Test-Path (Join-Path $InstallDir "devspace-watchdog.config.json")
+$configExists = Test-Path -LiteralPath (Join-Path $InstallDir "config.json")
+$watchdogExists = Test-Path -LiteralPath (Join-Path $InstallDir "devspace-watchdog.config.json")
+if (Test-Path -LiteralPath (Join-Path $InstallDir 'config.jsonc')) {
+    throw 'The historical tested pair cannot manage config.jsonc. Open the current DevSpace Stack Setup.'
+}
+if (-not $configExists -and ((Test-Path -LiteralPath (Join-Path $InstallDir 'auth.json')) -or (Test-Path -LiteralPath (Join-Path $InstallDir 'config.json.v1.0.bak')))) {
+    throw 'Existing DevSpace data was found without its settings. Recover the configuration before installing.'
+}
 $repoArtifacts = (Test-Path (Join-Path $InstallRoot "devspace")) -or (Test-Path (Join-Path $InstallRoot "hermes-gpt"))
 if ($configExists -xor $watchdogExists) {
     throw "AUTO DETECTION REFUSED: partial/unknown existing installation. No files were changed."

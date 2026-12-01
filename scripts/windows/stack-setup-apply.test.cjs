@@ -43,6 +43,9 @@ const { installerParameters, applySetup } = require("./stack-setup-apply.cjs");
     calls.push({ file, args, options });
     if (file === process.execPath && args[0] === path.join(packageRoot, "dist", "cli.js") && args[1] === "help") {
       cliProbeCount += 1;
+      assert.equal(options.env.DEVSPACE_CONFIG_DIR, path.join(options.cwd, "config"));
+      assert.equal(options.env.DEVSPACE_STATE_DIR, path.join(options.cwd, "state"));
+      assert.notEqual(options.cwd, packageRoot);
       if (cliProbeCount === 1) throw new Error("fixture missing dependencies");
     }
   };

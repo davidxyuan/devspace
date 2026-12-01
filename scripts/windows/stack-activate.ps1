@@ -167,6 +167,8 @@ try {
     $legacyProcesses = @(Get-InstallLegacyProcessSnapshots $InstallDir)
     $logicalQuiesceMarker = Join-Path ([string]$config.stateDir) 'legacy-watchdog-poller.disabled'
     $transactionPaths = @($configPath,(Join-Path $InstallDir 'config.json'),(Join-Path $InstallDir 'auth.json'),(Join-Path $InstallDir 'watchdog-tray-state.json'),$logicalQuiesceMarker)
+    $jsoncPath = Join-Path $InstallDir 'config.jsonc'
+    if ([IO.File]::Exists($jsoncPath)) { $transactionPaths += $jsoncPath }
     $phase = 'start transaction'
     $transaction = Start-InstallTransaction $InstallDir $transactionPaths $tasks $legacyProcesses
     $phase = 'quiesce legacy tasks'

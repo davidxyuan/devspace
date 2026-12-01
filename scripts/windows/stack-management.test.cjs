@@ -83,6 +83,14 @@ function hermesStagingPlan(inventory, id, actionId) {
 
   let i = await collect();
   assert.equal(networkCalls, 0, "local inventory never performs remote requests");
+  const jsoncPath = path.join(installDir, "config.jsonc");
+  write(jsoncPath, '{ "configVersion": 1, /* settings */ }');
+  const modern = await collect();
+  assert.notEqual(modern.revision, i.revision);
+  assert.deepEqual(modern.blockers, []);
+  write(jsoncPath, "unreadable");
+  assert.ok((await collect()).blockers.length);
+  fs.unlinkSync(jsoncPath);
   assert.equal(component(i, "node").installedVersion, "24.14.0");
   assert.equal(component(i, "node").detail, "");
   const expectedGitPath = process.platform === "win32" && /[\\/]mingw64[\\/]bin[\\/]git\.exe$/i.test(gitPath)

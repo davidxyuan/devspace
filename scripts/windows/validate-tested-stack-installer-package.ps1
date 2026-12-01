@@ -32,6 +32,7 @@ $required = @(
     "uninstall-devspace-watchdog-tray.ps1",
     "restore-old-watchdog.ps1",
     "devspace-stack-setup.cjs",
+    "stack-jsonc-settings.cjs",
     "devspace-stack-setup.html",
     "devspace-stack-setup.test.cjs",
     "install-devspace-stack.ps1", "install-devspace-stack.cmd", "build-oneclick-package.ps1",

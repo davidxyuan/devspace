@@ -1,6 +1,7 @@
 "use strict";
 const fs = require("node:fs");
 const path = require("node:path");
+const { probeDevspaceHelp } = require("./stack-node-build.cjs");
 const { readJson, writeJson, managementDir } = require("./stack-jobs.cjs");
 
 function powershellPath() { return path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"); }
@@ -66,7 +67,7 @@ async function applySetup(setup, context, run) {
   const parameters = installerParameters(setup, context);
   if (parameters.CliPath) {
     if (!fs.existsSync(parameters.CliPath)) throw new Error("This package is missing the built DevSpace CLI.");
-    try { await run(process.execPath, [parameters.CliPath, "help"], { cwd: context.packageRoot }); }
+    try { await probeDevspaceHelp(process.execPath, parameters.CliPath, run); }
     catch {
       const npmCli = path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
       if (!fs.existsSync(npmCli)) throw new Error("npm is missing beside the selected Node runtime. Repair Node.js LTS and reopen Setup.");
@@ -75,7 +76,7 @@ async function applySetup(setup, context, run) {
         npmOptions.env = { ...npmOptions.env, npm_config_strict_ssl: "false", NODE_TLS_REJECT_UNAUTHORIZED: "0" };
       }
       await run(process.execPath, [npmCli, fs.existsSync(path.join(context.packageRoot, "package-lock.json")) ? "ci" : "install", "--omit=dev", "--no-audit", "--no-fund"], npmOptions);
-      await run(process.execPath, [parameters.CliPath, "help"], { cwd: context.packageRoot });
+      await probeDevspaceHelp(process.execPath, parameters.CliPath, run);
     }
   }
   // Splat JSON in PowerShell: arrays and literal path characters survive native CLI parsing.

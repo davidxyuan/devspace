@@ -23,6 +23,7 @@
   "publishConfig": {
     "access": "public"
   },
+  "bundleDependencies": ["jsonc-parser"],
   "scripts": {
     "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
     "build": "npm run clean && npm run build:app && tsc -p tsconfig.build.json",
@@ -55,6 +56,7 @@
     "diff": "^8.0.3",
     "drizzle-orm": "^0.45.2",
     "express": "^5.2.1",
+    "jsonc-parser": "3.3.1",
     "lucide": "^1.24.0",
     "react": "^19.2.6",
     "react-dom": "^19.2.6",

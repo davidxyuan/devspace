@@ -62,10 +62,11 @@ foreach ($original in $retiredBackups) {
     if (-not [System.IO.File]::Exists($source) -or (Get-RestoreFileSha256 $source) -ne [string]$original.sha256) { throw "Retired file backup is missing or corrupt: $source" }
     if ([System.IO.File]::Exists($target) -and (Get-RestoreFileSha256 $target) -ne [string]$original.sha256) { throw "Retired file was replaced after installation; refusing to overwrite $target." }
 }
+$devspaceConfigName = if ([IO.File]::Exists((Join-Path $InstallDir 'config.jsonc'))) { 'config.jsonc' } else { 'config.json' }
 foreach ($item in @($manifest.configBackups)) {
     $targetName = [System.IO.Path]::GetFileName([string]$item.targetName)
     $backupName = [System.IO.Path]::GetFileName([string]$item.backupName)
-    if ($targetName -notin @("devspace-watchdog.config.json", "config.json") -or $backupName -ne "pre-install-$targetName") { throw "Backup manifest contains an unsupported configuration target." }
+    if ($targetName -notin @("devspace-watchdog.config.json", $devspaceConfigName) -or $backupName -ne "pre-install-$targetName") { throw "Backup manifest contains an unsupported configuration target." }
     $source = Join-Path (Join-Path $BackupPath "payload") $backupName
     if (-not [System.IO.File]::Exists($source) -or (Get-RestoreFileSha256 $source) -ne [string]$item.sha256) { throw "Configuration backup is missing or corrupt: $targetName" }
 }
@@ -119,7 +120,7 @@ if ($PSCmdlet.ShouldProcess($InstallDir, "stop Tray, restore pre-Tray configurat
     foreach ($item in @($manifest.configBackups)) {
         $targetName = [System.IO.Path]::GetFileName([string]$item.targetName)
         $backupName = [System.IO.Path]::GetFileName([string]$item.backupName)
-        if ($targetName -notin @("devspace-watchdog.config.json", "config.json") -or $backupName -ne "pre-install-$targetName") { throw "Backup manifest contains an unsupported configuration target." }
+        if ($targetName -notin @("devspace-watchdog.config.json", $devspaceConfigName) -or $backupName -ne "pre-install-$targetName") { throw "Backup manifest contains an unsupported configuration target." }
         $source = Join-Path (Join-Path $BackupPath "payload") $backupName
         if (-not [System.IO.File]::Exists($source) -or (Get-RestoreFileSha256 $source) -ne [string]$item.sha256) { throw "Configuration backup is missing or corrupt: $targetName" }
         $target = Join-Path $InstallDir $targetName

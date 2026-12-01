@@ -252,7 +252,8 @@ try {
             $overwritten += [pscustomobject]@{ name=$name; sha256=(Get-WatchdogFileSha256 $backupFile) }
         } elseif ($name -in $files) { $createdTargets += $name }
     }
-    foreach ($name in @("devspace-watchdog.config.json", "config.json")) {
+    $devspaceConfigName = if ([IO.File]::Exists((Join-Path $InstallDir 'config.jsonc'))) { 'config.jsonc' } else { 'config.json' }
+    foreach ($name in @("devspace-watchdog.config.json", $devspaceConfigName)) {
         $source = Join-Path $InstallDir $name
         if ($originalTransaction) {
             $original = @($originalTransaction.files | Where-Object { [IO.Path]::GetFullPath([string]$_.target) -eq $source })

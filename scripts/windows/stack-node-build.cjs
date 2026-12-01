@@ -1,6 +1,19 @@
 "use strict";
 const fs = require("node:fs");
 const path = require("node:path");
+const os = require("node:os");
+
+function candidateEnvironment(dir) {
+  return { ...process.env, DEVSPACE_CONFIG_DIR: path.join(dir, "config"), DEVSPACE_STATE_DIR: path.join(dir, "state"),
+    DEVSPACE_WORKTREE_ROOT: path.join(dir, "worktrees"), DEVSPACE_AGENT_DIR: path.join(dir, "agents") };
+}
+
+async function probeDevspaceHelp(node, cli, invoke) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "devspace-help-"));
+  try {
+    return await invoke(node, [cli, "help"], { cwd: dir, env: candidateEnvironment(dir) });
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+}
 
 function devspaceEntrypoint(root) {
   const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
@@ -37,7 +50,7 @@ async function buildNodeCandidate({ root, stage, node, npm, invoke, windowsTests
     if (installed.stdout.trim() !== match[2]) throw new Error("候選建置工具版本與宣告不符。");
     bin = path.join(toolsRoot, "node_modules", ".bin");
   }
-  const environment = { ...process.env };
+  const environment = candidateEnvironment(path.join(stage, "build-profile"));
   const pathKey = Object.keys(environment).find(k => k.toLowerCase() === "path") || "PATH";
   environment[pathKey] = [bin, path.dirname(node), environment[pathKey] || ""].join(path.delimiter);
   const run = args => invoke(node, [cli, ...args], { cwd: root, env: environment });
@@ -47,4 +60,4 @@ async function buildNodeCandidate({ root, stage, node, npm, invoke, windowsTests
   if (windowsTests) await run(["run", "test:windows-watchdog"]);
   return { packageManager: declared || "npm", lockfile: manager === "pnpm" ? "pnpm-lock.yaml" : "package-lock.json" };
 }
-module.exports = { buildNodeCandidate, devspaceEntrypoint };
+module.exports = { buildNodeCandidate, devspaceEntrypoint, probeDevspaceHelp };

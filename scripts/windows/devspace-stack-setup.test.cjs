@@ -33,7 +33,9 @@ async function main() {
   const packageJson = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
   assert.equal(packageJson.bin?.["devspace-stack"], "scripts/windows/devspace-stack-setup.cjs");
 
-  const cliHelp = spawnSync(process.execPath, [path.join(repoRoot, "dist", "cli.js"), "help"], { encoding: "utf8" });
+  const { probeDevspaceHelp } = require("./stack-node-build.cjs");
+  const cliHelp = await probeDevspaceHelp(process.execPath, path.join(repoRoot, "dist", "cli.js"),
+    (node, args, options) => spawnSync(node, args, { ...options, encoding: "utf8" }));
   assert.equal(cliHelp.status, 0, cliHelp.stderr || "devspace help failed");
   assert.match(cliHelp.stdout, /devspace stack\s+Open the Windows Stack Setup \/ Update Dashboard/);
 
@@ -111,6 +113,35 @@ async function main() {
     }));
     assert.equal(blankCredentialApply.status, 400);
     assert.match(blankCredentialApply.body, /ngrok Auth Token is required/);
+    const getStatus = async () => JSON.parse((await request(baseUrl + "api/status")).body);
+    const jsonc = path.join(isolated, "config.jsonc");
+    const active = '{ // keep this comment\n "configVersion":1, "workspaces":{"allowedRoots":["C:/專案"]}, }';
+    fs.writeFileSync(jsonc, active);
+    const modern = await getStatus();
+    assert.equal(modern.state, "Existing");
+    assert.equal(modern.defaults.allowedRoots, "C:/專案");
+    assert.notEqual(modern.configurationFingerprint, status.configurationFingerprint);
+    fs.appendFileSync(jsonc, "\n");
+    const staleForm = await request(baseUrl + "api/apply", mutationOptions, JSON.stringify(modern));
+    assert.equal(staleForm.status, 400);
+    assert.match(staleForm.body, /Configuration changed/);
+    fs.writeFileSync(jsonc, "invalid");
+    assert.equal((await getStatus()).state, "Ambiguous", "a broken active file cannot fall back to legacy settings");
+    fs.writeFileSync(jsonc, active);
+    const oldWatchdog = fs.readFileSync(watchdogConfig);
+    fs.unlinkSync(watchdogConfig);
+    fs.unlinkSync(path.join(isolated, "config.json"));
+    assert.equal((await getStatus()).state, "Partial");
+    fs.unlinkSync(jsonc);
+    for (const name of ["auth.json", "config.json.v1.0.bak"]) {
+      const file = path.join(isolated, name);
+      fs.writeFileSync(file, "{}");
+      assert.equal((await getStatus()).state, "Partial");
+      fs.unlinkSync(file);
+    }
+    assert.equal((await getStatus()).state, "Fresh");
+    fs.writeFileSync(watchdogConfig, oldWatchdog);
+    fs.writeFileSync(path.join(isolated, "config.json"), "{}");
     const currentInstaller = await request(`${baseUrl}api/components/action`, mutationOptions, "{}");
     assert.equal(currentInstaller.status, 400);
     assert.doesNotMatch(currentInstaller.body, /management package changed/, "A newly opened installer may replace the previous management package");
