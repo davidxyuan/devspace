@@ -20,9 +20,13 @@ async function smoke(packageRoot) {
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(DEVSPACE_|PORT$|HOST$)/i.test(key)));
     const configDir = path.join(temp, "config"), stateDir = path.join(temp, "state");
     fs.mkdirSync(configDir);
-    fs.writeFileSync(path.join(configDir, "config.json"), JSON.stringify({ allowedRoots: [temp], stateDir }));
     const base = `http://127.0.0.1:${port}`;
+    fs.writeFileSync(path.join(configDir, "config.json"), JSON.stringify({
+      host: "127.0.0.1", port, publicBaseUrl: base, allowedRoots: [temp], stateDir,
+      worktreeRoot: path.join(temp, "worktrees"),
+    }));
     Object.assign(env, {
+      HOME: temp, USERPROFILE: temp,
       HOST: "127.0.0.1", PORT: String(port), DEVSPACE_CONFIG_DIR: configDir,
       DEVSPACE_STATE_DIR: stateDir, DEVSPACE_WORKTREE_ROOT: path.join(temp, "worktrees"),
       DEVSPACE_AGENT_DIR: path.join(temp, "agents"), DEVSPACE_PUBLIC_BASE_URL: base,

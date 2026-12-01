@@ -11,7 +11,8 @@ function candidateEnvironment(dir) {
 async function probeDevspaceHelp(node, cli, invoke) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "devspace-help-"));
   try {
-    return await invoke(node, [cli, "help"], { cwd: dir, env: candidateEnvironment(dir) });
+    const env = { ...candidateEnvironment(dir), HOME: dir, USERPROFILE: dir };
+    return await invoke(node, [cli, "help"], { cwd: dir, env });
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
