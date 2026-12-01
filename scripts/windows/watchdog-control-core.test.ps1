@@ -79,7 +79,11 @@ try {
     $configPath = Join-Path $tempRoot "devspace-watchdog.config.json"
     $devspaceConfigPath = Join-Path $tempRoot "config.json"
     $config = New-TestConfig $tempRoot
-    Write-WatchdogAtomicJson $configPath $config 30
+    Assert-Equal "default JSON writes return no value" (@(Write-WatchdogAtomicJson $configPath $config 30).Count) 0
+    $originalHash = Get-WatchdogFileSha256 $configPath
+    $writtenHash = Write-WatchdogAtomicJson $configPath $config 30 -PassThruHash
+    Assert-Equal "returned hash describes the original JSON encoding" $writtenHash $originalHash
+    Assert-Equal "returned hash matches the published bytes" $writtenHash (Get-WatchdogFileSha256 $configPath)
     Write-WatchdogAtomicJson $devspaceConfigPath ([pscustomobject]@{host="127.0.0.1";port=17676;allowedRoots=@($tempRoot);publicBaseUrl=$config.publicBaseUrl}) 10
 
     $orderedConfig = [ordered]@{alpha=7; nullValue=$null}

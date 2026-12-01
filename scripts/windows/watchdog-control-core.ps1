@@ -128,8 +128,14 @@ function Write-WatchdogAtomicBytes([string]$Path, [byte[]]$Bytes) {
     }
 }
 
-function Write-WatchdogAtomicJson([string]$Path, $Value, [int]$Depth = 20) {
-    Write-WatchdogAtomicText $Path (($Value | ConvertTo-Json -Depth $Depth) + [Environment]::NewLine)
+function Write-WatchdogAtomicJson([string]$Path, $Value, [int]$Depth = 20, [switch]$PassThruHash) {
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($Value | ConvertTo-Json -Depth $Depth) + [Environment]::NewLine)
+    Write-WatchdogAtomicBytes $Path $bytes
+    if ($PassThruHash) {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { return [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '') }
+        finally { $sha.Dispose() }
+    }
 }
 
 function Read-WatchdogJson([string]$Path) {

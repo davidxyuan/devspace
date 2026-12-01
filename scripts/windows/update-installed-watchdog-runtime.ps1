@@ -317,15 +317,16 @@ try {
         Copy-UpdateFile (Join-Path $SourceDir $change.name) (Join-Path $InstallDir $change.name) $change.sourceHash -CreateNew:(-not $change.targetExisted)
         if (-not $change.targetExisted) { $addedFiles[$change.name] = $change.sourceHash }
     }
-    foreach ($name in $payloadFiles) {
-        if ($changes.name -notcontains $name) { continue }
-        $entry = $installedMap[$name]
-        $entry.sha256 = Get-WatchdogFileSha256 (Join-Path $InstallDir $name)
+    foreach ($change in $changes) {
+        if ((Get-WatchdogFileSha256 (Join-Path $InstallDir $change.name)) -ne $change.sourceHash) {
+            throw "Installed file changed before writing the install record: $($change.name)"
+        }
+        if ($change.name -in $payloadFiles) { $installedMap[$change.name].sha256 = $change.sourceHash }
     }
     $record | Add-Member -NotePropertyName backendFileHashes -NotePropertyValue $backendHashes -Force
     if ((Get-WatchdogFileSha256 $recordPath) -ne $recordBackupHash) { throw 'Install record changed after backup.' }
-    Write-WatchdogAtomicJson $recordPath $record
-    $updatedRecordHash = Get-WatchdogFileSha256 $recordPath
+    $updatedRecordHash = Write-WatchdogAtomicJson $recordPath $record -PassThruHash
+    if ((Get-WatchdogFileSha256 $recordPath) -ne $updatedRecordHash) { throw 'Install record changed immediately after writing.' }
     [void](Convert-InstallSupervisorTaskAction $InstallDir $supervisorChange)
 
     # Run may partially start a role before throwing; rollback must quiesce it again.

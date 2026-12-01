@@ -255,7 +255,12 @@ switch ($Mode) {
     $coreAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'watchdog-control-core.ps1'), [ref]$null, [ref]$null)
     $hashFunction = $coreAst.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-WatchdogFileSha256'}, $true)
     . ([scriptblock]::Create($hashFunction.Extent.Text))
-    function Write-WatchdogAtomicJson { param($Path,$Value) $global:RuntimeRollbackFixture.events.Add('write-record'); [IO.File]::WriteAllText($Path, ($Value | ConvertTo-Json -Depth 10)) }
+    $writeBytes = (Get-Command Write-WatchdogAtomicBytes -CommandType Function).ScriptBlock
+    function Write-WatchdogAtomicBytes([string]$Path, [byte[]]$Bytes) {
+        & $writeBytes $Path $Bytes
+        $global:RuntimeRollbackFixture.events.Add('write-record')
+        if ($scenario -eq 'published-receipt-edited') { [IO.File]::WriteAllText($Path, 'user receipt') }
+    }
     $copyDefinition = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Copy-UpdateFile'}, $true)
     . ([scriptblock]::Create($copyDefinition.Extent.Text))
     $copyFile = (Get-Command Copy-UpdateFile -CommandType Function).ScriptBlock
@@ -264,12 +269,13 @@ switch ($Mode) {
         if ($global:RuntimeRollbackFixture.running) { throw 'attempted overwrite while fixture role was running' }
         $global:RuntimeRollbackFixture.events.Add($(if ($Source -like '*backup*') {'restore'} else {'copy-new'}))
         & $copyFile $Source $Destination $ExpectedHash -CreateNew:$CreateNew
+        if ($scenario -eq 'copied-payload-edited' -and $Source -notlike '*backup*') { [IO.File]::WriteAllText($Destination, 'user edit') }
         if ($global:RuntimeRollbackFixture.copyFails -and $Source -notlike '*backup*') { throw 'fixture copy failed after replacing its destination' }
     }
     $previousSupervisorTaskXml='<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><RegistrationInfo><Description>original</Description></RegistrationInfo><Actions><Exec><Command>original.exe</Command></Exec></Actions></Task>'
     $candidateXml=$previousSupervisorTaskXml.Replace('original.exe','candidate.exe')
     $foreignXml=$candidateXml.Replace('>original<','>user edit<')
-    foreach ($scenario in @('healthy','readiness-failure','partial-start-failure','copy-failure','stop-failure','check-failure','rollback-readiness-failure','corrupt-record-backup','corrupt-later-backup','changed-source','addition-rollback','addition-conflict','existing-file-conflict','receipt-conflict','task-rollback-conflict','task-rollback-owned')) {
+    foreach ($scenario in @('healthy','readiness-failure','partial-start-failure','copy-failure','stop-failure','check-failure','rollback-readiness-failure','corrupt-record-backup','corrupt-later-backup','changed-source','addition-rollback','addition-conflict','existing-file-conflict','receipt-conflict','task-rollback-conflict','task-rollback-owned','copied-payload-edited','published-receipt-edited')) {
         $global:RuntimeRollbackFixture = @{events=[Collections.Generic.List[string]]::new(); running=$false; ready=$scenario -eq 'healthy'; startFails=$scenario -eq 'partial-start-failure'; copyFails=$scenario -eq 'copy-failure'; stopFails=$scenario -eq 'stop-failure'; checkFails=$scenario -eq 'check-failure'}
         $configPath = Join-Path $InstallDir 'fixture.json'; $config=@{}; $record=@{}; $recordPath=Join-Path $InstallDir 'record.json'
         $payloadFiles=@('payload.ps1')
@@ -316,6 +322,16 @@ switch ($Mode) {
         } elseif ($scenario -eq 'task-rollback-conflict') {
             if ($failureMessage -notlike '*Rollback also needs attention*Supervisor task definition changed*' -or $events.Contains('restore-task') -or $events.Contains('restore') -or $global:RuntimeRollbackFixture.taskXml -cne $foreignXml) {
                 throw "Task conflict was mishandled during rollback: $failureMessage"
+            }
+        } elseif ($scenario -eq 'copied-payload-edited') {
+            if ($events.Contains('write-record') -or $events.Contains('Run') -or $failureMessage -notlike '*unrecognized installed file*' -or
+                [IO.File]::ReadAllText((Join-Path $InstallDir 'payload.ps1')) -cne 'user edit' -or [IO.File]::ReadAllText($recordPath) -cne 'old record') {
+                throw 'The updater accepted an independent payload edit after copying the candidate.'
+            }
+        } elseif ($scenario -eq 'published-receipt-edited') {
+            if ($events.Contains('Run') -or $events.Contains('restore') -or $failureMessage -notlike '*unrecognized install record*' -or
+                [IO.File]::ReadAllText($recordPath) -cne 'user receipt') {
+                throw 'The updater claimed an independently edited receipt as its own.'
             }
         } elseif ($scenario -eq 'existing-file-conflict') {
             if ($failureMessage -notlike '*Rollback also needs attention*' -or [IO.File]::ReadAllText((Join-Path $InstallDir 'payload.ps1')) -cne 'user edit') {
