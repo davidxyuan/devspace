@@ -71,12 +71,15 @@ foreach ($item in @($manifest.configBackups)) {
     if (-not [System.IO.File]::Exists($source) -or (Get-RestoreFileSha256 $source) -ne [string]$item.sha256) { throw "Configuration backup is missing or corrupt: $targetName" }
 }
 $taskName = [string]$manifest.legacyTaskName
-$taskXmlPath = ""
+$taskSnapshots = $manifest.legacyTasks
 if ($taskName -and [string]$manifest.legacyTaskXml) {
     $taskXmlName = [System.IO.Path]::GetFileName([string]$manifest.legacyTaskXml)
     if ($taskXmlName -ne [string]$manifest.legacyTaskXml -or $taskXmlName -ne "$taskName.xml") { throw "Backup manifest contains an unsupported legacy task XML name." }
     $taskXmlPath = Join-Path $BackupPath $taskXmlName
     if (-not [System.IO.File]::Exists($taskXmlPath) -or -not [string]$manifest.legacyTaskXmlSha256 -or (Get-RestoreFileSha256 $taskXmlPath) -ne [string]$manifest.legacyTaskXmlSha256) { throw "Legacy scheduled task XML is missing or corrupt." }
+    if (-not $taskSnapshots) {
+        $taskSnapshots = @([pscustomobject]@{name=$taskName; path='\'; xml=$taskXmlName; sha256=$manifest.legacyTaskXmlSha256; enabled=$manifest.legacyTaskWasEnabled; running=$manifest.legacyTaskWasEnabled})
+    }
 }
 
 if ($PSCmdlet.ShouldProcess($InstallDir, "stop Tray, restore pre-Tray configuration, and re-enable the legacy watchdog")) {
@@ -84,6 +87,7 @@ if ($PSCmdlet.ShouldProcess($InstallDir, "stop Tray, restore pre-Tray configurat
     try {
     $runPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
     Assert-InstallTrayAutostart $manifest $runPath
+    $taskPlan = @(Get-InstallLegacyTaskRestorePlan $taskSnapshots $BackupPath $InstallDir)
     $bootstrap = Join-Path $InstallDir "devspace-watchdog-bootstrap.ps1"
     $launcher = Join-Path $InstallDir "run-devspace-watchdog-tray-hidden.vbs"
     if ([System.IO.File]::Exists($bootstrap)) {
@@ -131,15 +135,8 @@ if ($PSCmdlet.ShouldProcess($InstallDir, "stop Tray, restore pre-Tray configurat
     $legacyPollerDisableMarker = Join-Path $InstallDir "legacy-watchdog-poller.disabled"
     Remove-Item -LiteralPath $legacyPollerDisableMarker -Force -ErrorAction SilentlyContinue
 
-    if (@($manifest.legacyTasks).Count) {
-        Restore-InstallLegacyTaskBackups $manifest $BackupPath $InstallDir -StartPreviouslyRunning:(-not $DoNotStartLegacyWatchdog)
-    } elseif ($taskName -and [string]$manifest.legacyTaskXml) {
-        $taskXml = [System.IO.File]::ReadAllText($taskXmlPath, [System.Text.Encoding]::UTF8)
-        Register-ScheduledTask -TaskName $taskName -Xml $taskXml -Force | Out-Null
-        if ([bool]$manifest.legacyTaskWasEnabled) { Enable-ScheduledTask -TaskName $taskName | Out-Null }
-        if (-not $DoNotStartLegacyWatchdog -and [bool]$manifest.legacyTaskWasEnabled) { Start-ScheduledTask -TaskName $taskName }
-    }
-    if (-not $DoNotStartLegacyWatchdog -and @($manifest.legacyProcesses).Count) {
+    Restore-InstallLegacyTasks $taskPlan $InstallDir -StartPreviouslyRunning:(-not $DoNotStartLegacyWatchdog)
+    if (-not $DoNotStartLegacyWatchdog -and $manifest.legacyProcesses) {
         Restart-InstallLegacyProcesses ([pscustomobject]@{installDir=$InstallDir;stoppedLegacyProcesses=@($manifest.legacyProcesses)})
     }
 

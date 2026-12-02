@@ -453,20 +453,51 @@ function Undo-InstallTransaction($Transaction) {
     }
 }
 
-function Restore-InstallLegacyTaskBackups($Manifest, [string]$BackupPath, [string]$InstallDir, [switch]$StartPreviouslyRunning) {
-    foreach ($snapshot in @($Manifest.legacyTasks)) {
+function Get-InstallOwnedLegacyTask([string]$Name, [string]$TaskPath, [string]$InstallDir) {
+    if ($Name -notmatch '^[A-Za-z0-9 _.()-]{1,100}$') { throw 'Invalid legacy task backup identity.' }
+    $query = @{ TaskName=$Name; ErrorAction='Stop' }
+    if ($TaskPath) { $query.TaskPath = $TaskPath }
+    try { $current = @(Get-ScheduledTask @query) }
+    catch { if ($_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound*') { return }; throw }
+    if ($current.Count -eq 0) { return }
+    if ($current.Count -ne 1 -or $current[0].TaskName -ne $Name -or ($TaskPath -and $current[0].TaskPath -ne $TaskPath) -or
+        -not (Test-InstallTaskIdentity $current[0] $InstallDir)) { throw 'Current legacy task has an unknown owner.' }
+    return $current[0]
+}
+
+function Get-InstallLegacyTaskRestorePlan($Snapshots, [string]$BackupPath, [string]$InstallDir) {
+    foreach ($snapshot in $Snapshots) {
         if ([string]$snapshot.name -notmatch '^[A-Za-z0-9 _.()-]{1,100}$' -or [string]$snapshot.xml -ne "$($snapshot.name).xml") { throw 'Invalid legacy task backup identity.' }
         $xmlPath = Join-Path $BackupPath ([string]$snapshot.xml)
-        if (-not [IO.File]::Exists($xmlPath) -or (Get-WatchdogFileSha256 $xmlPath) -ne [string]$snapshot.sha256) { throw 'Legacy task backup is missing or corrupt.' }
-        $xmlText = [IO.File]::ReadAllText($xmlPath)
+        if (-not [IO.File]::Exists($xmlPath)) { throw 'Legacy task backup is missing or corrupt.' }
+        $handle = [IO.File]::Open($xmlPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        try {
+            if ((Get-WatchdogFileSha256 $xmlPath) -ne [string]$snapshot.sha256) { throw 'Legacy task backup is missing or corrupt.' }
+            $xmlText = [IO.File]::ReadAllText($xmlPath)
+        } finally { $handle.Dispose() }
         [xml]$xml = $xmlText
+        $actionNodes = @($xml.Task.Actions.ChildNodes | Where-Object NodeType -eq 'Element')
+        if ($actionNodes.Count -ne 1 -or $actionNodes[0].LocalName -ne 'Exec') { throw 'Legacy task XML has unsupported actions.' }
         $actions = @($xml.Task.Actions.Exec | ForEach-Object { [pscustomobject]@{Execute=[string]$_.Command;Arguments=[string]$_.Arguments} })
         if (-not (Test-InstallTaskIdentity ([pscustomobject]@{Actions=$actions}) $InstallDir)) { throw 'Legacy task XML targets another installation.' }
-        $current = Get-ScheduledTask -TaskName $snapshot.name -TaskPath $snapshot.path -ErrorAction SilentlyContinue
-        if ($current -and -not (Test-InstallTaskIdentity $current $InstallDir)) { throw 'Current legacy task has an unknown owner.' }
-        Register-ScheduledTask -TaskName $snapshot.name -TaskPath $snapshot.path -Xml $xmlText -Force -ErrorAction Stop | Out-Null
+        [void](Get-InstallOwnedLegacyTask $snapshot.name $snapshot.path $InstallDir)
+        [pscustomobject]@{snapshot=$snapshot; xml=$xmlText}
+    }
+}
+
+function Restore-InstallLegacyTasks($Plan, [string]$InstallDir, [switch]$StartPreviouslyRunning) {
+    foreach ($item in $Plan) {
+        $snapshot = $item.snapshot
+        [void](Get-InstallOwnedLegacyTask $snapshot.name $snapshot.path $InstallDir)
+        Register-ScheduledTask -TaskName $snapshot.name -TaskPath $snapshot.path -Xml $item.xml -Force -ErrorAction Stop | Out-Null
         if ($snapshot.enabled) { Enable-ScheduledTask -TaskName $snapshot.name -TaskPath $snapshot.path -ErrorAction Stop | Out-Null }
         else { Disable-ScheduledTask -TaskName $snapshot.name -TaskPath $snapshot.path -ErrorAction Stop | Out-Null }
         if ($StartPreviouslyRunning -and $snapshot.enabled -and $snapshot.running) { Start-ScheduledTask -TaskName $snapshot.name -TaskPath $snapshot.path -ErrorAction Stop }
     }
+}
+
+# Older installed Tray scripts can still call this helper during a partial runtime update.
+function Restore-InstallLegacyTaskBackups($Manifest, [string]$BackupPath, [string]$InstallDir, [switch]$StartPreviouslyRunning) {
+    $plan = @(Get-InstallLegacyTaskRestorePlan $Manifest.legacyTasks $BackupPath $InstallDir)
+    Restore-InstallLegacyTasks $plan $InstallDir -StartPreviouslyRunning:$StartPreviouslyRunning
 }

@@ -141,6 +141,62 @@ if ($Once -and (Test-Path -LiteralPath $disableMarker)) { exit 0 }
     Assert-InstallTest ($change.config.cliPath -eq $candidateCli -and $change.config.port -eq 17676 -and $change.config.capabilities.devspace.futureFlag -eq 'keep' -and $after.cliPath -eq $cli) 'Staged activation changed unrelated settings or mutated original configuration.'
     $candidate.cliPath = $cli
     try { Get-StackCandidateConfiguration $after $candidate | Out-Null; throw 'Outside candidate path accepted.' } catch { if ($_.Exception.Message -eq 'Outside candidate path accepted.') { throw } }
+    & {
+        $instance = Join-Path $testRoot 'restore fixture'
+        $backup = Join-Path $instance 'configuration-backups\original'
+        [void][IO.Directory]::CreateDirectory($backup)
+        $record = @{installDir=$instance; backupPath=$backup; runName='DevSpaceWatchdogTray-0123456789ab'; installedFiles=@(); overwrittenFiles=@(); configBackups=@()}
+        $entries = @(foreach ($name in @('DevSpaceNgrokWatchdog','DevSpaceNgrokWatchdogUserPoller')) {
+            $argsXml = [Security.SecurityElement]::Escape(('-File "{0}\devspace-watchdog.ps1" -ConfigPath "{0}\devspace-watchdog.config.json"' -f $instance))
+            $file = Join-Path $backup "$name.xml"
+            [IO.File]::WriteAllText($file, "<Task><Actions><Exec><Command>powershell.exe</Command><Arguments>$argsXml</Arguments></Exec></Actions></Task>")
+            @{name=$name; path='\'; xml="$name.xml"; sha256=(Get-WatchdogFileSha256 $file); enabled=$false; running=$false}
+        })
+        $record.legacyTasks = $entries
+        $entries[1].sha256 = 'invalid'
+        $json = $record | ConvertTo-Json -Depth 8
+        [IO.File]::WriteAllText((Join-Path $backup 'manifest.json'), $json)
+        [IO.File]::WriteAllText((Join-Path $instance 'watchdog-tray-install.json'), $json)
+        [IO.File]::WriteAllText((Join-Path $instance 'devspace-watchdog-bootstrap.ps1'), 'param($Mode,$ConfigPath) throw "fixture reached bootstrap: $Mode"')
+        function Get-Item { param($LiteralPath,$ErrorAction) throw [Management.Automation.ItemNotFoundException]::new('fixture has no autorun') }
+        $currentTask = $null
+        function Get-ScheduledTask { param($TaskName,$TaskPath,$ErrorAction) if ($currentTask) { $currentTask } }
+        foreach ($script in @('restore-old-watchdog.ps1','uninstall-devspace-watchdog-tray.ps1')) {
+            try { & (Join-Path $PSScriptRoot $script) -InstallDir $instance -Confirm:$false; throw 'Expected invalid backup rejection.' }
+            catch { if ($_.Exception.Message -notmatch 'Legacy task backup is missing or corrupt') { throw } }
+        }
+        $entries[1].sha256 = Get-WatchdogFileSha256 (Join-Path $backup $entries[1].xml)
+        $plan = @(Get-InstallLegacyTaskRestorePlan $entries $backup $instance)
+        Assert-InstallTest ($plan.Count -eq 2) 'Both task backups must pass before registering either task.'
+        $calls = [Collections.Generic.List[string]]::new()
+        function Register-ScheduledTask { param($TaskName,$TaskPath,$Xml,[switch]$Force,$ErrorAction) [void]$calls.Add("register $TaskName") }
+        function Disable-ScheduledTask { param($TaskName,$TaskPath,$ErrorAction) [void]$calls.Add("disable $TaskName") }
+        function Enable-ScheduledTask { param($TaskName,$TaskPath,$ErrorAction) [void]$calls.Add("enable $TaskName") }
+        function Start-ScheduledTask { param($TaskName,$TaskPath,$ErrorAction) [void]$calls.Add("start $TaskName") }
+        $currentTask = [pscustomobject]@{TaskPath='\'; Actions=@()}
+        try { Restore-InstallLegacyTasks $plan $instance; throw 'Expected ownership rejection.' }
+        catch { if ($_.Exception.Message -notmatch 'unknown owner') { throw } }
+        Assert-InstallTest ($calls.Count -eq 0) 'A replacement task was changed during restore.'
+        $single = $record.Clone()
+        $single.Remove('legacyTasks')
+        $single.legacyTaskName = $entries[0].name
+        $single.legacyTaskWasEnabled = $true
+        $single.legacyTaskXml = $entries[0].xml
+        $single.legacyTaskXmlSha256 = $entries[0].sha256
+        $json = $single | ConvertTo-Json -Depth 8
+        [IO.File]::WriteAllText((Join-Path $backup 'manifest.json'), $json)
+        [IO.File]::WriteAllText((Join-Path $instance 'watchdog-tray-install.json'), $json)
+        foreach ($script in @('restore-old-watchdog.ps1','uninstall-devspace-watchdog-tray.ps1')) {
+            try { & (Join-Path $PSScriptRoot $script) -InstallDir $instance -Confirm:$false; throw 'Expected ownership rejection for an older record.' }
+            catch { if ($_.Exception.Message -notmatch 'unknown owner') { throw } }
+        }
+        $currentTask = $null
+        $entries[1].enabled = $true
+        $entries[1].running = $true
+        Restore-InstallLegacyTaskBackups $record $backup $instance -StartPreviouslyRunning
+        $expected = @("register $($entries[0].name)","disable $($entries[0].name)","register $($entries[1].name)","enable $($entries[1].name)","start $($entries[1].name)")
+        Assert-InstallTest (($calls -join '|') -eq ($expected -join '|')) 'Valid task backups lost their previously recorded state.'
+    }
     Write-Host 'installer preservation, missing-only runtime reuse, task identity and rollback tests passed.'
 } finally {
     Remove-Variable DevSpaceInstallerTestTask,DevSpaceInstallerTaskEnabled,DevSpaceInstallerTaskWrites,DevSpaceInstallerTaskDenyDisable,DevSpaceInstallerTaskRemoved,DevSpaceInstallerProcesses,DevSpaceInstallerFakeProcess,DevSpaceInstallerRestarts -Scope Global -ErrorAction SilentlyContinue

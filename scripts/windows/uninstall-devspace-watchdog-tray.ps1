@@ -76,6 +76,12 @@ if ($PSCmdlet.ShouldProcess($InstallDir, "uninstall DevSpace Watchdog Tray witho
     try {
     $runPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
     Assert-InstallTrayAutostart $record $runPath
+    if (-not $KeepLegacyTaskDisabled) {
+        $taskPlan = @(Get-InstallLegacyTaskRestorePlan $record.legacyTasks $backupPath $InstallDir)
+        if (-not $taskPlan.Count -and $record.legacyTaskWasEnabled -and $record.legacyTaskName) {
+            [void](Get-InstallOwnedLegacyTask $record.legacyTaskName '' $InstallDir)
+        }
+    }
     $bootstrap = Join-Path $InstallDir "devspace-watchdog-bootstrap.ps1"
     if ([System.IO.File]::Exists($bootstrap)) {
         & $bootstrap -Mode Stop -ConfigPath (Join-Path $InstallDir "devspace-watchdog.config.json")
@@ -129,15 +135,15 @@ if ($PSCmdlet.ShouldProcess($InstallDir, "uninstall DevSpace Watchdog Tray witho
         } else { [System.IO.File]::Copy($source, $target, $false) }
     }
 
-    if (-not $KeepLegacyTaskDisabled -and @($record.legacyTasks).Count) {
-        Restore-InstallLegacyTaskBackups $record $backupPath $InstallDir
+    if (-not $KeepLegacyTaskDisabled -and $taskPlan.Count) {
+        Restore-InstallLegacyTasks $taskPlan $InstallDir
         Remove-Item -LiteralPath (Join-Path $InstallDir 'legacy-watchdog-poller.disabled') -Force -ErrorAction SilentlyContinue
     } elseif (-not $KeepLegacyTaskDisabled -and [bool]$record.legacyTaskWasEnabled -and [string]$record.legacyTaskName) {
+        $task = Get-InstallOwnedLegacyTask $record.legacyTaskName '' $InstallDir
+        if ($task) { Enable-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -ErrorAction Stop | Out-Null }
         Remove-Item -LiteralPath (Join-Path $InstallDir "legacy-watchdog-poller.disabled") -Force -ErrorAction SilentlyContinue
-        $task = Get-ScheduledTask -TaskName ([string]$record.legacyTaskName) -ErrorAction SilentlyContinue
-        if ($task) { Enable-ScheduledTask -TaskName ([string]$record.legacyTaskName) | Out-Null }
     }
-    if (-not $KeepLegacyTaskDisabled -and @($record.legacyProcesses).Count) {
+    if (-not $KeepLegacyTaskDisabled -and $record.legacyProcesses) {
         Restart-InstallLegacyProcesses ([pscustomobject]@{installDir=$InstallDir;stoppedLegacyProcesses=@($record.legacyProcesses)})
     }
     if ($filesRemaining.Count -eq 0 -and [System.IO.File]::Exists($recordPath)) { [System.IO.File]::Delete($recordPath) }
