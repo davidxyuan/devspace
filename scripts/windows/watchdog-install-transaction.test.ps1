@@ -117,6 +117,15 @@ try {
     [IO.File]::WriteAllText($created, 'created')
     Undo-InstallTransaction $transaction
     Assert-InstallTest ([IO.File]::ReadAllText($configPath) -eq $saved -and -not [IO.File]::Exists($created) -and -not $global:DevSpaceInstallerTaskEnabled) 'Rollback failed to restore files and disabled task state.'
+    Undo-InstallTransaction $transaction
+    foreach ($entry in @{ $configPath = 'changed'; $created = 'created' }.GetEnumerator()) {
+        $copies = @([IO.Directory]::GetFiles($testRoot, ([IO.Path]::GetFileName($entry.Key) + '.devspace-recovery-*.bak')))
+        Assert-InstallTest ($copies.Count -eq 1 -and [IO.File]::ReadAllText($copies[0]) -ceq $entry.Value) 'Rollback lost a later edit or duplicated it on retry.'
+    }
+    [void][IO.Directory]::CreateDirectory($created)
+    try { Undo-InstallTransaction $transaction; throw 'Unexpected directory accepted.' }
+    catch { if ($_.Exception.Message -notlike '*Expected a regular file*') { throw } }
+    Assert-InstallTest ([IO.Directory]::Exists($created)) 'Rollback removed a directory that replaced a file.'
 
     $logicalQuiesceMarker = Join-Path $testRoot 'legacy-watchdog-poller.disabled'
     [IO.File]::WriteAllText((Join-Path $testRoot 'devspace-watchdog.ps1'), @'

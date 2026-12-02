@@ -492,6 +492,8 @@ If the lock is busy or backup preparation fails, the running watchdog stays in p
 
 If a Tray file or installation receipt changes during the update, recovery preserves the conflicting file and reports its location and the backup directory. It reverses completed file changes that still match the installer’s records. Inspect both versions before resuming services.
 
+If stack installation or component activation fails, rollback restores the original settings. For each regular file it displaces, it prints the path of a sibling named `<filename>.devspace-recovery-<id>.bak`. This includes files created after the snapshot. Review these local copies for edits or credentials before discarding them.
+
 ## 18. Uninstall and recovery
 
 Normal uninstall:

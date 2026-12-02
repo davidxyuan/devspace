@@ -336,13 +336,23 @@ function Get-InstallTaskSnapshots([string]$InstallDir) {
     }
 }
 
+function Test-InstallTransactionFile([string]$Path) {
+    try { $attributes = [IO.File]::GetAttributes($Path) }
+    catch [IO.FileNotFoundException] { return $false }
+    catch [IO.DirectoryNotFoundException] { return $false }
+    if ($attributes -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint)) {
+        throw "Expected a regular file at $Path."
+    }
+    return $true
+}
+
 function Start-InstallTransaction([string]$InstallDir, [string[]]$Paths, [object[]]$Tasks, [object[]]$LegacyProcesses = @()) {
     $backup = Join-Path $InstallDir ('configuration-backups\stack-install-' + [Guid]::NewGuid().ToString('N'))
     [void][IO.Directory]::CreateDirectory($backup)
     $files = @()
     foreach ($target in @($Paths | Select-Object -Unique)) {
         $target = [IO.Path]::GetFullPath($target)
-        $exists = [IO.File]::Exists($target)
+        $exists = Test-InstallTransactionFile $target
         $saved = Join-Path $backup ('file-' + $files.Count)
         if ($exists) { [IO.File]::Copy($target, $saved, $false) }
         $files += [pscustomobject]@{ target=$target; existed=$exists; backup=$saved; sha256=$(if ($exists) { Get-WatchdogFileSha256 $saved } else { '' }) }
@@ -439,6 +449,32 @@ function Restore-InstallDatabaseSnapshot($Files) {
     }
 }
 
+function Restore-InstallTransactionFile($Item) {
+    $target = [string]$Item.target
+    $exists = Test-InstallTransactionFile $target
+    if (-not $exists -and -not $Item.existed) { return }
+    if ($exists -and $Item.existed -and (Get-WatchdogFileSha256 $target) -eq $Item.sha256) { return }
+
+    # The transaction knows the original bytes but cannot identify the last writer.
+    # Displace the actual file on its own volume, including external policy files.
+    $recovery = "$target.devspace-recovery-$([guid]::NewGuid().ToString('N')).bak"
+    if ($Item.existed) {
+        $stage = "$recovery.tmp"
+        [IO.File]::Copy($Item.backup, $stage, $false)
+        try {
+            if ((Get-WatchdogFileSha256 $stage) -ne $Item.sha256) { throw "Rollback backup changed: $($Item.backup)" }
+            if (-not $exists) { [IO.File]::Move($stage, $target); return }
+            [IO.File]::Replace($stage, $target, $recovery)
+        } catch {
+            if ([IO.File]::Exists($recovery)) { Write-Warning "Rollback retained $recovery after a restore failure." }
+            throw
+        } finally { if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) } }
+    } else {
+        [IO.File]::Move($target, $recovery)
+    }
+    Write-Warning "Rollback preserved the displaced file at $recovery"
+}
+
 function Undo-InstallTransaction($Transaction) {
     # Verify every backup before restoring any byte.
     foreach ($item in $Transaction.files) {
@@ -455,8 +491,7 @@ function Undo-InstallTransaction($Transaction) {
     }
     Restore-InstallDatabaseSnapshot @($Transaction.files | Where-Object { $_.database })
     foreach ($item in @($Transaction.files | Where-Object { -not $_.database })) {
-        if ($item.existed) { [IO.File]::Copy($item.backup, $item.target, $true) }
-        elseif ([IO.File]::Exists($item.target)) { [IO.File]::Delete($item.target) }
+        Restore-InstallTransactionFile $item
     }
     foreach ($snapshot in $Transaction.tasks) {
         if ($snapshot.name -notin $Transaction.disabledTasks) { continue }
