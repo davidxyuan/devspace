@@ -482,13 +482,13 @@ Without `-InstallWatchdogTray`, existing installers retain the legacy poller.
 
 During a normal migration the installer takes these steps in order.
 
-1. Check the configuration, dashboard port and identities of the existing watchdog tasks. Record the current login command.
+1. Check the configuration, dashboard port and identities of the existing watchdog tasks. Acquire the update lock and record the current login command. An upgrade accepts the command in the existing receipt or the candidate's exact launcher. A custom entry or a removed recorded entry needs review.
 2. Back up the Tray files being replaced, the watchdog settings, the active DevSpace settings and the legacy task definitions and states.
 3. Disable the identified legacy tasks and stop the old watchdog processes. When explicitly allowed, a compatible poller can instead use its disable marker. Verify the existing Tray has stopped before replacing files.
 4. Copy the Tray files, set the login command and start the Host and Tray. Check their heartbeats, the Host's dashboard listener and the saved desired service states. Recheck the legacy tasks.
 5. Configure the independent supervisor task and its recovery settings, start it and verify its new heartbeat against its process identity.
 
-On failure the installer checks that the Tray roles have exited and the dashboard port is free before restoring files, login settings and task states. If it cannot verify exit, it reports the backup path for recovery.
+If the lock is busy or backup preparation fails, the running watchdog stays in place. After installation has started, recovery verifies that the Tray roles have exited and the dashboard port is free before restoring files and task states. It restores a login entry it changed only while that entry still matches the installed command. If recovery cannot verify exit, it reports the backup path.
 
 ## 18. Uninstall and recovery
 

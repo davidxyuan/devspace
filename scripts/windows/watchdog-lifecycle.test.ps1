@@ -284,6 +284,40 @@ try {
     # Evaluate the real installer guards with no dashboard/heartbeat evidence,
     # but an independent lifecycle check reporting a live thin Tray.
     $installTry = @($installerAst.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.TryStatementAst] })[0]
+    & {
+        # Run the install transaction against a disposable directory. Stop is a sentinel.
+        function Invoke-TestInstall {
+            [CmdletBinding(SupportsShouldProcess)]param()
+            Invoke-Expression $installTry.Extent.Text
+        }
+        function Invoke-InstalledWatchdogStop { $script:earlyStops++; return $true }
+        function Test-InstalledTrayProcess { throw 'rollback reached before installation' }
+        function Enter-StackOperation { if ($busy) { throw 'fixture lease busy' }; return @{fixture=$true} }
+        function Exit-StackOperation { $script:earlyReleases++ }
+        function Get-InstallTrayAutostart { return $registryValue }
+        function Copy-InstallerFileWithRetry { throw 'fixture reached payload backup' }
+        $trayInstallLease = $null
+        $script:earlyStops = 0; $script:earlyReleases = 0
+        $busy = $true
+        Assert-Throws 'busy install keeps the original lock error' { Invoke-TestInstall } 'fixture lease busy'
+        $busy = $false
+        $payloadPath = Join-Path $tempRoot 'backup-parent-file\payload'
+        [IO.File]::WriteAllText((Split-Path $payloadPath), 'block backup directory')
+        Assert-Throws 'backup preparation keeps its original error' { Invoke-TestInstall } 'CreateDirectory'
+        Assert-True 'preparation failures never stop existing roles and release only owned leases' ($script:earlyStops -eq 0 -and $script:earlyReleases -eq 1)
+        $payloadPath = Join-Path $backupPath 'payload'
+        $recordPath = Join-Path $InstallDir 'fixture-receipt.json'
+        $runName = 'Tray'; $runValue = 'new'; $registryValue = $null
+        Assert-Throws 'fresh install accepts no previous entry' { Invoke-TestInstall } 'fixture reached payload backup'
+        [IO.File]::WriteAllText($recordPath, (@{installDir=$InstallDir; runName=$runName; runValue='old'} | ConvertTo-Json))
+        foreach ($registryValue in @('old','new')) {
+            Assert-Throws 'upgrade accepts the recorded or already current entry' { Invoke-TestInstall } 'fixture reached payload backup'
+        }
+        foreach ($registryValue in @('user edit',$null)) {
+            Assert-Throws 'upgrade preserves a changed or removed login entry' { Invoke-TestInstall } 'autostart changed outside'
+        }
+        Assert-True 'autostart preflight failures never stop roles' ($script:earlyStops -eq 0)
+    }
     $stopGuard = @($installTry.Body.Statements | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Extent.Text.Contains('refusing deployment.') -and $_.Extent.Text.Contains('Invoke-InstalledWatchdogStop') })[0]
     $proofGuard = @($installTry.Body.Statements | Where-Object { $_ -is [System.Management.Automation.Language.IfStatementAst] -and $_.Extent.Text.Contains('refusing deployment.') -and $_.Extent.Text.Contains('CheckStopped') })[0]
     Assert-True "stop and proof are unconditional top-level deployment guards" ($null -ne $stopGuard -and $null -ne $proofGuard)

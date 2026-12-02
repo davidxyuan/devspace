@@ -8,6 +8,26 @@ $originalLocalAppData = $env:LOCALAPPDATA
 $originalNgrokToken = $env:NGROK_AUTHTOKEN
 try {
     [void][IO.Directory]::CreateDirectory($testRoot)
+    $keyName = 'DevSpaceTrayTest-' + [guid]::NewGuid().ToString('N')
+    $testKey = "HKCU:\Software\$keyName"
+    [void](New-Item -Path $testKey -ErrorAction Stop)
+    try {
+        Assert-InstallTest (Set-InstallTrayAutostart $testKey 'Tray' $null 'old') 'Fresh autostart was not created.'
+        Assert-InstallTest (-not (Set-InstallTrayAutostart $testKey 'Tray' 'old' 'old')) 'Unchanged autostart was rewritten.'
+        Assert-InstallTest (Set-InstallTrayAutostart $testKey 'Tray' 'old' 'new') 'Autostart update failed.'
+        Set-ItemProperty -LiteralPath $testKey -Name Tray -Value 'user edit'
+        try { Set-InstallTrayAutostart $testKey 'Tray' 'new' 'old'; throw 'Unexpected rollback write.' }
+        catch { if ($_.Exception.Message -notlike '*autostart changed*') { throw } }
+        Assert-InstallTest ((Get-InstallTrayAutostart $testKey 'Tray') -ceq 'user edit') 'Rollback replaced a later user edit.'
+        Assert-InstallTest (Set-InstallTrayAutostart $testKey 'Tray' 'user edit' $null) 'Owned entry was not removed.'
+        Assert-InstallTest (-not (Set-InstallTrayAutostart $testKey 'Tray' 'user edit' $null)) 'Missing entry was not idempotent.'
+        New-ItemProperty -LiteralPath $testKey -Name Tray -PropertyType ExpandString -Value '%SystemRoot%\custom' | Out-Null
+        try { Set-InstallTrayAutostart $testKey 'Tray' '%SystemRoot%\custom' 'new'; throw 'Unexpected type conversion.' }
+        catch { if ($_.Exception.Message -notlike '*autostart type changed*') { throw } }
+        $key = Get-Item -LiteralPath $testKey
+        try { Assert-InstallTest ($key.GetValueKind('Tray') -eq 'ExpandString' -and $key.GetValue('Tray',$null,'DoNotExpandEnvironmentNames') -ceq '%SystemRoot%\custom') 'Custom autostart type or text changed.' }
+        finally { $key.Dispose() }
+    } finally { Remove-Item -LiteralPath $testKey -ErrorAction Stop }
     $task = [pscustomobject]@{ TaskName='DevSpaceNgrokWatchdogUserPoller'; TaskPath='\'; State='Ready'; Settings=[pscustomobject]@{Enabled=$false}; Actions=@([pscustomobject]@{Execute='powershell.exe'; Arguments=('-NoProfile -File "' + (Join-Path $testRoot 'devspace-watchdog.ps1') + '" -Once -ConfigPath "' + (Join-Path $testRoot 'devspace-watchdog.config.json') + '"')}) }
     Assert-InstallTest (Test-InstallTaskIdentity $task $testRoot) 'Exact task identity was rejected.'
     Assert-InstallTest (-not (Test-InstallTaskIdentity $task ($testRoot + '-other'))) 'Other installation task was accepted.'

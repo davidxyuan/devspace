@@ -115,9 +115,7 @@ if ($PSCmdlet.ShouldProcess($InstallDir, "stop Tray, restore pre-Tray configurat
         Remove-InstallSupervisorTask $InstallDir
     }
 
-    Assert-InstallTrayAutostart $manifest $runPath
-    if ($null -ne $manifest.previousRunValue) { Set-ItemProperty -LiteralPath $runPath -Name ([string]$manifest.runName) -Value ([string]$manifest.previousRunValue) }
-    else { Remove-ItemProperty -LiteralPath $runPath -Name ([string]$manifest.runName) -ErrorAction SilentlyContinue }
+    [void](Set-InstallTrayAutostart $runPath $manifest.runName $manifest.runValue $manifest.previousRunValue)
 
     $safetyPath = Join-Path $BackupPath ("pre-restore-current-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
     [void][System.IO.Directory]::CreateDirectory($safetyPath)

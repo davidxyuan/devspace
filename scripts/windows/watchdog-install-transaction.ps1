@@ -1,19 +1,34 @@
 # Installer-only helpers. Keep runtime state and secrets out of public inventory.
 . (Join-Path $PSScriptRoot 'watchdog-control-core.ps1')
 
-function Assert-InstallTrayAutostart($Record, [string]$RunPath) {
+function Get-InstallTrayAutostart([string]$RunPath, [string]$Name) {
     $key = $null
     try {
         try { $key = Get-Item -LiteralPath $RunPath -ErrorAction Stop }
         catch [System.Management.Automation.ItemNotFoundException] { }
-        $name = [string]$Record.runName
-        $value = $null
-        if ($key) { $value = $key.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) }
-        if ($null -eq $value -and $null -eq $Record.previousRunValue) { return }
-        if ($value -isnot [string] -or $key.GetValueKind($name) -ne 'String' -or $value -cne $Record.runValue) {
-            throw 'Tray autostart changed after installation; refusing to overwrite it.'
+        if (-not $key) { return $null }
+        $value = $key.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($null -ne $value -and ($value -isnot [string] -or $key.GetValueKind($Name) -ne 'String')) {
+            throw 'Tray autostart type changed; refusing to overwrite it.'
         }
+        return $value
     } finally { if ($key) { $key.Dispose() } }
+}
+
+function Assert-InstallTrayAutostart($Record, [string]$RunPath) {
+    $value = Get-InstallTrayAutostart $RunPath $Record.runName
+    if ($null -eq $value -and $null -eq $Record.previousRunValue) { return }
+    if ($null -eq $value -or $value -cne $Record.runValue) { throw 'Tray autostart changed after installation; refusing to overwrite it.' }
+}
+
+function Set-InstallTrayAutostart([string]$RunPath, [string]$Name, $Expected, $Value) {
+    $current = Get-InstallTrayAutostart $RunPath $Name
+    if ($null -eq $current -and $null -eq $Value) { return $false }
+    if ($current -cne $Expected) { throw 'Tray autostart changed; leaving the current entry intact.' }
+    if ($current -ceq $Value) { return $false }
+    if ($null -eq $Value) { Remove-ItemProperty -LiteralPath $RunPath -Name $Name -ErrorAction Stop }
+    else { Set-ItemProperty -LiteralPath $RunPath -Name $Name -Value $Value -ErrorAction Stop }
+    return $true
 }
 
 function Get-InstallSupervisorTaskSpec([string]$InstallDir) {

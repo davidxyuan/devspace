@@ -101,9 +101,7 @@ if ($PSCmdlet.ShouldProcess($InstallDir, "uninstall DevSpace Watchdog Tray witho
         Remove-InstallSupervisorTask $InstallDir
     }
 
-    Assert-InstallTrayAutostart $record $runPath
-    if ($null -ne $record.previousRunValue) { Set-ItemProperty -LiteralPath $runPath -Name ([string]$record.runName) -Value ([string]$record.previousRunValue) }
-    else { Remove-ItemProperty -LiteralPath $runPath -Name ([string]$record.runName) -ErrorAction SilentlyContinue }
+    [void](Set-InstallTrayAutostart $runPath $record.runName $record.runValue $record.previousRunValue)
 
     $overwrittenNames = @($record.overwrittenFiles | ForEach-Object { [string]$_.name })
     $shortcutPaths = @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs')) | Where-Object { $_ } | ForEach-Object { Join-Path $_ 'DevSpace Tray.lnk' }

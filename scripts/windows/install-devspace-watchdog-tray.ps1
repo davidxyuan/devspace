@@ -210,7 +210,6 @@ $legacyTask = if ($legacyName) { Get-ScheduledTask -TaskName $legacyName -ErrorA
 $legacyWasEnabled = if ($legacySnapshots.Count) { [bool]$legacySnapshots[0].enabled } else { $false }
 $runName = "DevSpaceWatchdogTray-" + (Get-InstallerStableHash $InstallDir)
 $runPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-$existingRun = (Get-ItemProperty -LiteralPath $runPath -Name $runName -ErrorAction SilentlyContinue).$runName
 $startupExecutable = Join-Path $env:SystemRoot 'System32\wscript.exe'
 $startupArguments = '//B //NoLogo "' + (Join-Path $InstallDir 'run-devspace-watchdog-tray-hidden.vbs') + '"'
 $runValue = '"' + $startupExecutable + '" ' + $startupArguments
@@ -229,9 +228,9 @@ $createdShortcuts = @()
 $quiesceMarker = Join-Path ([string]$config.stateDir) 'legacy-watchdog-poller.disabled'
 $markerExisted = [IO.File]::Exists($quiesceMarker)
 $trayInstallLease = $null
+$installationStarted = $false
 $supervisorTaskCreated = $false
 $supervisorSpec = Get-InstallSupervisorTaskSpec $InstallDir
-$previousRecord = if ([IO.File]::Exists($recordPath)) { [IO.File]::ReadAllBytes($recordPath) } else { $null }
 $recordChanged = $false
 $supervisorTask = Get-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction SilentlyContinue
 if ($supervisorTask) { Assert-InstallSupervisorTask $supervisorTask $supervisorSpec -AllowLegacyAction }
@@ -242,6 +241,19 @@ try {
     if (-not $PSCmdlet.ShouldProcess($InstallDir, "install and start DevSpace Watchdog Tray")) { return }
     $trayInstallLease = Enter-StackOperation -InstallDir $InstallDir
     [void][System.IO.Directory]::CreateDirectory($payloadPath)
+    $previousRecord = $null
+    $priorInstall = $null
+    if ([IO.File]::Exists($recordPath)) {
+        $previousRecord = [IO.File]::ReadAllBytes($recordPath)
+        $priorInstall = Read-WatchdogJson $recordPath
+        if ($null -eq $priorInstall -or $priorInstall.installDir -ne $InstallDir -or $priorInstall.runName -ne $runName -or -not $priorInstall.runValue) {
+            throw 'Existing Tray install record does not identify this autostart entry.'
+        }
+    }
+    $existingRun = Get-InstallTrayAutostart $runPath $runName
+    if ($existingRun -cne $runValue -and $existingRun -cne $priorInstall.runValue) {
+        throw 'Tray autostart changed outside the installer; refusing to overwrite it.'
+    }
     if ($null -ne $previousRecord) { [IO.File]::WriteAllBytes((Join-Path $backupPath 'previous-install-record.json'), $previousRecord) }
     if ($previousSupervisorTaskXml) { [IO.File]::WriteAllText((Join-Path $backupPath 'previous-supervisor-task.xml'), $previousSupervisorTaskXml, [Text.Encoding]::Unicode) }
     foreach ($name in @($files) + @($retiredFiles)) {
@@ -287,6 +299,7 @@ try {
         try {
             Disable-ScheduledTask -TaskName $snapshot.name -TaskPath $snapshot.path -ErrorAction Stop | Out-Null
             $changedTasks += $snapshot.name
+            $installationStarted = $true
             $taskDisabled = $true
             if ([string]$currentTask.State -eq 'Running') { Stop-ScheduledTask -TaskName $snapshot.name -TaskPath $snapshot.path -ErrorAction Stop }
         } catch {
@@ -294,11 +307,15 @@ try {
             $legacySource = [IO.File]::ReadAllText((Join-Path $InstallDir 'devspace-watchdog.ps1'))
             if (-not $legacySource.Contains("legacy-watchdog-poller.disabled") -or
                 -not $legacySource.Contains('if ($Once -and (Test-Path -LiteralPath $disableMarker)) { exit 0 }')) { throw 'Legacy launcher does not support logical quiesce; administrator task disable is required.' }
-            if (-not $markerExisted) { [IO.File]::WriteAllText($quiesceMarker, 'Tray owns monitoring; scheduler disable still requires administrator rights.') }
+            if (-not $markerExisted) {
+                [IO.File]::WriteAllText($quiesceMarker, 'Tray owns monitoring; scheduler disable still requires administrator rights.')
+                $installationStarted = $true
+            }
             $taskQuiesced = $true
             Write-Warning "Legacy task remains scheduled: $($snapshot.name). Its script is quiesced; console creation may still occur."
         }
     }
+    $installationStarted = $true
     Stop-InstallLegacyProcesses $legacyProcessTransaction
     try { [void](Invoke-InstalledWatchdogBootstrap "CheckStopped") }
     catch { $existingTrayWasRunning = $true }
@@ -315,8 +332,7 @@ try {
         Copy-InstallerFileWithRetry $source $target $true
         $installed += [pscustomobject]@{ name=$name; sha256=(Get-WatchdogFileSha256 $target) }
     }
-    Set-ItemProperty -LiteralPath $runPath -Name $runName -Value $runValue
-    $runChanged = $true
+    $runChanged = Set-InstallTrayAutostart $runPath $runName $existingRun $runValue
 
     # Backends belong to the stack, not the Tray uninstaller. Record only known distribution bytes.
     $backendHashes = @{}
@@ -436,6 +452,7 @@ try {
     Write-Host "Recovery backup: $backupPath"
     if ($legacyTask) { Write-Host "Legacy watchdog task: $(if ($taskDisabled) { 'disabled after tray readiness' } elseif ($taskQuiesced) { 'logically quiesced; ACL prevents disable' } else { 'unchanged' }) ($legacyName)" }
 } catch {
+    if (-not $installationStarted) { throw }
     $failure = $_
     foreach ($item in $createdShortcuts) {
         if ([IO.File]::Exists($item.path) -and (Get-WatchdogFileSha256 $item.path) -eq $item.sha256) { [IO.File]::Delete($item.path) }
@@ -491,8 +508,7 @@ try {
             elseif ([IO.File]::Exists($recordPath)) { [IO.File]::Delete($recordPath) }
         }
         if ($runChanged) {
-            if ($null -ne $existingRun) { Set-ItemProperty -LiteralPath $runPath -Name $runName -Value $existingRun -ErrorAction Stop }
-            else { Remove-ItemProperty -LiteralPath $runPath -Name $runName -ErrorAction Stop }
+            [void](Set-InstallTrayAutostart $runPath $runName $runValue $existingRun)
         }
         if ($supervisorTask -and $existingTrayWasRunning) { Start-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction Stop }
         if ($existingTrayWasRunning) {
