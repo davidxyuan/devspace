@@ -107,7 +107,16 @@ if (-not $rollback) { throw 'Rollback function missing.' }
 & {
     $WarningPreference = 'SilentlyContinue'
     Invoke-Expression $rollback.Extent.Text
-    $InstallDir = Join-Path $env:TEMP 'unused-upgrade-fixture'
+    $assertBackup = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-CriticalStateBackup'}, $true)
+    Invoke-Expression $assertBackup.Extent.Text
+    $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+    $repo = Join-Path $temp ('devspace-upgrade-checkout-' + [guid]::NewGuid().ToString('N'))
+    $InstallDir = Join-Path $repo 'install'
+    $backup = Join-Path $repo 'backup'
+    [void][IO.Directory]::CreateDirectory((Join-Path $backup 'state'))
+    foreach ($name in @('config.json','auth.json','devspace-watchdog.config.json')) {
+        [IO.File]::WriteAllText((Join-Path $backup "state\$name"), '{}')
+    }
     $manifest = [pscustomobject]@{ upgradeDevSpace=$false; upgradeHermes=$false; externalStateBackedUp=$false; hermesHomeBackedUp=$false }
     $task = [pscustomobject]@{ Name='unused-test-task'; Path='\' }
     $boundary = @{ failure=''; actions=[Collections.Generic.List[string]]::new() }
@@ -123,25 +132,66 @@ if (-not $rollback) { throw 'Rollback function missing.' }
         $boundary.failure = $phase
         $boundary.actions.Clear()
         $failure = $null
-        try { Invoke-Rollback $manifest $InstallDir $task }
+        try { Invoke-Rollback $manifest $backup $task }
         catch { $failure = $_.Exception.Message }
         if (-not $failure -or $failure -notlike "*injected $phase failure*") { throw "Rollback must propagate $phase failure before restoring data." }
         if ($boundary.actions.Count) { throw "Rollback modified state after $phase failure: $($boundary.actions -join ',')" }
     }
     $boundary.failure = ''
     $boundary.actions.Clear()
-    Invoke-Rollback $manifest $InstallDir $task
+    Invoke-Rollback $manifest $backup $task
     if (($boundary.actions -join ',') -ne 'stopped,restore,start,verify') { throw 'Successful rollback ordering changed.' }
 
-    foreach ($name in @('Fail','Run','Set-UpgradeRevision')) {
+    foreach ($name in @('Fail','Run','Set-UpgradeRevision','Copy-UpgradeDirectory','Restore-UpgradeDirectory')) {
         $definition = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name}, $true)
         Invoke-Expression $definition.Extent.Text
     }
     function npm.cmd { throw 'Checkout refusal must precede dependency installation.' }
-    $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
-    $repo = Join-Path $temp ('devspace-upgrade-checkout-' + [guid]::NewGuid().ToString('N'))
-    [void][IO.Directory]::CreateDirectory($repo)
+    $originalLocalAppData = $env:LOCALAPPDATA
     try {
+        $env:LOCALAPPDATA = $repo
+        $live = Join-Path $repo 'data [live]'
+        [void][IO.Directory]::CreateDirectory($live)
+        $userFile = Join-Path $live 'local.data'
+        [IO.File]::WriteAllText($userFile, 'user data')
+        $auth = Join-Path $backup 'state\auth.json'
+        [IO.File]::Move($auth, "$auth.held")
+        $boundary.actions.Clear()
+        $failure = ''
+        try { Invoke-Rollback $manifest $backup $task } catch { $failure = $_.Exception.Message }
+        if ($failure -ne 'Missing rollback settings: auth.json' -or $boundary.actions.Count) { throw 'Missing credentials must block rollback before changes.' }
+        [IO.File]::Move("$auth.held", $auth)
+        foreach ($case in @(
+            @{flag='upgradeHermes';name='hermes-venv'}, @{flag='hermesHomeBackedUp';name='hermes-home'},
+            @{flag='externalStateBackedUp';name='devspace-data'}
+        )) {
+            $boundary.actions.Clear()
+            $missing = @{hermesDir=$repo;stateDir=$live}
+            $missing[$case.flag] = $true
+            $failure = ''
+            try { Invoke-Rollback $missing $backup $task } catch { $failure = $_.Exception.Message }
+            if ($failure -ne "Missing rollback directory: $($case.name)" -or $boundary.actions.Count) {
+                throw "Missing $($case.name) must be detected before changes."
+            }
+        }
+        $dataBackup = Join-Path $backup 'devspace-data'
+        [void][IO.Directory]::CreateDirectory($dataBackup)
+        $saved = Join-Path $dataBackup 'saved.data'
+        [IO.File]::WriteAllText($saved, 'from backup')
+        $lock = [IO.File]::Open($saved, 'Open', 'ReadWrite', 'None')
+        try {
+            $failure = ''
+            try { Restore-UpgradeDirectory $dataBackup $live } catch { $failure = $_.Exception.Message }
+            if ($failure -notlike '*Directory copy failed*' -or [IO.File]::ReadAllText($userFile) -cne 'user data') {
+                throw 'Unreadable backup changed live data.'
+            }
+        } finally { $lock.Dispose() }
+        Invoke-Rollback @{externalStateBackedUp=$true;stateDir=$live} $backup $task
+        $preserved = @(Get-ChildItem -LiteralPath $repo -Directory | Where-Object Name -like '*.before-rollback-*')
+        if ($preserved.Count -ne 1 -or [IO.File]::ReadAllText((Join-Path $preserved[0].FullName 'local.data')) -cne 'user data' -or
+            (Test-Path -LiteralPath $userFile) -or [IO.File]::ReadAllText((Join-Path $live 'saved.data')) -cne 'from backup' -or
+            [IO.File]::ReadAllText($saved) -cne 'from backup') { throw 'Rollback failed to preserve separate live and backup data.' }
+        [void][IO.Directory]::CreateDirectory((Join-Path $backup 'hermes-venv'))
         $settings = Join-Path $repo 'local.settings'
         Run { git init -q --template= $repo } 'Fixture init failed.'
         [IO.File]::WriteAllText($settings, 'old packaged settings')
@@ -161,7 +211,7 @@ if (-not $rollback) { throw 'Rollback function missing.' }
             $manifest = @{upgradeDevSpace=$component -eq 'DevSpace'; upgradeHermes=$component -eq 'Hermes'; devspaceDir=$repo; hermesDir=$repo; devspaceHead=$baseline; hermesHead=$baseline}
             $boundary.actions.Clear()
             $failure = ''
-            try { Invoke-Rollback $manifest $repo $task }
+            try { Invoke-Rollback $manifest $backup $task }
             catch { $failure = $_.Exception.Message }
             if ($failure -notlike "*Could not select commit $baseline*" -or ($boundary.actions -join ',') -ne 'stopped') {
                 throw "$component rollback continued past a rejected checkout: $failure"
@@ -176,6 +226,7 @@ if (-not $rollback) { throw 'Rollback function missing.' }
             throw 'A conflict-free checkout failed to restore the baseline.'
         }
     } finally {
+        $env:LOCALAPPDATA = $originalLocalAppData
         if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($repo)) -ine $temp.TrimEnd('\') -or
             [IO.Path]::GetFileName($repo) -notmatch '^devspace-upgrade-checkout-[0-9a-f]{32}$') { throw 'Unexpected test cleanup path.' }
         Remove-Item -LiteralPath $repo -Recurse -Force
