@@ -110,8 +110,17 @@ try {
     $global:DevSpaceInstallerProcesses=@()
 
     $saved = [IO.File]::ReadAllText($configPath)
+    $configAcl = [Security.AccessControl.FileSecurity]::new()
+    $configAcl.SetAccessRuleProtection($true, $false)
+    $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+    $configAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($system, 'Read', 'Allow'))
+    $configAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.WindowsIdentity]::GetCurrent().User, 'FullControl', 'Allow'))
+    Set-Acl -LiteralPath $configPath -AclObject $configAcl
+    $originalAccess = (Get-Acl -LiteralPath $configPath).GetSecurityDescriptorSddlForm('Access')
     $created = Join-Path $testRoot 'created-runtime.txt'
     $transaction = Start-InstallTransaction $testRoot @($configPath,$created) @(Get-InstallTaskSnapshots $testRoot)
+    $snapshotAcl = Get-Acl -LiteralPath $transaction.files[0].backup
+    Assert-InstallTest ($snapshotAcl.AreAccessRulesProtected -and $snapshotAcl.Access.Count -eq 1) 'Backup inherited unrelated permissions.'
     Disable-InstallLegacyTasks $transaction
     [IO.File]::WriteAllText($configPath, 'changed')
     [IO.File]::WriteAllText($created, 'created')
@@ -126,6 +135,16 @@ try {
     try { Undo-InstallTransaction $transaction; throw 'Unexpected directory accepted.' }
     catch { if ($_.Exception.Message -notlike '*Expected a regular file*') { throw } }
     Assert-InstallTest ([IO.Directory]::Exists($created)) 'Rollback removed a directory that replaced a file.'
+    [IO.Directory]::Delete($created)
+    [IO.File]::Move($configPath, (Join-Path $testRoot 'original-aside'))
+    Undo-InstallTransaction $transaction
+    Assert-InstallTest ([IO.File]::ReadAllText($configPath) -ceq $saved -and (Get-Acl -LiteralPath $configPath).GetSecurityDescriptorSddlForm('Access') -ceq $originalAccess) 'Rollback of a missing file did not restore its original access permissions.'
+    $legacyFile = $transaction.files[0].PSObject.Copy()
+    $legacyFile.PSObject.Properties.Remove('accessSddl')
+    $legacyFile.target = Join-Path $testRoot 'legacy-restored.json'
+    Restore-InstallTransactionFile $legacyFile
+    $legacyAccess = (Get-Acl -LiteralPath $legacyFile.target).GetSecurityDescriptorSddlForm('Access')
+    Assert-InstallTest ($legacyAccess -ceq $snapshotAcl.GetSecurityDescriptorSddlForm('Access') -and [IO.File]::ReadAllText($legacyFile.target) -ceq $saved) 'Legacy recovery broadened file permissions or lost data.'
 
     $logicalQuiesceMarker = Join-Path $testRoot 'legacy-watchdog-poller.disabled'
     [IO.File]::WriteAllText((Join-Path $testRoot 'devspace-watchdog.ps1'), @'

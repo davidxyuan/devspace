@@ -346,6 +346,18 @@ function Test-InstallTransactionFile([string]$Path) {
     return $true
 }
 
+function Copy-InstallPrivateFile([string]$Source, [string]$Destination) {
+    $private = [Security.AccessControl.FileSecurity]::new()
+    $private.SetAccessRuleProtection($true, $false)
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $private.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user, 'FullControl', 'Allow'))
+    # Secure the empty file while exclusively open, before copying any credentials.
+    $empty = [IO.File]::Open($Destination, 'CreateNew', 'Write', 'None')
+    try { Set-Acl -LiteralPath $Destination -AclObject $private -ErrorAction Stop }
+    finally { $empty.Dispose() }
+    [IO.File]::Copy($Source, $Destination, $true)
+}
+
 function Start-InstallTransaction([string]$InstallDir, [string[]]$Paths, [object[]]$Tasks, [object[]]$LegacyProcesses = @()) {
     $backup = Join-Path $InstallDir ('configuration-backups\stack-install-' + [Guid]::NewGuid().ToString('N'))
     [void][IO.Directory]::CreateDirectory($backup)
@@ -354,8 +366,12 @@ function Start-InstallTransaction([string]$InstallDir, [string[]]$Paths, [object
         $target = [IO.Path]::GetFullPath($target)
         $exists = Test-InstallTransactionFile $target
         $saved = Join-Path $backup ('file-' + $files.Count)
-        if ($exists) { [IO.File]::Copy($target, $saved, $false) }
-        $files += [pscustomobject]@{ target=$target; existed=$exists; backup=$saved; sha256=$(if ($exists) { Get-WatchdogFileSha256 $saved } else { '' }) }
+        $access = $null
+        if ($exists) {
+            $access = (Get-Acl -LiteralPath $target -ErrorAction Stop).GetSecurityDescriptorSddlForm('Access')
+            Copy-InstallPrivateFile $target $saved
+        }
+        $files += [pscustomobject]@{ target=$target; existed=$exists; backup=$saved; accessSddl=$access; sha256=$(if ($exists) { Get-WatchdogFileSha256 $saved } else { '' }) }
     }
     $transaction = [pscustomobject]@{ schemaVersion=1; installDir=$InstallDir; backupPath=$backup; files=$files; tasks=@($Tasks); disabledTasks=@(); createdTasks=@(); legacyProcesses=@($LegacyProcesses); stoppedLegacyProcesses=@(); completed=$false }
     [IO.File]::WriteAllText((Join-Path $backup 'transaction.json'), ($transaction | ConvertTo-Json -Depth 30), [Text.UTF8Encoding]::new($false))
@@ -460,10 +476,20 @@ function Restore-InstallTransactionFile($Item) {
     $recovery = "$target.devspace-recovery-$([guid]::NewGuid().ToString('N')).bak"
     if ($Item.existed) {
         $stage = "$recovery.tmp"
-        [IO.File]::Copy($Item.backup, $stage, $false)
+        Copy-InstallPrivateFile $Item.backup $stage
         try {
             if ((Get-WatchdogFileSha256 $stage) -ne $Item.sha256) { throw "Rollback backup changed: $($Item.backup)" }
-            if (-not $exists) { [IO.File]::Move($stage, $target); return }
+            if (-not $exists) {
+                if ($Item.accessSddl) {
+                    $access = [Security.AccessControl.FileSecurity]::new()
+                    $access.SetSecurityDescriptorSddlForm($Item.accessSddl, 'Access')
+                    # Persist just the DACL without requesting the Windows audit privilege.
+                    if ($PSVersionTable.PSEdition -eq 'Desktop') { [IO.File]::SetAccessControl($stage, $access) }
+                    else { [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]::new($stage), $access) }
+                }
+                [IO.File]::Move($stage, $target)
+                return
+            }
             [IO.File]::Replace($stage, $target, $recovery)
         } catch {
             if ([IO.File]::Exists($recovery)) { Write-Warning "Rollback retained $recovery after a restore failure." }

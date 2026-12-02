@@ -494,6 +494,8 @@ If a Tray file or installation receipt changes during the update, recovery prese
 
 If stack installation or component activation fails, rollback restores the original settings. For each regular file it displaces, it prints the path of a sibling named `<filename>.devspace-recovery-<id>.bak`. This includes files created after the snapshot. Review these local copies for edits or credentials before discarding them.
 
+The installer restricts its regular-file snapshots to the Windows account running the installation. When rollback recreates a missing file, it reapplies the file's recorded access rules. A snapshot made by an older installer lacks those rules, so a recreated file stays private to the account performing recovery.
+
 ## 18. Uninstall and recovery
 
 Normal uninstall:
