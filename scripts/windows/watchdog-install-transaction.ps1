@@ -1,4 +1,5 @@
 # Installer-only helpers. Keep runtime state and secrets out of public inventory.
+Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
 . (Join-Path $PSScriptRoot 'watchdog-control-core.ps1')
 
 function Get-InstallTrayAutostart([string]$RunPath, [string]$Name) {
