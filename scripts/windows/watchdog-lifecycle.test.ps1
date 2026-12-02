@@ -227,8 +227,20 @@ try {
     $script:lockBusy=$false
 
     $installerAst = Read-TestAst "install-devspace-watchdog-tray.ps1"
-    $copyFunction = $installerAst.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq "Copy-InstallerFileWithRetry" }, $true)
-    Invoke-Expression $copyFunction.Extent.Text
+    foreach ($parent in @('stack-activate.ps1','install-devspace-watchdog.ps1')) {
+        $parentAst = Read-TestAst $parent
+        $catch = $parentAst.Find({param($node) $node -is [Management.Automation.Language.CatchClauseAst] -and $node.Extent.Text.Contains('Undo-InstallTransaction')}, $true)
+        $installTransaction = $transaction = @{completed=$false; backupPath='parent backup'}
+        $conflict = [IO.InvalidDataException]::new('conflicting Tray bytes')
+        $conflict.Data['TrayFileRecoveryRequired'] = $true
+        Assert-Throws "$parent propagates unresolved file recovery" {
+            try { throw $conflict } catch { Invoke-Expression $catch.Body.Extent.Text.Substring(1,$catch.Body.Extent.Text.Length-2) }
+        } 'ROLLBACK_FAILED: conflicting Tray bytes.*parent backup'
+    }
+    foreach ($helper in @('Copy-InstallerFileWithRetry','Get-InstallerTargetHash','Set-InstallerFile','Undo-InstallerFileChanges')) {
+        $definition = $installerAst.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $helper }, $true)
+        Invoke-Expression $definition.Extent.Text
+    }
     $InstallDir = Join-Path $tempRoot "install"
     $backupPath = Join-Path $InstallDir "configuration-backups\fixture"
     $payloadPath = Join-Path $backupPath "payload"
@@ -237,7 +249,7 @@ try {
     $retiredFiles = @("devspace-watchdog-tray-launcher.exe")
     [IO.File]::WriteAllText((Join-Path $InstallDir $files[0]), "old launcher calls native exe")
     [IO.File]::WriteAllText((Join-Path $InstallDir $retiredFiles[0]), "original native payload")
-    $overwritten=@(); $createdTargets=@()
+    $overwritten=@(); $createdTargets=@(); $fileChanges=@()
     $backupLoop = $installerAst.Find({ param($node) $node -is [System.Management.Automation.Language.ForEachStatementAst] -and $node.Variable.VariablePath.UserPath -eq "name" -and $node.Condition.Extent.Text -eq '@($files) + @($retiredFiles)' }, $true)
     Assert-True "installer backup loop found" ($null -ne $backupLoop)
     Invoke-Expression $backupLoop.Extent.Text
@@ -270,9 +282,39 @@ try {
         Assert-Throws "$scriptName refuses corrupt backup" { Invoke-Expression $restoreLoop.Extent.Text } 'backup is missing or corrupt'
         [IO.File]::WriteAllText($retiredBackupPath, "original native payload")
     }
-    $rollbackLoop = $installerAst.Find({ param($node) $node -is [System.Management.Automation.Language.ForEachStatementAst] -and $node.Variable.VariablePath.UserPath -eq "item" -and $node.Body.Extent.Text.Contains('Rollback backup is missing or corrupt') }, $true)
-    Invoke-Expression $rollbackLoop.Extent.Text
+    Undo-InstallerFileChanges $fileChanges $backupPath
     Assert-True "installer catch restores retired payload" ([IO.File]::ReadAllText($retiredTarget) -eq "original native payload")
+
+    & {
+        $publish = $installerAst.Find({param($node) $node -is [System.Management.Automation.Language.ForEachStatementAst] -and $node.Condition.Extent.Text -eq '$files' -and $node.Body.Extent.Text.Contains('$installed +=')}, $true)
+        $publishBody = $publish.Extent.Text.Replace('$PSScriptRoot', '$candidateDir')
+        $candidateDir = Join-Path $tempRoot 'candidate-files'
+        [void][IO.Directory]::CreateDirectory($candidateDir)
+        $files = @('replace.txt','added.txt','untouched.txt')
+        $retiredFiles = @(); $overwritten=@(); $createdTargets=@(); $installed=@(); $fileChanges=@()
+        foreach ($name in $files) { [IO.File]::WriteAllText((Join-Path $candidateDir $name), 'candidate') }
+        $existing = Join-Path $InstallDir 'replace.txt'
+        $added = Join-Path $InstallDir 'added.txt'
+        $untouched = Join-Path $InstallDir 'untouched.txt'
+        [IO.File]::WriteAllText($existing, 'original')
+        $priorInstall = @{installedFiles=@(@{name='replace.txt'; sha256=(Get-WatchdogFileSha256 $existing)})}
+        [IO.File]::WriteAllText($existing, 'custom version')
+        Assert-Throws 'existing receipt protects local edits before installing' { Invoke-Expression $backupLoop.Extent.Text } 'differs from the previous receipt'
+        Assert-True 'existing local version preserved' ([IO.File]::ReadAllText($existing) -ceq 'custom version')
+        [IO.File]::Delete((Join-Path $payloadPath 'replace.txt'))
+        [IO.File]::WriteAllText($existing, 'original')
+        Invoke-Expression $backupLoop.Extent.Text
+        [IO.File]::WriteAllText($untouched, 'created after backup')
+        try { Invoke-Expression $publishBody; throw 'Missing ownership rejection' } catch { if ($_.Exception.Message -notlike '*File changed*') { throw } }
+        Assert-True 'only completed writes are tracked' ($fileChanges.Count -eq 2)
+        [IO.File]::WriteAllText($existing, 'edited after install')
+        Assert-Throws 'rollback reports the edited target' { Undo-InstallerFileChanges $fileChanges $backupPath } 'recovery needs attention'
+        Assert-True 'rollback preserves edited and unowned files while removing its own addition' (([IO.File]::ReadAllText($existing) -ceq 'edited after install') -and ([IO.File]::ReadAllText($untouched) -ceq 'created after backup') -and -not [IO.File]::Exists($added))
+        [IO.File]::WriteAllText($existing, 'candidate')
+        Undo-InstallerFileChanges $fileChanges $backupPath
+        Undo-InstallerFileChanges $fileChanges $backupPath
+        Assert-True 'verified rollback can be retried' ([IO.File]::ReadAllText($existing) -ceq 'original')
+    }
 
     $invokeFunction = $installerAst.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq "Invoke-InstalledWatchdogBootstrap" }, $true)
     Invoke-Expression $invokeFunction.Extent.Text

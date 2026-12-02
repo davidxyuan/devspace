@@ -227,6 +227,7 @@ try {
 } catch {
     $failure = $_
     if ($transaction -and -not $transaction.completed) {
+        if ($failure.Exception.Data['TrayFileRecoveryRequired']) { throw "ROLLBACK_FAILED: $($failure.Exception.Message) Parent transaction backup: $($transaction.backupPath)" }
         try {
             if ($controlStopped) {
                 & (Join-Path $PSScriptRoot 'devspace-watchdog-bootstrap.ps1') -Mode Stop -ConfigPath $configPath -RuntimeDirectory $InstallDir

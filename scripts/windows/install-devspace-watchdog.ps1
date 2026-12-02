@@ -1167,7 +1167,12 @@ if ($watchdogConfig.hermesEnabled) {
 }
 $taskSnapshots = @(Get-InstallTaskSnapshots $InstallDir)
 $legacyProcessSnapshots = @(Get-InstallLegacyProcessSnapshots $InstallDir)
-$transactionNames = @([IO.Path]::GetFileName($configPath),'auth.json','ngrok-auth.dpapi.json','devspace-watchdog.config.json','devspace-watchdog.ps1','devspace-watchdog-legacy.ps1','watchdog-control-core.ps1','stack-operation.ps1','run-devspace-watchdog-hidden.vbs','run-hermes-gpt.cmd','mcp-router.cjs','restart-devspace.flag','legacy-watchdog-poller.disabled','watchdog-tray-state.json')
+$backendFiles = @('devspace-watchdog.ps1','devspace-watchdog-legacy.ps1','run-devspace-watchdog-hidden.vbs')
+# An existing Tray receipt owns its shared scripts. The nested installer verifies and updates them.
+if (-not $InstallWatchdogTray -or -not [IO.File]::Exists((Join-Path $InstallDir 'watchdog-tray-install.json'))) {
+    $backendFiles += @('watchdog-control-core.ps1','stack-operation.ps1')
+}
+$transactionNames = @([IO.Path]::GetFileName($configPath),'auth.json','ngrok-auth.dpapi.json','devspace-watchdog.config.json','run-hermes-gpt.cmd','mcp-router.cjs','restart-devspace.flag','legacy-watchdog-poller.disabled','watchdog-tray-state.json') + $backendFiles
 $transactionPaths = @($transactionNames | ForEach-Object { Join-Path $InstallDir $_ })
 if ($NgrokEndpointMode -eq 'CloudEndpoint') {
     if (-not $CloudEndpointPolicyPath) { $CloudEndpointPolicyPath = Join-Path $InstallDir "ngrok-cloud-endpoint-$machineSlug.policy.yml" }
@@ -1192,7 +1197,7 @@ if ($installDevSpace) {
     elseif ($prepared.changed) { Write-WatchdogAtomicBytes $configPath ([Convert]::FromBase64String($prepared.bytes)) }
     if ($ownerToken -cne $existingAuth.ownerToken) { Write-JsonFile $authPath $authConfig }
 }
-foreach ($name in @('devspace-watchdog.ps1','devspace-watchdog-legacy.ps1','watchdog-control-core.ps1','stack-operation.ps1','run-devspace-watchdog-hidden.vbs')) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $InstallDir $name) -Force }
+foreach ($name in $backendFiles) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $InstallDir $name) -Force }
 if ($installHermes -and (-not $SkipHermesInstall -or -not [IO.File]::Exists([string]$existingWatchdogConfig.hermesCommand))) {
     [IO.File]::WriteAllText($hermesCommandPath, $hermesCommandContent, [Text.Encoding]::ASCII)
 }
@@ -1317,6 +1322,7 @@ Write-Host "Troubleshooting: $script:InstallDocsPath"
 } catch {
     $failure = $_
     if ($installTransaction -and -not $installTransaction.completed) {
+        if ($failure.Exception.Data['TrayFileRecoveryRequired']) { throw "ROLLBACK_FAILED: $($failure.Exception.Message) Parent transaction backup: $($installTransaction.backupPath)" }
         try {
             if ($InstallWatchdogTray -and [IO.File]::Exists($watchdogConfigPath)) {
                 & (Join-Path $PSScriptRoot 'devspace-watchdog-bootstrap.ps1') -Mode Stop -ConfigPath $watchdogConfigPath -RuntimeDirectory $InstallDir

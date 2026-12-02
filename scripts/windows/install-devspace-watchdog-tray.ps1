@@ -86,6 +86,68 @@ function Copy-InstallerFileWithRetry([string]$Source, [string]$Destination, [boo
     throw "Could not copy '$Source' to '$Destination' after retrying transient file locks: $lastError"
 }
 
+function Get-InstallerTargetHash([string]$Path) {
+    if ([IO.File]::Exists($Path)) { return Get-WatchdogFileSha256 $Path }
+    if ([IO.Directory]::Exists($Path)) { throw "Expected a file at $Path." }
+    return ''
+}
+
+function Set-InstallerFile([string]$Target, [string]$ExpectedHash, [string]$Source, [string]$NewHash, [string]$BackupPath) {
+    if ((Get-InstallerTargetHash $Target) -ne $ExpectedHash) { throw "File changed; preserving $Target. Backup: $BackupPath" }
+    if ($ExpectedHash -eq $NewHash) { return }
+    $id = [guid]::NewGuid().ToString('N')
+    $stage = "$Target.$id.tmp"
+    $held = Join-Path $BackupPath ("$id-" + [IO.Path]::GetFileName($Target))
+    $original = "$held.original"
+    $restoreFrom = $null
+    try {
+        if ($NewHash) {
+            Copy-InstallerFileWithRetry $Source $stage $false
+            if ((Get-WatchdogFileSha256 $stage) -ne $NewHash) { throw "Source changed: $Source" }
+        }
+        if ($ExpectedHash) {
+            # Claim the actual directory entry. A concurrent creation must never be overwritten.
+            $deadline = [DateTimeOffset]::UtcNow.AddSeconds(5)
+            while ($true) {
+                try { [IO.File]::Move($Target, $held); break }
+                catch [IO.IOException] {
+                    if (-not [IO.File]::Exists($Target) -or [DateTimeOffset]::UtcNow -ge $deadline) { throw }
+                    Start-Sleep -Milliseconds 250
+                }
+            }
+            $restoreFrom = $held
+            if ($NewHash) {
+                # Replace carries the existing file's ACL and metadata into the new file.
+                [IO.File]::Replace($stage, $held, $original)
+                $restoreFrom = $original
+            }
+            if ((Get-WatchdogFileSha256 $restoreFrom) -ne $ExpectedHash) { throw "File changed; preserving $Target." }
+            if ($NewHash) { [IO.File]::Move($held, $Target) }
+        } else { [IO.File]::Move($stage, $Target) }
+    } catch {
+        $failure = $_
+        if ([IO.File]::Exists($original)) { $restoreFrom = $original }
+        if ($restoreFrom) {
+            try { [IO.File]::Move($restoreFrom, $Target) }
+            catch { throw "File change failed: $($failure.Exception.Message) Keep $Target and its saved version at $restoreFrom for recovery." }
+        }
+        throw
+    } finally { if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) } }
+}
+
+function Undo-InstallerFileChanges($Changes, [string]$BackupPath) {
+    $errors = @()
+    for ($i = $Changes.Count - 1; $i -ge 0; $i--) {
+        $item = $Changes[$i]
+        try {
+            $current = Get-InstallerTargetHash $item.target
+            if ($current -eq $item.before) { continue }
+            Set-InstallerFile $item.target $item.after $item.backup $item.before $BackupPath
+        } catch { $errors += $_.Exception.Message }
+    }
+    if ($errors) { throw "File recovery needs attention. Backup: $BackupPath. $($errors -join ' / ')" }
+}
+
 function Read-InstallerHeartbeat([string]$Path) {
     if (-not [System.IO.File]::Exists($Path)) { return $null }
     try {
@@ -219,6 +281,7 @@ $payloadPath = Join-Path $backupPath "payload"
 $createdTargets = @()
 $overwritten = @()
 $installed = @()
+$fileChanges = @()
 $configBackups = @()
 $runChanged = $false
 $taskDisabled = $false
@@ -231,7 +294,6 @@ $trayInstallLease = $null
 $installationStarted = $false
 $supervisorTaskCreated = $false
 $supervisorSpec = Get-InstallSupervisorTaskSpec $InstallDir
-$recordChanged = $false
 $supervisorTask = Get-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction SilentlyContinue
 if ($supervisorTask) { Assert-InstallSupervisorTask $supervisorTask $supervisorSpec -AllowLegacyAction }
 $previousSupervisorTaskXml = if ($supervisorTask) { Get-InstallSupervisorTaskXml $supervisorSpec.name } else { $null }
@@ -254,15 +316,25 @@ try {
     if ($existingRun -cne $runValue -and $existingRun -cne $priorInstall.runValue) {
         throw 'Tray autostart changed outside the installer; refusing to overwrite it.'
     }
-    if ($null -ne $previousRecord) { [IO.File]::WriteAllBytes((Join-Path $backupPath 'previous-install-record.json'), $previousRecord) }
+    $savedRecord = Join-Path $backupPath 'previous-install-record.json'
+    if ($null -ne $previousRecord) { [IO.File]::WriteAllBytes($savedRecord, $previousRecord) }
+    $recordBaseline = Get-InstallerTargetHash $savedRecord
     if ($previousSupervisorTaskXml) { [IO.File]::WriteAllText((Join-Path $backupPath 'previous-supervisor-task.xml'), $previousSupervisorTaskXml, [Text.Encoding]::Unicode) }
     foreach ($name in @($files) + @($retiredFiles)) {
         $target = Join-Path $InstallDir $name
+        $baseline = ''
         if ([System.IO.File]::Exists($target)) {
             $backupFile = Join-Path $payloadPath $name
             Copy-InstallerFileWithRetry $target $backupFile $false
-            $overwritten += [pscustomobject]@{ name=$name; sha256=(Get-WatchdogFileSha256 $backupFile) }
+            $baseline = Get-WatchdogFileSha256 $backupFile
+            $overwritten += [pscustomobject]@{ name=$name; sha256=$baseline }
         } elseif ($name -in $files) { $createdTargets += $name }
+        $tracked = @($priorInstall.installedFiles | Where-Object name -eq $name)
+        if ($tracked.Count -and ($tracked.Count -ne 1 -or -not $baseline -or $baseline -ne $tracked[0].sha256)) {
+            $conflict = [IO.InvalidDataException]::new("Installed file differs from the previous receipt; preserving $target. Backup: $backupPath")
+            $conflict.Data['TrayFileRecoveryRequired'] = $true
+            throw $conflict
+        }
     }
     $devspaceConfigName = if ([IO.File]::Exists((Join-Path $InstallDir 'config.jsonc'))) { 'config.jsonc' } else { 'config.json' }
     foreach ($name in @("devspace-watchdog.config.json", $devspaceConfigName)) {
@@ -329,8 +401,12 @@ try {
     foreach ($name in $files) {
         $source = Join-Path $PSScriptRoot $name
         $target = Join-Path $InstallDir $name
-        Copy-InstallerFileWithRetry $source $target $true
-        $installed += [pscustomobject]@{ name=$name; sha256=(Get-WatchdogFileSha256 $target) }
+        $original = $overwritten | Where-Object name -eq $name
+        $before = [string]$original.sha256
+        $after = Get-WatchdogFileSha256 $source
+        Set-InstallerFile $target $before $source $after $backupPath
+        if ($before -ne $after) { $fileChanges += @{target=$target; before=$before; after=$after; backup=(Join-Path $payloadPath $name)} }
+        $installed += [pscustomobject]@{ name=$name; sha256=$after }
     }
     $runChanged = Set-InstallTrayAutostart $runPath $runName $existingRun $runValue
 
@@ -395,7 +471,8 @@ try {
         if ($original.Count -ne 1 -or (Get-WatchdogFileSha256 $retiredPath) -ne $original[0].sha256) { throw "Retired Watchdog file changed during installation; refusing to remove $retiredPath." }
         $backupFile = Join-Path $payloadPath $retiredName
         if (-not [System.IO.File]::Exists($backupFile) -or (Get-WatchdogFileSha256 $backupFile) -ne $original[0].sha256) { throw "Retired Watchdog file backup is missing or corrupt: $retiredName" }
-        [System.IO.File]::Delete($retiredPath)
+        Set-InstallerFile $retiredPath $original[0].sha256 '' '' $backupPath
+        $fileChanges += @{target=$retiredPath; before=$original[0].sha256; after=''; backup=$backupFile}
     }
     $shortcutShell = New-Object -ComObject WScript.Shell
     foreach ($folder in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) {
@@ -427,8 +504,10 @@ try {
     $supervisorRecovery = Ensure-InstallSupervisorRecoveryPolicy $InstallDir $supervisorChange
     $supervisorTask = $supervisorRecovery.task
     Assert-InstallSupervisorTask $supervisorTask $supervisorSpec
-    Write-InstallerJson $recordPath $manifest
-    $recordChanged = $true
+    $recordSource = Join-Path $backupPath 'manifest.json'
+    $after = Get-WatchdogFileSha256 $recordSource
+    Set-InstallerFile $recordPath $recordBaseline $recordSource $after $backupPath
+    if ($recordBaseline -ne $after) { $fileChanges += @{target=$recordPath; before=$recordBaseline; after=$after; backup=$savedRecord} }
     $supervisorStartedAt = [DateTimeOffset]::UtcNow
     Start-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction Stop
     $supervisorDeadline = [DateTimeOffset]::UtcNow.AddSeconds(30)
@@ -485,16 +564,17 @@ try {
                 }
             }
         } catch { throw "Tray installation failed: $($failure.Exception.Message). Supervisor rollback needs attention: $($_.Exception.Message). Backup: $backupPath" }
-        foreach ($item in $overwritten) {
-            $source = Join-Path $payloadPath $item.name; $target = Join-Path $InstallDir $item.name
-            if (-not [System.IO.File]::Exists($source) -or (Get-WatchdogFileSha256 $source) -ne $item.sha256) { throw "Rollback backup is missing or corrupt: $source" }
-            if ($item.name -in $retiredFiles -and [System.IO.File]::Exists($target) -and (Get-WatchdogFileSha256 $target) -ne $item.sha256) { throw "Retired file was replaced; refusing to overwrite $target during rollback." }
-            Copy-InstallerFileWithRetry $source $target $true
-        }
-        foreach ($name in $createdTargets) {
-            $target = Join-Path $InstallDir $name
-            if ([System.IO.File]::Exists($target)) { [System.IO.File]::Delete($target) }
-        }
+        try {
+            Undo-InstallerFileChanges $fileChanges $backupPath
+            # A conflict can occur before the attempted write becomes part of our transaction.
+            foreach ($item in $overwritten) {
+                if ((Get-InstallerTargetHash (Join-Path $InstallDir $item.name)) -ne $item.sha256) { throw "File changed; inspect $($item.name) before restarting. Backup: $backupPath" }
+            }
+            foreach ($name in $createdTargets) {
+                if ((Get-InstallerTargetHash (Join-Path $InstallDir $name))) { throw "File appeared during installation; preserving $name. Backup: $backupPath" }
+            }
+            if ((Get-InstallerTargetHash $recordPath) -ne $recordBaseline) { throw "Installation receipt changed; inspect $recordPath before restarting. Backup: $backupPath" }
+        } catch { $_.Exception.Data['TrayFileRecoveryRequired'] = $true; throw }
         if (-not $originalTransaction) {
             if ($taskQuiesced -and -not $markerExisted) { [IO.File]::Delete($quiesceMarker) }
             foreach ($snapshot in @($legacySnapshots | Where-Object { $_.name -in $changedTasks })) {
@@ -502,10 +582,6 @@ try {
                 else { Disable-ScheduledTask -TaskName $snapshot.name -TaskPath $snapshot.path -ErrorAction Stop | Out-Null }
             }
             Restart-InstallLegacyProcesses $legacyProcessTransaction
-        }
-        if ($recordChanged) {
-            if ($null -ne $previousRecord) { [IO.File]::WriteAllBytes($recordPath, $previousRecord) }
-            elseif ([IO.File]::Exists($recordPath)) { [IO.File]::Delete($recordPath) }
         }
         if ($runChanged) {
             [void](Set-InstallTrayAutostart $runPath $runName $runValue $existingRun)

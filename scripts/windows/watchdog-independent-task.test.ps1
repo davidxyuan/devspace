@@ -101,16 +101,43 @@ if ($supervisorTaskCreated -or $script:registrations -ne 1) { throw 'Existing ta
 $supervisorTask=$null; $script:failRegistration=$true
 try { Invoke-Expression $create.Extent.Text; throw 'Failure ignored' } catch { if ($_.Exception.Message -eq 'Failure ignored') { throw } }
 if ($supervisorTaskCreated) { throw 'Failed registration marked owned' }
-$rollback=$ast.Find({param($n) $n -is [Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$recordChanged'},$true)
-$recordPath=[IO.Path]::GetTempFileName(); $recordChanged=$true
-try {
-    $previousRecord=[Text.Encoding]::UTF8.GetBytes('{"previous":true}')
-    Invoke-Expression $rollback.Extent.Text
-    if ([IO.File]::ReadAllText($recordPath) -ne '{"previous":true}') { throw 'Previous record not restored' }
-    $previousRecord=$null
-    Invoke-Expression $rollback.Extent.Text
-    if ([IO.File]::Exists($recordPath)) { throw 'New record not removed on rollback' }
-} finally { if ([IO.File]::Exists($recordPath)) { [IO.File]::Delete($recordPath) } }
+& {
+    foreach ($name in @('Copy-InstallerFileWithRetry','Get-InstallerTargetHash','Set-InstallerFile','Undo-InstallerFileChanges')) {
+        $fn=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)
+        Invoke-Expression $fn.Extent.Text
+    }
+    $backupPath=Join-Path ([IO.Path]::GetTempPath()) ('watchdog-receipt-'+[guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($backupPath)
+    $recordPath=Join-Path $backupPath 'watchdog-tray-install.json'
+    $savedRecord=Join-Path $backupPath 'previous-install-record.json'
+    [IO.File]::WriteAllText((Join-Path $backupPath 'manifest.json'),'{"candidate":true}')
+    $steps=@($ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.TryStatementAst] })[0].Body.Statements
+    $start=$steps.Extent.Text.IndexOf('$recordSource = Join-Path $backupPath ''manifest.json''')
+    $end=$steps.Extent.Text.IndexOf('$supervisorStartedAt = [DateTimeOffset]::UtcNow')
+    if ($start -lt 0 -or $end -le $start) { throw 'Missing receipt publication' }
+    try {
+        foreach ($existing in @($false,$true)) {
+            $fileChanges=@()
+            if ($existing) {
+                [IO.File]::WriteAllText($recordPath,'{"previous":true}')
+                [IO.File]::Copy($recordPath,$savedRecord)
+            }
+            $recordBaseline=Get-InstallerTargetHash $savedRecord
+            foreach ($step in $steps[$start..($end-1)]) { Invoke-Expression $step.Extent.Text }
+            if ($fileChanges.Count -ne 1 -or [IO.File]::ReadAllText($recordPath) -ne '{"candidate":true}') { throw 'Receipt publication was not tracked' }
+            Undo-InstallerFileChanges $fileChanges $backupPath
+            if ((Get-InstallerTargetHash $recordPath) -ne $recordBaseline) { throw 'Previous receipt state not restored' }
+        }
+    } finally {
+        $resolved=[IO.Path]::GetFullPath($backupPath)
+        if ((Split-Path $resolved -Parent) -eq ([IO.Path]::GetTempPath()).TrimEnd('\') -and (Split-Path $resolved -Leaf) -match '^watchdog-receipt-[0-9a-f]{32}$') {
+            for ($attempt=1; [IO.Directory]::Exists($resolved); $attempt++) {
+                try { [IO.Directory]::Delete($resolved,$true) }
+                catch [IO.IOException] { if ($attempt -ge 10) { throw }; Start-Sleep -Milliseconds 150 }
+            }
+        }
+    }
+}
 Write-Host 'Installer task creation/reuse/failure and installation-record rollback passed.'
 # Exercise the real Watch dispatch: clear manual pause and start only the verified task.
 $dispatchAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'devspace-watchdog-bootstrap.ps1'),[ref]$tokens,[ref]$errors)
