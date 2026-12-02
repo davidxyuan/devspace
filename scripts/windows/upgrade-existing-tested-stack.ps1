@@ -38,6 +38,9 @@ function Run([scriptblock]$command, [string]$failure) {
     & $command
     if ($LASTEXITCODE -ne 0) { Fail $failure }
 }
+function Set-UpgradeRevision([string]$RepoPath, [string]$Revision) {
+    Run { git -C $RepoPath checkout --no-overwrite-ignore --detach $Revision } "Could not select commit $Revision in $RepoPath."
+}
 function Test-IsElevated {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = New-Object Security.Principal.WindowsPrincipal($identity)
@@ -252,12 +255,12 @@ function Invoke-Rollback($manifest, [string]$backupPath, $taskSnapshot) {
         Stop-ManagedListeners $currentPlan
     } catch { throw "Rollback blocked before restoring data: $($_.Exception.Message)" }
     if ($manifest.upgradeDevSpace) {
-        & git -C $manifest.devspaceDir checkout --detach $manifest.devspaceHead | Out-Null
+        Set-UpgradeRevision $manifest.devspaceDir $manifest.devspaceHead
         Push-Location $manifest.devspaceDir
         try { & npm.cmd ci --include=dev; if ($LASTEXITCODE) { throw "npm ci rollback failed" }; & npm.cmd run build; if ($LASTEXITCODE) { throw "npm build rollback failed" }; & npm.cmd link; if ($LASTEXITCODE) { throw "npm link rollback failed" } } finally { Pop-Location }
     }
     if ($manifest.upgradeHermes) {
-        & git -C $manifest.hermesDir checkout --detach $manifest.hermesHead | Out-Null
+        Set-UpgradeRevision $manifest.hermesDir $manifest.hermesHead
         $venvBackup = Join-Path $backupPath "hermes-venv"
         $venvPath = Join-Path $manifest.hermesDir ".venv"
         if (Test-Path $venvBackup) {
@@ -406,7 +409,7 @@ try {
 try {
     if ($upgradeDevSpace) {
         Run { git -C $DevSpaceDir fetch --depth 1 $devRemote $DevSpaceRef } "Failed to fetch pinned DevSpace."
-        Run { git -C $DevSpaceDir checkout --detach $PinnedDevSpaceCommit } "Failed to select pinned DevSpace."
+        Set-UpgradeRevision $DevSpaceDir $PinnedDevSpaceCommit
         Push-Location $DevSpaceDir
         try {
             Run { npm.cmd ci --include=dev } "npm ci failed."
@@ -421,7 +424,7 @@ try {
     }
     if ($upgradeHermes) {
         Run { git -C $HermesDir fetch --depth 1 $hermesRemote $HermesRef } "Failed to fetch pinned Hermes-GPT."
-        Run { git -C $HermesDir checkout --detach $PinnedHermesCommit } "Failed to select pinned Hermes-GPT."
+        Set-UpgradeRevision $HermesDir $PinnedHermesCommit
         Run { & $hermesPython -m pip install $HermesDir } "Hermes-GPT install failed."
         if (-not $SkipSourceTests) {
             Run { & $hermesPython -m pip install "$HermesDir[dev]" } "Hermes-GPT test dependencies failed."

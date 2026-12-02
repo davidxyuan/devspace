@@ -132,5 +132,53 @@ if (-not $rollback) { throw 'Rollback function missing.' }
     $boundary.actions.Clear()
     Invoke-Rollback $manifest $InstallDir $task
     if (($boundary.actions -join ',') -ne 'stopped,restore,start,verify') { throw 'Successful rollback ordering changed.' }
+
+    foreach ($name in @('Fail','Run','Set-UpgradeRevision')) {
+        $definition = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name}, $true)
+        Invoke-Expression $definition.Extent.Text
+    }
+    function npm.cmd { throw 'Checkout refusal must precede dependency installation.' }
+    $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+    $repo = Join-Path $temp ('devspace-upgrade-checkout-' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($repo)
+    try {
+        $settings = Join-Path $repo 'local.settings'
+        Run { git init -q --template= $repo } 'Fixture init failed.'
+        [IO.File]::WriteAllText($settings, 'old packaged settings')
+        Run { git -C $repo add local.settings } 'Fixture add failed.'
+        function Commit-Fixture([string]$message) {
+            Run { git -C $repo -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgSign=false commit -qm $message } 'Fixture commit failed.'
+        }
+        Commit-Fixture 'baseline'
+        $baseline = (git -C $repo rev-parse HEAD).Trim()
+        Run { git -C $repo rm -q local.settings } 'Fixture rm failed.'
+        [IO.File]::WriteAllText((Join-Path $repo '.gitignore'), "local.settings`n")
+        Run { git -C $repo add .gitignore } 'Fixture ignore rule failed.'
+        Commit-Fixture 'candidate'
+        $candidate = (git -C $repo rev-parse HEAD).Trim()
+        [IO.File]::WriteAllText($settings, 'user data')
+        foreach ($component in @('DevSpace','Hermes')) {
+            $manifest = @{upgradeDevSpace=$component -eq 'DevSpace'; upgradeHermes=$component -eq 'Hermes'; devspaceDir=$repo; hermesDir=$repo; devspaceHead=$baseline; hermesHead=$baseline}
+            $boundary.actions.Clear()
+            $failure = ''
+            try { Invoke-Rollback $manifest $repo $task }
+            catch { $failure = $_.Exception.Message }
+            if ($failure -notlike "*Could not select commit $baseline*" -or ($boundary.actions -join ',') -ne 'stopped') {
+                throw "$component rollback continued past a rejected checkout: $failure"
+            }
+            if ((git -C $repo rev-parse HEAD).Trim() -ne $candidate -or [IO.File]::ReadAllText($settings) -cne 'user data') {
+                throw "$component rollback changed the checkout or ignored user file."
+            }
+        }
+        [IO.File]::Move($settings, (Join-Path $repo 'preserved.settings'))
+        Set-UpgradeRevision $repo $baseline
+        if ((git -C $repo rev-parse HEAD).Trim() -ne $baseline -or [IO.File]::ReadAllText($settings) -cne 'old packaged settings') {
+            throw 'A conflict-free checkout failed to restore the baseline.'
+        }
+    } finally {
+        if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($repo)) -ine $temp.TrimEnd('\') -or
+            [IO.Path]::GetFileName($repo) -notmatch '^devspace-upgrade-checkout-[0-9a-f]{32}$') { throw 'Unexpected test cleanup path.' }
+        Remove-Item -LiteralPath $repo -Recurse -Force
+    }
 }
 Write-Host "existing stack upgrade installer tests passed."
