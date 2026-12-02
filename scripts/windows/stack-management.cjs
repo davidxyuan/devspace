@@ -421,14 +421,15 @@ async function executeComponentAction(plan, callbacks = {}) {
       if (locked?.integrity !== target.integrity || locked?.version !== target.version) throw new Error("下載套件與已核對版本不符。");
     } else {
       root = path.join(stage, "payload");
+      const cloneArgs = ["clone", "--config", "core.longpaths=true", "--no-checkout"];
       try {
-        await invoke(tool("git").path, ["clone", "--no-checkout", "--filter=blob:none", "--", `https://github.com/${target.repository}.git`, root]);
+        await invoke(tool("git").path, [...cloneArgs, "--filter=blob:none", "--", `https://github.com/${target.repository}.git`, root]);
       } catch {
         // Some Git for Windows builds/endpoint-security combinations can crash during partial clone.
         // Retry once without object filtering; the pinned fetch + HEAD verification below still enforce identity.
         fs.rmSync(root, { recursive: true, force: true });
         log("Git partial clone failed; retrying candidate clone without --filter=blob:none.");
-        await invoke(tool("git").path, ["clone", "--no-checkout", "--", `https://github.com/${target.repository}.git`, root]);
+        await invoke(tool("git").path, [...cloneArgs, "--", `https://github.com/${target.repository}.git`, root]);
       }
       await invoke(tool("git").path, ["-C", root, "fetch", "--depth=1", "origin", target.commit]);
       await invoke(tool("git").path, ["-C", root, "checkout", "--detach", target.commit]);
