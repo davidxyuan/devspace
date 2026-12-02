@@ -37,6 +37,9 @@ try {
     [IO.File]::WriteAllText($ngrok, "@echo off`r`necho   --url URL`r`necho   --binding BINDING`r`necho   --web-addr ADDR`r`n")
     $env:NGROK_AUTHTOKEN = $null
     [IO.File]::WriteAllText($cli, '// reusable installed CLI')
+    [IO.File]::WriteAllText((Join-Path $testRoot 'package.json'), '{"name":"@waishnav/devspace","bin":"cli.js"}')
+    [void][IO.Directory]::CreateDirectory((Join-Path $testRoot 'dist'))
+    [IO.File]::WriteAllText((Join-Path $testRoot 'dist/user-config.js'), 'exports.devspaceConfigPath = env => require("node:path").join(env.DEVSPACE_CONFIG_DIR, "config.json");')
     $config = @{host='127.0.0.1';port=17676;allowedRoots=@($testRoot);publicBaseUrl='https://example.test/custom/devspace';custom=@{nested=@{value='keep'}}}
     $watchdog = @{stateDir=$testRoot;machineSlug='original-machine';devspaceEnabled=$true;hermesEnabled=$false;port=17676;routerPort=18765;publicUpstreamPort=18765;nodePath=$nodeExe;cliPath=$cli;manageNgrok=$false;publicBaseUrl=$config.publicBaseUrl;ngrokEndpointMode='AgentEndpoint';ngrokAgentBaseUrl='https://example.test';mcpNameSuffix='custom';routeAliasMachineNames=@('old-alias');mcpRoutes=@(@{name='custom';service='devspace';prefix='/custom/devspace';targetHost='127.0.0.1';targetPort=17676;unknown='keep'});capabilities=@{devspace=@{toolMode='full';widgets='changes';skills=$true;subagents=$false;mcpTransport='stateless-json';futureFlag='keep'};hermes=@{}};controlCenter=@{dashboardPort=18777;futureSetting='keep'};futureSetting=@{deep=@{deeper=@{value='keep'}}}}
     $watchdog.ngrokPath = $ngrok
