@@ -61,6 +61,23 @@ function Get-NetTCPConnection { [CmdletBinding()]param($LocalPort,$State) return
 try { & ${ps(path.join(scripts, "stack-activate.ps1"))} -InstallDir ${ps(install)} -CandidatePath ${ps(candidatePath)}; throw 'unexpected success' }
 catch { if ($_.Exception.Message -notmatch 'original configuration restored') { throw }; Write-Output $_.Exception.Message }
 `);
+  const routedConfig = JSON.stringify({ ...JSON.parse(configBefore), publicBaseUrl: "https://fixture.invalid/tyo/devspace_chatgpt" });
+  write(configPath, routedConfig);
+  write(path.join(candidateRoot, "dist/cli.js"), `import {createServer} from "node:http";
+    if (process.env.HERMES_TEST_SECRET) throw Error("inherited production environment");
+    const base = "http://127.0.0.1:" + process.env.PORT;
+    createServer((req, res) => {
+      if (req.url === "/mcp") res.writeHead(401, {"WWW-Authenticate": 'Bearer resource_metadata="' + base + '/.well-known/oauth-protected-resource/mcp"'});
+      res.end(JSON.stringify({token_endpoint: base + "/token"}));
+    }).listen(Number(process.env.PORT), "127.0.0.1");`);
+  const routed = spawnSync("powershell.exe", ["-NoProfile", "-File", harness], { env: { ...process.env, DEVSPACE_CONFIG_DIR: install, HERMES_TEST_SECRET: "test" }, encoding: "utf8", windowsHide: true, timeout: 60000 });
+  assert.equal(routed.status, 1, "a candidate that cannot serve the configured route must be refused");
+  assert.match(routed.stderr, /candidate.*routed MCP/i);
+  assert.match(routed.stderr, /MCP challenge must advertise the configured route/);
+  assert.ok(!fs.existsSync(path.join(temp, "mutated")), "the installer must not run");
+  assert.equal(fs.readFileSync(configPath, "utf8"), routedConfig);
+  write(path.join(candidateRoot, "dist/cli.js"), "// stopped fixture runtime");
+  write(configPath, configBefore);
   const run = spawnSync("powershell.exe", ["-NoProfile", "-File", harness], { env: { ...process.env, DEVSPACE_CONFIG_DIR: install }, encoding: "utf8", windowsHide: true, timeout: 30000 });
   assert.equal(run.status, 0, run.stdout + run.stderr);
   assert.equal(fs.readFileSync(path.join(temp, "mutated"), "utf8"), "yes", "failure occurs after the candidate migrated the database");

@@ -174,6 +174,11 @@ https://your-agent-endpoint.ngrok-free.dev
 This split is required so DevSpace OAuth metadata points at the routed MCP URL
 while ngrok registers a valid agent endpoint URL.
 
+Before switching a routed DevSpace runtime, the updater starts the candidate on
+loopback with a disposable profile and checks its OAuth challenge and protected
+resource document using the configured path. If the candidate drops that path,
+the update stops before shutting down the installed services.
+
 ### Mode 2: public Cloud Endpoint forwarded to internal Agent Endpoints
 
 Use this when the public URL is a Cloud Endpoint managed in the ngrok dashboard.

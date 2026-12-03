@@ -148,6 +148,16 @@ try {
             if ($LASTEXITCODE -ne 0) { throw 'Cannot verify the installed DevSpace settings and database paths; update is blocked.' }
             if (-not $databasePath -or $databasePath -ne [string](($oldPathOutput | ConvertFrom-Json).databasePath)) { throw 'Candidate changes the DevSpace database location; an explicit data migration is required.' }
         } elseif ($candidate.action -ne 'install' -or -not $databasePath) { throw 'Previous DevSpace runtime identity is missing.' }
+        if ($change.config.publicBaseUrl) {
+            $publicUri = [Uri]$change.config.publicBaseUrl
+            if (-not $publicUri.IsAbsoluteUri) { throw 'Invalid DevSpace public URL.' }
+            $route = $publicUri.AbsolutePath.TrimEnd('/')
+            if ($route) {
+                $phase = 'verify routed MCP before stopping services'
+                & ([string]$change.config.nodePath) (Join-Path $PSScriptRoot 'stack-runtime-smoke.cjs') ([string]$candidate.root) $route ([string]$change.config.cliPath)
+                if ($LASTEXITCODE -ne 0) { throw 'Candidate failed the routed MCP check before activation.' }
+            }
+        }
     }
     if ($change.service) {
         $processes = @(Get-CimInstance Win32_Process -ErrorAction Stop)
