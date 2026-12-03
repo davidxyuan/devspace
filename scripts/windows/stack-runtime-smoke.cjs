@@ -11,9 +11,11 @@ const { devspaceEntrypoint } = require("./stack-node-build.cjs");
 
 async function smoke(packageRoot, prefix = "/validation/" + randomBytes(8).toString("hex"), runtimeCli) {
   if (!prefix.startsWith("/") || /[?#\\]/.test(prefix)) throw new Error("Expected an absolute route path.");
-  const bin = fs.realpathSync(devspaceEntrypoint(packageRoot));
-  const cli = runtimeCli ? fs.realpathSync(runtimeCli) : bin;
-  if (cli !== bin && cli !== path.join(fs.realpathSync(packageRoot), "dist", "cli.js")) throw new Error("Unexpected candidate entrypoint.");
+  // Windows PowerShell can expand an 8.3 profile path in one argument and retain it in the other.
+  packageRoot = fs.realpathSync.native(packageRoot);
+  const bin = fs.realpathSync.native(devspaceEntrypoint(packageRoot));
+  const cli = runtimeCli ? fs.realpathSync.native(runtimeCli) : bin;
+  if (cli !== bin && cli !== path.join(packageRoot, "dist", "cli.js")) throw new Error("Unexpected candidate entrypoint.");
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "devspace-release-smoke-"));
   const probe = net.createServer();
   let child, output = "";
