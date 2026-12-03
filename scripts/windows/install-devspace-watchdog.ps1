@@ -864,6 +864,7 @@ $devspacePublicBaseUrl = if ($installDevSpace) {
     $providedPublicBaseUrl
 }
 $PublicBaseUrl = if ($installDevSpace) { $devspacePublicBaseUrl } else { $providedPublicBaseUrl }
+$publicUrlChanged = $PSBoundParameters.ContainsKey('PublicBaseUrl') -or ($installDevSpace -and $PSBoundParameters.ContainsKey('MachineName'))
 if (-not $NgrokEndpointMode) {
     $NgrokEndpointMode = [string]$existingWatchdogConfig.ngrokEndpointMode
 }
@@ -871,25 +872,21 @@ if (-not $NgrokEndpointMode) {
     $NgrokEndpointMode = "AgentEndpoint"
 }
 
+$previousMode = if ($existingWatchdogConfig.ngrokEndpointMode) { $existingWatchdogConfig.ngrokEndpointMode } else { 'AgentEndpoint' }
+$modeChanged = $existingWatchdogConfig -and $NgrokEndpointMode -ne $previousMode
+$previousUrl = $null
+$previousOrigin = if ([uri]::TryCreate([string]$existingWatchdogConfig.publicBaseUrl, [UriKind]::Absolute, [ref]$previousUrl)) { $previousUrl.GetLeftPart([UriPartial]::Authority) }
+$deriveAgentUrl = $modeChanged -or ($NgrokEndpointMode -eq 'AgentEndpoint' -and $PSBoundParameters.ContainsKey('PublicBaseUrl') -and $publicOrigin -ne $previousOrigin)
+if ($deriveAgentUrl -and -not $PSBoundParameters.ContainsKey('NgrokAgentBaseUrl')) { $NgrokAgentBaseUrl = '' }
+if ($modeChanged -and -not $PSBoundParameters.ContainsKey('NgrokBinding')) { $NgrokBinding = '' }
 if ($NgrokEndpointMode -eq "CloudEndpoint") {
     if (-not $NgrokAgentBaseUrl) {
-        if ([string]$existingWatchdogConfig.ngrokEndpointMode -eq "CloudEndpoint") {
-            $NgrokAgentBaseUrl = [string]$existingWatchdogConfig.ngrokAgentBaseUrl
-        }
-    }
-    if (-not $NgrokAgentBaseUrl) {
         $NgrokAgentBaseUrl = "https://$machineSlug-devspace.internal"
-    }
-    if (-not $NgrokBinding) {
-        $NgrokBinding = [string]$existingWatchdogConfig.ngrokBinding
     }
     if (-not $NgrokBinding) {
         $NgrokBinding = "internal"
     }
 } else {
-    if (-not $NgrokAgentBaseUrl) {
-        $NgrokAgentBaseUrl = [string]$existingWatchdogConfig.ngrokAgentBaseUrl
-    }
     if (-not $NgrokAgentBaseUrl) {
         $NgrokAgentBaseUrl = $publicOrigin
     }
@@ -927,10 +924,10 @@ if ($installDevSpace) {
     })
     $devspaceConfig['port'] = $Port
     if ($PSBoundParameters.ContainsKey('AllowedRoots') -or $PSBoundParameters.ContainsKey('FullAccess')) { $devspaceConfig['allowedRoots'] = $allowedRootList }
-    if ($PSBoundParameters.ContainsKey('PublicBaseUrl') -or $PSBoundParameters.ContainsKey('MachineName')) { $devspaceConfig['publicBaseUrl'] = $PublicBaseUrl }
+    if ($publicUrlChanged) { $devspaceConfig['publicBaseUrl'] = $PublicBaseUrl }
     if ($usesJsonc) {
         $request = @{sha256=$existingConfig.sha256; port=$Port; skillsEnabled=$devspaceCapabilities.skills; subagentsEnabled=$devspaceCapabilities.subagents}
-        if ($PSBoundParameters.ContainsKey('PublicBaseUrl') -or $PSBoundParameters.ContainsKey('MachineName') -or -not $existingConfig.publicBaseUrl) { $request.publicBaseUrl = $PublicBaseUrl }
+        if ($publicUrlChanged -or -not $existingConfig.publicBaseUrl) { $request.publicBaseUrl = $PublicBaseUrl }
         if (-not $hadJsonc -or $PSBoundParameters.ContainsKey('AllowedRoots') -or $PSBoundParameters.ContainsKey('FullAccess')) { $request.allowedRoots = @($allowedRootList) }
         $prepared = & {
             $OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -1113,11 +1110,14 @@ if ($existingWatchdogConfig) {
     $fieldParameters = @{
         port='Port'; hermesPort='HermesPort'; routerPort='RouterPort'; publicUpstreamPort='RouterPort'; nodePath='NodePath'; cliPath='CliPath';
         fullAccess='FullAccess'; machineSlug='MachineName'; mcpNameSuffix='McpNameSuffix'; ngrokEndpointMode='NgrokEndpointMode';
-        ngrokAgentBaseUrl='NgrokAgentBaseUrl'; ngrokBinding='NgrokBinding'; ngrokPath='NgrokPath'; publicBaseUrl='PublicBaseUrl'; manageNgrok='SkipNgrok'
+        ngrokAgentBaseUrl='NgrokAgentBaseUrl'; ngrokBinding='NgrokBinding'; ngrokPath='NgrokPath'; manageNgrok='SkipNgrok'
     }
     foreach ($entry in $fieldParameters.GetEnumerator()) {
         if ($PSBoundParameters.ContainsKey($entry.Value)) { $watchdogConfig[$entry.Key] = $candidate[$entry.Key] }
     }
+    if ($publicUrlChanged) { $watchdogConfig['publicBaseUrl'] = $PublicBaseUrl }
+    if ($deriveAgentUrl) { $watchdogConfig['ngrokAgentBaseUrl'] = $NgrokAgentBaseUrl }
+    if ($modeChanged) { $watchdogConfig['ngrokBinding'] = $NgrokBinding }
     foreach ($field in @('cliPath','nodePath','ngrokPath','routerPath','routerPort','hermesCommand','hermesAgentExe','hermesAgentWorkingDirectory','hermesPython','hermesServer','hermesWorkingDirectory','hermesPort')) {
         if (-not $watchdogConfig[$field]) { $watchdogConfig[$field] = $candidate[$field] }
     }

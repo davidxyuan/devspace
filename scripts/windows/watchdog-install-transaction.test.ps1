@@ -78,6 +78,28 @@ try {
     Assert-InstallTest ($after.futureSetting.deep.deeper.value -eq 'keep' -and $afterConfig.custom.nested.value -eq 'keep') 'Unknown nested configuration was truncated.'
     Assert-InstallTest ($afterConfig.publicBaseUrl -eq $config.publicBaseUrl -and $afterAuth.ownerToken -eq 'private-original' -and $afterAuth.otherCredential -eq 'preserve') 'Existing credentials or custom public URL changed.'
     Assert-InstallTest (-not $global:DevSpaceInstallerTaskEnabled) 'Disabled legacy task was enabled.'
+    $installer = Join-Path $PSScriptRoot 'install-devspace-watchdog.ps1'
+    $localInstall = @{InstallDir=$testRoot;Components='DevSpace';UserMode=$true;NoElevate=$true;SkipStart=$true;SkipNpmInstall=$true}
+    & $installer @localInstall -MachineName renamed
+    $renamed = Get-Content -LiteralPath $watchdogPath -Raw | ConvertFrom-Json
+    Assert-InstallTest ($renamed.publicBaseUrl -ceq 'https://example.test/renamed/devspace_chatgpt' -and $renamed.publicBaseUrl -ceq (Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json).publicBaseUrl) 'Renaming the machine left the watchdog and DevSpace with different public URLs.'
+    & $installer @localInstall -PublicBaseUrl 'https://new.example.test'
+    $direct = Get-Content -LiteralPath $watchdogPath -Raw | ConvertFrom-Json
+    Assert-InstallTest ($direct.ngrokAgentBaseUrl -ceq 'https://new.example.test' -and $direct.publicBaseUrl -ceq 'https://new.example.test/renamed/devspace_chatgpt') 'Editing the public domain left the agent on the old endpoint.'
+    & $installer @localInstall -PublicBaseUrl 'https://public.example.test' -NgrokAgentBaseUrl 'https://agent.example.test'
+    & $installer @localInstall -PublicBaseUrl 'https://public.example.test'
+    $direct = Get-Content -LiteralPath $watchdogPath -Raw | ConvertFrom-Json
+    Assert-InstallTest ($direct.ngrokAgentBaseUrl -ceq 'https://agent.example.test') 'Reapplying the same domain lost the explicitly configured agent endpoint.'
+    & $installer @localInstall -NgrokEndpointMode CloudEndpoint -NgrokAgentBaseUrl 'https://private.internal'
+    $cloud = Get-Content -LiteralPath $watchdogPath -Raw | ConvertFrom-Json
+    [IO.File]::AppendAllText($cloud.cloudEndpointPolicyPath, "# preserved local edit")
+    & $installer @localInstall -PublicBaseUrl 'https://cloud.example.test'
+    $cloud = Get-Content -LiteralPath $watchdogPath -Raw | ConvertFrom-Json
+    Assert-InstallTest ($cloud.ngrokAgentBaseUrl -ceq 'https://private.internal' -and $cloud.ngrokBinding -ceq 'internal') 'Changing the cloud public domain lost the internal endpoint or binding.'
+    Assert-InstallTest ([IO.File]::ReadAllText($cloud.cloudEndpointPolicyPath).Contains('# preserved local edit')) 'Editing the public domain overwrote the local cloud policy.'
+    & $installer @localInstall -NgrokEndpointMode AgentEndpoint
+    $direct = Get-Content -LiteralPath $watchdogPath -Raw | ConvertFrom-Json
+    Assert-InstallTest ($direct.ngrokAgentBaseUrl -ceq 'https://cloud.example.test' -and $direct.ngrokBinding -ceq '') 'Switching back to a direct endpoint retained cloud settings.'
     $quotedTask = [pscustomobject]@{Actions=@([pscustomobject]@{Execute=(Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe');Arguments=('"-File" "' + (Join-Path $testRoot 'devspace-watchdog.ps1') + '" "-ConfigPath" "' + (Join-Path $testRoot 'devspace-watchdog.config.json') + '"')})}
     Assert-InstallTest (Test-InstallTaskIdentity $quotedTask $testRoot) 'Quoted parameter names were rejected.'
     $quotedTask.Actions[0].Execute = Join-Path $testRoot 'powershell.exe'
