@@ -37,9 +37,6 @@ function Get-StackCandidateConfiguration($Config, $Candidate) {
         $port = if ($service -eq 'devspace') { [int]$Config.port } else { [int]$Config.hermesPort }
         if ($port -lt 1 -or $port -gt 65535) { throw 'This component needs its ports and workspace settings configured in Setup first.' }
         if ($service -eq 'devspace') {
-            $devspaceConfigPath = Join-Path ([string]$Config.stateDir) 'config.json'
-            $devspaceSettings = Read-WatchdogJson $devspaceConfigPath
-            if (-not $devspaceSettings -or -not @($devspaceSettings.allowedRoots).Count) { throw 'Configure DevSpace allowed workspaces in Setup before installing this component.' }
             $next['devspaceEnabled']=$true
         } else { $next['hermesEnabled']=$true }
     }
@@ -143,14 +140,24 @@ try {
     $databasePath = $null
     if ($candidate.kind -eq 'devspace') {
         $resolver = Join-Path $PSScriptRoot 'stack-database-path.cjs'
-        $newPathOutput = & ([string]$change.config.nodePath) $resolver ([string]$change.config.cliPath) $InstallDir
-        if ($LASTEXITCODE -ne 0) { throw 'Cannot verify the candidate uses the managed config.json and supports database rollback; update is blocked.' }
+        $newPathOutput = & ([string]$change.config.nodePath) $resolver ([string]$change.config.cliPath) $InstallDir --managed-profile ([string]$candidate.action)
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot verify the candidate settings format, workspaces and database rollback path; activation is blocked.' }
         $databasePath = [string](($newPathOutput | ConvertFrom-Json).databasePath)
         if ([string]$config.cliPath) {
             $oldPathOutput = & ([string]$config.nodePath) $resolver ([string]$config.cliPath) $InstallDir
-            if ($LASTEXITCODE -ne 0) { throw 'Cannot verify the installed DevSpace config.json and database paths; update is blocked.' }
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot verify the installed DevSpace settings and database paths; update is blocked.' }
             if (-not $databasePath -or $databasePath -ne [string](($oldPathOutput | ConvertFrom-Json).databasePath)) { throw 'Candidate changes the DevSpace database location; an explicit data migration is required.' }
         } elseif ($candidate.action -ne 'install' -or -not $databasePath) { throw 'Previous DevSpace runtime identity is missing.' }
+        if ($change.config.publicBaseUrl) {
+            $publicUri = [Uri]$change.config.publicBaseUrl
+            if (-not $publicUri.IsAbsoluteUri) { throw 'Invalid DevSpace public URL.' }
+            $route = $publicUri.AbsolutePath.TrimEnd('/')
+            if ($route) {
+                $phase = 'verify routed MCP before stopping services'
+                & ([string]$change.config.nodePath) (Join-Path $PSScriptRoot 'stack-runtime-smoke.cjs') ([string]$candidate.root) $route ([string]$change.config.cliPath)
+                if ($LASTEXITCODE -ne 0) { throw 'Candidate failed the routed MCP check before activation.' }
+            }
+        }
     }
     if ($change.service) {
         $processes = @(Get-CimInstance Win32_Process -ErrorAction Stop)
@@ -167,6 +174,8 @@ try {
     $legacyProcesses = @(Get-InstallLegacyProcessSnapshots $InstallDir)
     $logicalQuiesceMarker = Join-Path ([string]$config.stateDir) 'legacy-watchdog-poller.disabled'
     $transactionPaths = @($configPath,(Join-Path $InstallDir 'config.json'),(Join-Path $InstallDir 'auth.json'),(Join-Path $InstallDir 'watchdog-tray-state.json'),$logicalQuiesceMarker)
+    $jsoncPath = Join-Path $InstallDir 'config.jsonc'
+    if ([IO.File]::Exists($jsoncPath)) { $transactionPaths += $jsoncPath }
     $phase = 'start transaction'
     $transaction = Start-InstallTransaction $InstallDir $transactionPaths $tasks $legacyProcesses
     $phase = 'quiesce legacy tasks'
@@ -228,6 +237,7 @@ try {
 } catch {
     $failure = $_
     if ($transaction -and -not $transaction.completed) {
+        if ($failure.Exception.Data['TrayFileRecoveryRequired']) { throw "ROLLBACK_FAILED: $($failure.Exception.Message) Parent transaction backup: $($transaction.backupPath)" }
         try {
             if ($controlStopped) {
                 & (Join-Path $PSScriptRoot 'devspace-watchdog-bootstrap.ps1') -Mode Stop -ConfigPath $configPath -RuntimeDirectory $InstallDir

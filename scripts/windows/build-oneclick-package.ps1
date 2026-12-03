@@ -19,6 +19,9 @@ try {
     & $tarPath -xf $archive -C $stage
     if($LASTEXITCODE -ne 0){throw 'Package extraction failed.'}
     $payload=Join-Path $stage 'package'
+    if (-not [IO.File]::Exists((Join-Path $payload 'node_modules\jsonc-parser\lib\umd\main.js'))) {
+        throw 'The Setup JSONC reader is missing from the package. Install the locked dependencies before building.'
+    }
     Copy-Item -LiteralPath (Join-Path $packageRoot 'package-lock.json') -Destination $payload
     [string[]]$relativePaths = @(Get-ChildItem -LiteralPath $payload -File -Recurse | ForEach-Object {
         $_.FullName.Substring($payload.Length + 1).Replace('\', '/')

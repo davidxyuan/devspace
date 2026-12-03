@@ -8,6 +8,26 @@ $originalLocalAppData = $env:LOCALAPPDATA
 $originalNgrokToken = $env:NGROK_AUTHTOKEN
 try {
     [void][IO.Directory]::CreateDirectory($testRoot)
+    $keyName = 'DevSpaceTrayTest-' + [guid]::NewGuid().ToString('N')
+    $testKey = "HKCU:\Software\$keyName"
+    [void](New-Item -Path $testKey -ErrorAction Stop)
+    try {
+        Assert-InstallTest (Set-InstallTrayAutostart $testKey 'Tray' $null 'old') 'Fresh autostart was not created.'
+        Assert-InstallTest (-not (Set-InstallTrayAutostart $testKey 'Tray' 'old' 'old')) 'Unchanged autostart was rewritten.'
+        Assert-InstallTest (Set-InstallTrayAutostart $testKey 'Tray' 'old' 'new') 'Autostart update failed.'
+        Set-ItemProperty -LiteralPath $testKey -Name Tray -Value 'user edit'
+        try { Set-InstallTrayAutostart $testKey 'Tray' 'new' 'old'; throw 'Unexpected rollback write.' }
+        catch { if ($_.Exception.Message -notlike '*autostart changed*') { throw } }
+        Assert-InstallTest ((Get-InstallTrayAutostart $testKey 'Tray') -ceq 'user edit') 'Rollback replaced a later user edit.'
+        Assert-InstallTest (Set-InstallTrayAutostart $testKey 'Tray' 'user edit' $null) 'Owned entry was not removed.'
+        Assert-InstallTest (-not (Set-InstallTrayAutostart $testKey 'Tray' 'user edit' $null)) 'Missing entry was not idempotent.'
+        New-ItemProperty -LiteralPath $testKey -Name Tray -PropertyType ExpandString -Value '%SystemRoot%\custom' | Out-Null
+        try { Set-InstallTrayAutostart $testKey 'Tray' '%SystemRoot%\custom' 'new'; throw 'Unexpected type conversion.' }
+        catch { if ($_.Exception.Message -notlike '*autostart type changed*') { throw } }
+        $key = Get-Item -LiteralPath $testKey
+        try { Assert-InstallTest ($key.GetValueKind('Tray') -eq 'ExpandString' -and $key.GetValue('Tray',$null,'DoNotExpandEnvironmentNames') -ceq '%SystemRoot%\custom') 'Custom autostart type or text changed.' }
+        finally { $key.Dispose() }
+    } finally { Remove-Item -LiteralPath $testKey -ErrorAction Stop }
     $task = [pscustomobject]@{ TaskName='DevSpaceNgrokWatchdogUserPoller'; TaskPath='\'; State='Ready'; Settings=[pscustomobject]@{Enabled=$false}; Actions=@([pscustomobject]@{Execute='powershell.exe'; Arguments=('-NoProfile -File "' + (Join-Path $testRoot 'devspace-watchdog.ps1') + '" -Once -ConfigPath "' + (Join-Path $testRoot 'devspace-watchdog.config.json') + '"')}) }
     Assert-InstallTest (Test-InstallTaskIdentity $task $testRoot) 'Exact task identity was rejected.'
     Assert-InstallTest (-not (Test-InstallTaskIdentity $task ($testRoot + '-other'))) 'Other installation task was accepted.'
@@ -37,6 +57,9 @@ try {
     [IO.File]::WriteAllText($ngrok, "@echo off`r`necho   --url URL`r`necho   --binding BINDING`r`necho   --web-addr ADDR`r`n")
     $env:NGROK_AUTHTOKEN = $null
     [IO.File]::WriteAllText($cli, '// reusable installed CLI')
+    [IO.File]::WriteAllText((Join-Path $testRoot 'package.json'), '{"name":"@waishnav/devspace","bin":"cli.js"}')
+    [void][IO.Directory]::CreateDirectory((Join-Path $testRoot 'dist'))
+    [IO.File]::WriteAllText((Join-Path $testRoot 'dist/user-config.js'), 'exports.devspaceConfigPath = env => require("node:path").join(env.DEVSPACE_CONFIG_DIR, "config.json");')
     $config = @{host='127.0.0.1';port=17676;allowedRoots=@($testRoot);publicBaseUrl='https://example.test/custom/devspace';custom=@{nested=@{value='keep'}}}
     $watchdog = @{stateDir=$testRoot;machineSlug='original-machine';devspaceEnabled=$true;hermesEnabled=$false;port=17676;routerPort=18765;publicUpstreamPort=18765;nodePath=$nodeExe;cliPath=$cli;manageNgrok=$false;publicBaseUrl=$config.publicBaseUrl;ngrokEndpointMode='AgentEndpoint';ngrokAgentBaseUrl='https://example.test';mcpNameSuffix='custom';routeAliasMachineNames=@('old-alias');mcpRoutes=@(@{name='custom';service='devspace';prefix='/custom/devspace';targetHost='127.0.0.1';targetPort=17676;unknown='keep'});capabilities=@{devspace=@{toolMode='full';widgets='changes';skills=$true;subagents=$false;mcpTransport='stateless-json';futureFlag='keep'};hermes=@{}};controlCenter=@{dashboardPort=18777;futureSetting='keep'};futureSetting=@{deep=@{deeper=@{value='keep'}}}}
     $watchdog.ngrokPath = $ngrok
@@ -55,6 +78,28 @@ try {
     Assert-InstallTest ($after.futureSetting.deep.deeper.value -eq 'keep' -and $afterConfig.custom.nested.value -eq 'keep') 'Unknown nested configuration was truncated.'
     Assert-InstallTest ($afterConfig.publicBaseUrl -eq $config.publicBaseUrl -and $afterAuth.ownerToken -eq 'private-original' -and $afterAuth.otherCredential -eq 'preserve') 'Existing credentials or custom public URL changed.'
     Assert-InstallTest (-not $global:DevSpaceInstallerTaskEnabled) 'Disabled legacy task was enabled.'
+    $installer = Join-Path $PSScriptRoot 'install-devspace-watchdog.ps1'
+    $localInstall = @{InstallDir=$testRoot;Components='DevSpace';UserMode=$true;NoElevate=$true;SkipStart=$true;SkipNpmInstall=$true}
+    & $installer @localInstall -MachineName renamed
+    $renamed = Get-Content -LiteralPath $watchdogPath -Raw | ConvertFrom-Json
+    Assert-InstallTest ($renamed.publicBaseUrl -ceq 'https://example.test/renamed/devspace_chatgpt' -and $renamed.publicBaseUrl -ceq (Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json).publicBaseUrl) 'Renaming the machine left the watchdog and DevSpace with different public URLs.'
+    & $installer @localInstall -PublicBaseUrl 'https://new.example.test'
+    $direct = Get-Content -LiteralPath $watchdogPath -Raw | ConvertFrom-Json
+    Assert-InstallTest ($direct.ngrokAgentBaseUrl -ceq 'https://new.example.test' -and $direct.publicBaseUrl -ceq 'https://new.example.test/renamed/devspace_chatgpt') 'Editing the public domain left the agent on the old endpoint.'
+    & $installer @localInstall -PublicBaseUrl 'https://public.example.test' -NgrokAgentBaseUrl 'https://agent.example.test'
+    & $installer @localInstall -PublicBaseUrl 'https://public.example.test'
+    $direct = Get-Content -LiteralPath $watchdogPath -Raw | ConvertFrom-Json
+    Assert-InstallTest ($direct.ngrokAgentBaseUrl -ceq 'https://agent.example.test') 'Reapplying the same domain lost the explicitly configured agent endpoint.'
+    & $installer @localInstall -NgrokEndpointMode CloudEndpoint -NgrokAgentBaseUrl 'https://private.internal'
+    $cloud = Get-Content -LiteralPath $watchdogPath -Raw | ConvertFrom-Json
+    [IO.File]::AppendAllText($cloud.cloudEndpointPolicyPath, "# preserved local edit")
+    & $installer @localInstall -PublicBaseUrl 'https://cloud.example.test'
+    $cloud = Get-Content -LiteralPath $watchdogPath -Raw | ConvertFrom-Json
+    Assert-InstallTest ($cloud.ngrokAgentBaseUrl -ceq 'https://private.internal' -and $cloud.ngrokBinding -ceq 'internal') 'Changing the cloud public domain lost the internal endpoint or binding.'
+    Assert-InstallTest ([IO.File]::ReadAllText($cloud.cloudEndpointPolicyPath).Contains('# preserved local edit')) 'Editing the public domain overwrote the local cloud policy.'
+    & $installer @localInstall -NgrokEndpointMode AgentEndpoint
+    $direct = Get-Content -LiteralPath $watchdogPath -Raw | ConvertFrom-Json
+    Assert-InstallTest ($direct.ngrokAgentBaseUrl -ceq 'https://cloud.example.test' -and $direct.ngrokBinding -ceq '') 'Switching back to a direct endpoint retained cloud settings.'
     $quotedTask = [pscustomobject]@{Actions=@([pscustomobject]@{Execute=(Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe');Arguments=('"-File" "' + (Join-Path $testRoot 'devspace-watchdog.ps1') + '" "-ConfigPath" "' + (Join-Path $testRoot 'devspace-watchdog.config.json') + '"')})}
     Assert-InstallTest (Test-InstallTaskIdentity $quotedTask $testRoot) 'Quoted parameter names were rejected.'
     $quotedTask.Actions[0].Execute = Join-Path $testRoot 'powershell.exe'
@@ -87,13 +132,41 @@ try {
     $global:DevSpaceInstallerProcesses=@()
 
     $saved = [IO.File]::ReadAllText($configPath)
+    $configAcl = [Security.AccessControl.FileSecurity]::new()
+    $configAcl.SetAccessRuleProtection($true, $false)
+    $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+    $configAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($system, 'Read', 'Allow'))
+    $configAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.WindowsIdentity]::GetCurrent().User, 'FullControl', 'Allow'))
+    Set-Acl -LiteralPath $configPath -AclObject $configAcl
+    $originalAccess = (Get-Acl -LiteralPath $configPath).GetSecurityDescriptorSddlForm('Access')
     $created = Join-Path $testRoot 'created-runtime.txt'
     $transaction = Start-InstallTransaction $testRoot @($configPath,$created) @(Get-InstallTaskSnapshots $testRoot)
+    $snapshotAcl = Get-Acl -LiteralPath $transaction.files[0].backup
+    Assert-InstallTest ($snapshotAcl.AreAccessRulesProtected -and $snapshotAcl.Access.Count -eq 1) 'Backup inherited unrelated permissions.'
     Disable-InstallLegacyTasks $transaction
     [IO.File]::WriteAllText($configPath, 'changed')
     [IO.File]::WriteAllText($created, 'created')
     Undo-InstallTransaction $transaction
     Assert-InstallTest ([IO.File]::ReadAllText($configPath) -eq $saved -and -not [IO.File]::Exists($created) -and -not $global:DevSpaceInstallerTaskEnabled) 'Rollback failed to restore files and disabled task state.'
+    Undo-InstallTransaction $transaction
+    foreach ($entry in @{ $configPath = 'changed'; $created = 'created' }.GetEnumerator()) {
+        $copies = @([IO.Directory]::GetFiles($testRoot, ([IO.Path]::GetFileName($entry.Key) + '.devspace-recovery-*.bak')))
+        Assert-InstallTest ($copies.Count -eq 1 -and [IO.File]::ReadAllText($copies[0]) -ceq $entry.Value) 'Rollback lost a later edit or duplicated it on retry.'
+    }
+    [void][IO.Directory]::CreateDirectory($created)
+    try { Undo-InstallTransaction $transaction; throw 'Unexpected directory accepted.' }
+    catch { if ($_.Exception.Message -notlike '*Expected a regular file*') { throw } }
+    Assert-InstallTest ([IO.Directory]::Exists($created)) 'Rollback removed a directory that replaced a file.'
+    [IO.Directory]::Delete($created)
+    [IO.File]::Move($configPath, (Join-Path $testRoot 'original-aside'))
+    Undo-InstallTransaction $transaction
+    Assert-InstallTest ([IO.File]::ReadAllText($configPath) -ceq $saved -and (Get-Acl -LiteralPath $configPath).GetSecurityDescriptorSddlForm('Access') -ceq $originalAccess) 'Rollback of a missing file did not restore its original access permissions.'
+    $legacyFile = $transaction.files[0].PSObject.Copy()
+    $legacyFile.PSObject.Properties.Remove('accessSddl')
+    $legacyFile.target = Join-Path $testRoot 'legacy-restored.json'
+    Restore-InstallTransactionFile $legacyFile
+    $legacyAccess = (Get-Acl -LiteralPath $legacyFile.target).GetSecurityDescriptorSddlForm('Access')
+    Assert-InstallTest ($legacyAccess -ceq $snapshotAcl.GetSecurityDescriptorSddlForm('Access') -and [IO.File]::ReadAllText($legacyFile.target) -ceq $saved) 'Legacy recovery broadened file permissions or lost data.'
 
     $logicalQuiesceMarker = Join-Path $testRoot 'legacy-watchdog-poller.disabled'
     [IO.File]::WriteAllText((Join-Path $testRoot 'devspace-watchdog.ps1'), @'
@@ -138,6 +211,64 @@ if ($Once -and (Test-Path -LiteralPath $disableMarker)) { exit 0 }
     Assert-InstallTest ($change.config.cliPath -eq $candidateCli -and $change.config.port -eq 17676 -and $change.config.capabilities.devspace.futureFlag -eq 'keep' -and $after.cliPath -eq $cli) 'Staged activation changed unrelated settings or mutated original configuration.'
     $candidate.cliPath = $cli
     try { Get-StackCandidateConfiguration $after $candidate | Out-Null; throw 'Outside candidate path accepted.' } catch { if ($_.Exception.Message -eq 'Outside candidate path accepted.') { throw } }
+    & {
+        $instance = Join-Path $testRoot 'restore fixture'
+        $backup = Join-Path $instance 'configuration-backups\original'
+        [void][IO.Directory]::CreateDirectory($backup)
+        $record = @{installDir=$instance; backupPath=$backup; runName='DevSpaceWatchdogTray-0123456789ab'; installedFiles=@(); overwrittenFiles=@(); configBackups=@()}
+        $entries = @(foreach ($name in @('DevSpaceNgrokWatchdog','DevSpaceNgrokWatchdogUserPoller')) {
+            $argsXml = [Security.SecurityElement]::Escape(('-File "{0}\devspace-watchdog.ps1" -ConfigPath "{0}\devspace-watchdog.config.json"' -f $instance))
+            $file = Join-Path $backup "$name.xml"
+            [IO.File]::WriteAllText($file, "<Task><Actions><Exec><Command>powershell.exe</Command><Arguments>$argsXml</Arguments></Exec></Actions></Task>")
+            @{name=$name; path='\'; xml="$name.xml"; sha256=(Get-WatchdogFileSha256 $file); enabled=$false; running=$false}
+        })
+        $record.legacyTasks = $entries
+        $entries[1].sha256 = 'invalid'
+        $json = $record | ConvertTo-Json -Depth 8
+        [IO.File]::WriteAllText((Join-Path $backup 'manifest.json'), $json)
+        [IO.File]::WriteAllText((Join-Path $instance 'watchdog-tray-install.json'), $json)
+        [IO.File]::WriteAllText((Join-Path $instance 'devspace-watchdog-bootstrap.ps1'), 'param($Mode,$ConfigPath) throw "fixture reached bootstrap: $Mode"')
+        function Get-Item { param($LiteralPath,$ErrorAction) throw [Management.Automation.ItemNotFoundException]::new('fixture has no autorun') }
+        $currentTask = $null
+        function Get-ScheduledTask { param($TaskName,$TaskPath,$ErrorAction) if ($currentTask) { $currentTask } }
+        foreach ($script in @('restore-old-watchdog.ps1','uninstall-devspace-watchdog-tray.ps1')) {
+            try { & (Join-Path $PSScriptRoot $script) -InstallDir $instance -WhatIf; throw 'Preview accepted an invalid task backup.' }
+            catch { if ($_.Exception.Message -notmatch 'Legacy task backup is missing or corrupt') { throw } }
+            try { & (Join-Path $PSScriptRoot $script) -InstallDir $instance -Confirm:$false; throw 'Expected invalid backup rejection.' }
+            catch { if ($_.Exception.Message -notmatch 'Legacy task backup is missing or corrupt') { throw } }
+        }
+        $entries[1].sha256 = Get-WatchdogFileSha256 (Join-Path $backup $entries[1].xml)
+        $plan = @(Get-InstallLegacyTaskRestorePlan $entries $backup $instance)
+        Assert-InstallTest ($plan.Count -eq 2) 'Both task backups must pass before registering either task.'
+        $calls = [Collections.Generic.List[string]]::new()
+        function Register-ScheduledTask { param($TaskName,$TaskPath,$Xml,[switch]$Force,$ErrorAction) [void]$calls.Add("register $TaskName") }
+        function Disable-ScheduledTask { param($TaskName,$TaskPath,$ErrorAction) [void]$calls.Add("disable $TaskName") }
+        function Enable-ScheduledTask { param($TaskName,$TaskPath,$ErrorAction) [void]$calls.Add("enable $TaskName") }
+        function Start-ScheduledTask { param($TaskName,$TaskPath,$ErrorAction) [void]$calls.Add("start $TaskName") }
+        $currentTask = [pscustomobject]@{TaskPath='\'; Actions=@()}
+        try { Restore-InstallLegacyTasks $plan $instance; throw 'Expected ownership rejection.' }
+        catch { if ($_.Exception.Message -notmatch 'unknown owner') { throw } }
+        Assert-InstallTest ($calls.Count -eq 0) 'A replacement task was changed during restore.'
+        $single = $record.Clone()
+        $single.Remove('legacyTasks')
+        $single.legacyTaskName = $entries[0].name
+        $single.legacyTaskWasEnabled = $true
+        $single.legacyTaskXml = $entries[0].xml
+        $single.legacyTaskXmlSha256 = $entries[0].sha256
+        $json = $single | ConvertTo-Json -Depth 8
+        [IO.File]::WriteAllText((Join-Path $backup 'manifest.json'), $json)
+        [IO.File]::WriteAllText((Join-Path $instance 'watchdog-tray-install.json'), $json)
+        foreach ($script in @('restore-old-watchdog.ps1','uninstall-devspace-watchdog-tray.ps1')) {
+            try { & (Join-Path $PSScriptRoot $script) -InstallDir $instance -Confirm:$false; throw 'Expected ownership rejection for an older record.' }
+            catch { if ($_.Exception.Message -notmatch 'unknown owner') { throw } }
+        }
+        $currentTask = $null
+        $entries[1].enabled = $true
+        $entries[1].running = $true
+        Restore-InstallLegacyTaskBackups $record $backup $instance -StartPreviouslyRunning
+        $expected = @("register $($entries[0].name)","disable $($entries[0].name)","register $($entries[1].name)","enable $($entries[1].name)","start $($entries[1].name)")
+        Assert-InstallTest (($calls -join '|') -eq ($expected -join '|')) 'Valid task backups lost their previously recorded state.'
+    }
     Write-Host 'installer preservation, missing-only runtime reuse, task identity and rollback tests passed.'
 } finally {
     Remove-Variable DevSpaceInstallerTestTask,DevSpaceInstallerTaskEnabled,DevSpaceInstallerTaskWrites,DevSpaceInstallerTaskDenyDisable,DevSpaceInstallerTaskRemoved,DevSpaceInstallerProcesses,DevSpaceInstallerFakeProcess,DevSpaceInstallerRestarts -Scope Global -ErrorAction SilentlyContinue

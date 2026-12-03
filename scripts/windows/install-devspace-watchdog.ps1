@@ -221,7 +221,9 @@ function Read-JsonFile([string]$path) {
     if (-not (Test-Path -LiteralPath $path)) {
         return $null
     }
-    return Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+    $text = [IO.File]::ReadAllText($path)
+    if ($text -notmatch '^\s*\{') { throw "Expected a JSON object in $path." }
+    return $text | ConvertFrom-Json
 }
 
 function Write-JsonFile([string]$path, $value, [int]$depth = 40) {
@@ -645,9 +647,19 @@ $installTransaction = $null
 $priorControlRunning = $false
 try {
 $configPath = Join-Path $InstallDir "config.json"
+$jsoncPath = Join-Path $InstallDir "config.jsonc"
+$usesJsonc = [IO.File]::Exists($jsoncPath)
+$hadJsonc = $usesJsonc
+$hadLegacyConfig = [IO.File]::Exists($configPath)
+$jsoncHelper = Join-Path $PSScriptRoot 'stack-jsonc-settings.cjs'
+if ($usesJsonc) { $configPath = $jsoncPath }
 $authPath = Join-Path $InstallDir "auth.json"
 $watchdogConfigPath = Join-Path $InstallDir "devspace-watchdog.config.json"
-$existingConfig = Read-JsonFile $configPath
+if (-not [IO.File]::Exists($configPath) -and -not [IO.File]::Exists($watchdogConfigPath) -and
+    ([IO.File]::Exists($authPath) -or [IO.File]::Exists((Join-Path $InstallDir 'config.json.v1.0.bak')))) {
+    Fail 'Found existing DevSpace data without its configuration. Recover the settings before installing.'
+}
+$existingConfig = if (-not $usesJsonc) { Read-JsonFile $configPath }
 $existingAuth = Read-JsonFile $authPath
 $existingWatchdogConfig = Read-JsonFile $watchdogConfigPath
 # Parameters omitted by the caller retain the effective installed value. Keep
@@ -671,6 +683,14 @@ foreach ($entry in $installedParameters.GetEnumerator()) {
     if (-not $PSBoundParameters.ContainsKey($entry.Key) -and $property -and $null -ne $property.Value -and [string]$property.Value -ne '') {
         Set-Variable -Name $entry.Key -Value $property.Value
     }
+}
+if ($usesJsonc) {
+    if (-not $NodePath) { $NodePath = (Get-Command node.exe -ErrorAction Stop).Source }
+    if ($installDevSpace -and (-not $CliPath -or -not [IO.File]::Exists($CliPath))) {
+        Fail 'Existing DevSpace JSONC settings require the installed runtime path. Supply its CliPath before changing the installation.'
+    }
+    $existingConfig = Invoke-WatchdogNativeAndWait $NodePath @($jsoncHelper,'read',$configPath) -ReadOutput | ConvertFrom-Json
+    if (-not $PSBoundParameters.ContainsKey('Port') -and -not $existingWatchdogConfig.port) { $Port = $existingConfig.port }
 }
 if (-not $PSBoundParameters.ContainsKey('SkipNgrok') -and $existingWatchdogConfig -and $existingWatchdogConfig.manageNgrok -eq $false) { $SkipNgrok = $true }
 $pendingHermesWheel = Join-Path $HermesDir '.git\oneclick-pending-wheel'
@@ -696,9 +716,17 @@ $capabilityParameters = @{
     HermesSkillWrite='skillWrite'; HermesPrivateNetwork='privateNetwork'; HermesFilesystemScope='filesystemScope'; HermesAllowedRoots='allowedRoots'
 }
 foreach ($entry in $capabilityParameters.GetEnumerator()) {
+    if ($PSBoundParameters.ContainsKey($entry.Key)) { continue }
+    if ($hadJsonc -and $entry.Key -in @('DevSpaceSkills','DevSpaceSubagents')) {
+        $nativeValue = $existingConfig.($entry.Value + 'Enabled')
+        if ($null -ne $nativeValue) {
+            Set-Variable -Name $entry.Key -Value $(if ($nativeValue) { 'On' } else { 'Off' })
+            continue
+        }
+    }
     $group = if ($entry.Key.StartsWith('DevSpace')) { $existingWatchdogConfig.capabilities.devspace } else { $existingWatchdogConfig.capabilities.hermes }
     $property = if ($group) { $group.PSObject.Properties[$entry.Value] } else { $null }
-    if (-not $PSBoundParameters.ContainsKey($entry.Key) -and $property) {
+    if ($property) {
         $value = if ($property.Value -is [bool]) { if ($property.Value) { 'On' } else { 'Off' } } else { $property.Value }
         Set-Variable -Name $entry.Key -Value $value
     }
@@ -809,10 +837,17 @@ if ($installDevSpace) {
     if (-not (Test-Path -LiteralPath $CliPath)) {
         Fail "DevSpace CLI was not found: $CliPath" "Rerun without -SkipNpmInstall so the checkout can build, or pass -CliPath pointing to dist\cli.js."
     }
+    $runtimeConfigName = Invoke-WatchdogNativeAndWait $NodePath @($jsoncHelper,'format',$InstallDir,$CliPath) 30000 -ReadOutput | ConvertFrom-Json
+    $usesJsonc = $runtimeConfigName -ceq 'config.jsonc'
+    if (($hadJsonc -and -not $usesJsonc) -or ($hadLegacyConfig -and -not $hadJsonc -and $usesJsonc)) {
+        Fail 'Changing the active DevSpace settings format requires a verified data migration and rollback.'
+    }
+    $configPath = Join-Path $InstallDir $runtimeConfigName
 }
 
 if (-not $PublicBaseUrl) {
     $PublicBaseUrl = [string]$existingConfig.publicBaseUrl
+    if (-not $PublicBaseUrl -and $usesJsonc) { $PublicBaseUrl = [string]$existingWatchdogConfig.publicBaseUrl }
 }
 if (-not $PublicBaseUrl) {
     Fail "Missing -PublicBaseUrl." 'Pass the stable public origin without /mcp, for example -PublicBaseUrl "https://example.ngrok-free.dev".'
@@ -829,6 +864,7 @@ $devspacePublicBaseUrl = if ($installDevSpace) {
     $providedPublicBaseUrl
 }
 $PublicBaseUrl = if ($installDevSpace) { $devspacePublicBaseUrl } else { $providedPublicBaseUrl }
+$publicUrlChanged = $PSBoundParameters.ContainsKey('PublicBaseUrl') -or ($installDevSpace -and $PSBoundParameters.ContainsKey('MachineName'))
 if (-not $NgrokEndpointMode) {
     $NgrokEndpointMode = [string]$existingWatchdogConfig.ngrokEndpointMode
 }
@@ -836,25 +872,21 @@ if (-not $NgrokEndpointMode) {
     $NgrokEndpointMode = "AgentEndpoint"
 }
 
+$previousMode = if ($existingWatchdogConfig.ngrokEndpointMode) { $existingWatchdogConfig.ngrokEndpointMode } else { 'AgentEndpoint' }
+$modeChanged = $existingWatchdogConfig -and $NgrokEndpointMode -ne $previousMode
+$previousUrl = $null
+$previousOrigin = if ([uri]::TryCreate([string]$existingWatchdogConfig.publicBaseUrl, [UriKind]::Absolute, [ref]$previousUrl)) { $previousUrl.GetLeftPart([UriPartial]::Authority) }
+$deriveAgentUrl = $modeChanged -or ($NgrokEndpointMode -eq 'AgentEndpoint' -and $PSBoundParameters.ContainsKey('PublicBaseUrl') -and $publicOrigin -ne $previousOrigin)
+if ($deriveAgentUrl -and -not $PSBoundParameters.ContainsKey('NgrokAgentBaseUrl')) { $NgrokAgentBaseUrl = '' }
+if ($modeChanged -and -not $PSBoundParameters.ContainsKey('NgrokBinding')) { $NgrokBinding = '' }
 if ($NgrokEndpointMode -eq "CloudEndpoint") {
     if (-not $NgrokAgentBaseUrl) {
-        if ([string]$existingWatchdogConfig.ngrokEndpointMode -eq "CloudEndpoint") {
-            $NgrokAgentBaseUrl = [string]$existingWatchdogConfig.ngrokAgentBaseUrl
-        }
-    }
-    if (-not $NgrokAgentBaseUrl) {
         $NgrokAgentBaseUrl = "https://$machineSlug-devspace.internal"
-    }
-    if (-not $NgrokBinding) {
-        $NgrokBinding = [string]$existingWatchdogConfig.ngrokBinding
     }
     if (-not $NgrokBinding) {
         $NgrokBinding = "internal"
     }
 } else {
-    if (-not $NgrokAgentBaseUrl) {
-        $NgrokAgentBaseUrl = [string]$existingWatchdogConfig.ngrokAgentBaseUrl
-    }
     if (-not $NgrokAgentBaseUrl) {
         $NgrokAgentBaseUrl = $publicOrigin
     }
@@ -892,7 +924,17 @@ if ($installDevSpace) {
     })
     $devspaceConfig['port'] = $Port
     if ($PSBoundParameters.ContainsKey('AllowedRoots') -or $PSBoundParameters.ContainsKey('FullAccess')) { $devspaceConfig['allowedRoots'] = $allowedRootList }
-    if ($PSBoundParameters.ContainsKey('PublicBaseUrl') -or $PSBoundParameters.ContainsKey('MachineName')) { $devspaceConfig['publicBaseUrl'] = $PublicBaseUrl }
+    if ($publicUrlChanged) { $devspaceConfig['publicBaseUrl'] = $PublicBaseUrl }
+    if ($usesJsonc) {
+        $request = @{sha256=$existingConfig.sha256; port=$Port; skillsEnabled=$devspaceCapabilities.skills; subagentsEnabled=$devspaceCapabilities.subagents}
+        if ($publicUrlChanged -or -not $existingConfig.publicBaseUrl) { $request.publicBaseUrl = $PublicBaseUrl }
+        if (-not $hadJsonc -or $PSBoundParameters.ContainsKey('AllowedRoots') -or $PSBoundParameters.ContainsKey('FullAccess')) { $request.allowedRoots = @($allowedRootList) }
+        $prepared = & {
+            $OutputEncoding = [Text.UTF8Encoding]::new($false)
+            ($request | ConvertTo-Json -Compress) | & $NodePath $jsoncHelper prepare $configPath $CliPath
+            if ($LASTEXITCODE -ne 0) { throw 'The configured runtime could not verify the new JSONC settings.' }
+        } | ConvertFrom-Json
+    }
 
     $ownerToken = if ($env:DEVSPACE_OWNER_TOKEN) { [string]$env:DEVSPACE_OWNER_TOKEN } else { [string]$existingAuth.ownerToken }
     if (-not $ownerToken) {
@@ -1068,11 +1110,14 @@ if ($existingWatchdogConfig) {
     $fieldParameters = @{
         port='Port'; hermesPort='HermesPort'; routerPort='RouterPort'; publicUpstreamPort='RouterPort'; nodePath='NodePath'; cliPath='CliPath';
         fullAccess='FullAccess'; machineSlug='MachineName'; mcpNameSuffix='McpNameSuffix'; ngrokEndpointMode='NgrokEndpointMode';
-        ngrokAgentBaseUrl='NgrokAgentBaseUrl'; ngrokBinding='NgrokBinding'; ngrokPath='NgrokPath'; publicBaseUrl='PublicBaseUrl'; manageNgrok='SkipNgrok'
+        ngrokAgentBaseUrl='NgrokAgentBaseUrl'; ngrokBinding='NgrokBinding'; ngrokPath='NgrokPath'; manageNgrok='SkipNgrok'
     }
     foreach ($entry in $fieldParameters.GetEnumerator()) {
         if ($PSBoundParameters.ContainsKey($entry.Value)) { $watchdogConfig[$entry.Key] = $candidate[$entry.Key] }
     }
+    if ($publicUrlChanged) { $watchdogConfig['publicBaseUrl'] = $PublicBaseUrl }
+    if ($deriveAgentUrl) { $watchdogConfig['ngrokAgentBaseUrl'] = $NgrokAgentBaseUrl }
+    if ($modeChanged) { $watchdogConfig['ngrokBinding'] = $NgrokBinding }
     foreach ($field in @('cliPath','nodePath','ngrokPath','routerPath','routerPort','hermesCommand','hermesAgentExe','hermesAgentWorkingDirectory','hermesPython','hermesServer','hermesWorkingDirectory','hermesPort')) {
         if (-not $watchdogConfig[$field]) { $watchdogConfig[$field] = $candidate[$field] }
     }
@@ -1097,6 +1142,7 @@ if ($existingWatchdogConfig) {
         $preservedCapabilities[$group] = $capabilities
     }
     $watchdogConfig['capabilities'] = $preservedCapabilities
+    if ($installHermes) { $watchdogConfig['hermesFullAccess'] = $candidate.hermesFullAccess }
 }
 $ManagementPackageRoot = if ($ManagementPackageRoot) { [IO.Path]::GetFullPath($ManagementPackageRoot) } elseif ($existingWatchdogConfig.managementPackageRoot) { [IO.Path]::GetFullPath([string]$existingWatchdogConfig.managementPackageRoot) } else { $repoRoot }
 if ($installHermes -and $watchdogConfig.hermesHome) {
@@ -1121,12 +1167,21 @@ if ($watchdogConfig.hermesEnabled) {
 }
 $taskSnapshots = @(Get-InstallTaskSnapshots $InstallDir)
 $legacyProcessSnapshots = @(Get-InstallLegacyProcessSnapshots $InstallDir)
-$transactionNames = @('config.json','auth.json','ngrok-auth.dpapi.json','devspace-watchdog.config.json','devspace-watchdog.ps1','devspace-watchdog-legacy.ps1','watchdog-control-core.ps1','stack-operation.ps1','run-devspace-watchdog-hidden.vbs','run-hermes-gpt.cmd','mcp-router.cjs','restart-devspace.flag','legacy-watchdog-poller.disabled','watchdog-tray-state.json')
+$backendFiles = @('devspace-watchdog.ps1','devspace-watchdog-legacy.ps1','run-devspace-watchdog-hidden.vbs')
+# An existing Tray receipt owns its shared scripts. The nested installer verifies and updates them.
+if (-not $InstallWatchdogTray -or -not [IO.File]::Exists((Join-Path $InstallDir 'watchdog-tray-install.json'))) {
+    $backendFiles += @('watchdog-control-core.ps1','stack-operation.ps1')
+}
+$transactionNames = @([IO.Path]::GetFileName($configPath),'auth.json','ngrok-auth.dpapi.json','devspace-watchdog.config.json','run-hermes-gpt.cmd','mcp-router.cjs','restart-devspace.flag','legacy-watchdog-poller.disabled','watchdog-tray-state.json') + $backendFiles
 $transactionPaths = @($transactionNames | ForEach-Object { Join-Path $InstallDir $_ })
 if ($NgrokEndpointMode -eq 'CloudEndpoint') {
     if (-not $CloudEndpointPolicyPath) { $CloudEndpointPolicyPath = Join-Path $InstallDir "ngrok-cloud-endpoint-$machineSlug.policy.yml" }
     $transactionPaths += [IO.Path]::GetFullPath($CloudEndpointPolicyPath)
     $transactionPaths += Join-Path (Split-Path $CloudEndpointPolicyPath -Parent) "ngrok-cloud-endpoint-$machineSlug.rule.yml"
+}
+if ($hadJsonc -ne [IO.File]::Exists($jsoncPath) -or $hadLegacyConfig -ne [IO.File]::Exists((Join-Path $InstallDir 'config.json')) -or
+    ($hadJsonc -and (Get-WatchdogFileSha256 $jsoncPath) -ne $existingConfig.sha256)) {
+    Fail 'DevSpace settings changed during installation. Refresh Setup before applying.'
 }
 $installTransaction = Start-InstallTransaction $InstallDir $transactionPaths $taskSnapshots $legacyProcessSnapshots
 Disable-InstallLegacyTasks $installTransaction
@@ -1137,8 +1192,12 @@ if ($existingWatchdogConfig -and $InstallWatchdogTray) {
     & (Join-Path $PSScriptRoot 'devspace-watchdog-bootstrap.ps1') -Mode Stop -ConfigPath $watchdogConfigPath -RuntimeDirectory $InstallDir
     & (Join-Path $PSScriptRoot 'devspace-watchdog-bootstrap.ps1') -Mode CheckStopped -ConfigPath $watchdogConfigPath -RuntimeDirectory $InstallDir
 }
-if ($installDevSpace) { Write-JsonFile $configPath $devspaceConfig; Write-JsonFile $authPath $authConfig }
-foreach ($name in @('devspace-watchdog.ps1','devspace-watchdog-legacy.ps1','watchdog-control-core.ps1','stack-operation.ps1','run-devspace-watchdog-hidden.vbs')) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $InstallDir $name) -Force }
+if ($installDevSpace) {
+    if (-not $usesJsonc) { Write-JsonFile $configPath $devspaceConfig }
+    elseif ($prepared.changed) { Write-WatchdogAtomicBytes $configPath ([Convert]::FromBase64String($prepared.bytes)) }
+    if ($ownerToken -cne $existingAuth.ownerToken) { Write-JsonFile $authPath $authConfig }
+}
+foreach ($name in $backendFiles) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $InstallDir $name) -Force }
 if ($installHermes -and (-not $SkipHermesInstall -or -not [IO.File]::Exists([string]$existingWatchdogConfig.hermesCommand))) {
     [IO.File]::WriteAllText($hermesCommandPath, $hermesCommandContent, [Text.Encoding]::ASCII)
 }
@@ -1263,6 +1322,7 @@ Write-Host "Troubleshooting: $script:InstallDocsPath"
 } catch {
     $failure = $_
     if ($installTransaction -and -not $installTransaction.completed) {
+        if ($failure.Exception.Data['TrayFileRecoveryRequired']) { throw "ROLLBACK_FAILED: $($failure.Exception.Message) Parent transaction backup: $($installTransaction.backupPath)" }
         try {
             if ($InstallWatchdogTray -and [IO.File]::Exists($watchdogConfigPath)) {
                 & (Join-Path $PSScriptRoot 'devspace-watchdog-bootstrap.ps1') -Mode Stop -ConfigPath $watchdogConfigPath -RuntimeDirectory $InstallDir

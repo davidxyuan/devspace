@@ -83,6 +83,14 @@ function hermesStagingPlan(inventory, id, actionId) {
 
   let i = await collect();
   assert.equal(networkCalls, 0, "local inventory never performs remote requests");
+  const jsoncPath = path.join(installDir, "config.jsonc");
+  write(jsoncPath, '{ "configVersion": 1, /* settings */ }');
+  const modern = await collect();
+  assert.notEqual(modern.revision, i.revision);
+  assert.deepEqual(modern.blockers, []);
+  write(jsoncPath, "unreadable");
+  assert.ok((await collect()).blockers.length);
+  fs.unlinkSync(jsoncPath);
   assert.equal(component(i, "node").installedVersion, "24.14.0");
   assert.equal(component(i, "node").detail, "");
   const expectedGitPath = process.platform === "win32" && /[\\/]mingw64[\\/]bin[\\/]git\.exe$/i.test(gitPath)
@@ -118,6 +126,7 @@ function hermesStagingPlan(inventory, id, actionId) {
   let historicalStageRoot;
   const historicalRun = async (command, args, options = {}) => {
     if (args[0] === "clone") {
+      assert.ok(args.includes("--config") && args[args.indexOf("--config") + 1] === "core.longpaths=true", "candidate clones must support long Windows paths locally");
       historicalStageRoot = args.at(-1);
       write(path.join(historicalStageRoot, "package.json"), { name: "@waishnav/devspace", bin: { devspace: "dist/cli.js" }, version: "1.0.5", scripts: { build: "node build.js", test: "node test.js", "test:windows-watchdog": "node watchdog-test.js" } });
       write(path.join(historicalStageRoot, "package-lock.json"), { lockfileVersion: 3 });

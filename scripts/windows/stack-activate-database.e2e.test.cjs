@@ -33,11 +33,14 @@ try {
     fs.copyFileSync(path.join(__dirname, name), path.join(scripts, name));
   write(path.join(scripts, "devspace-watchdog-bootstrap.ps1"), "param($Mode,$ConfigPath,$RuntimeDirectory)");
   for (const root of [oldRoot, candidateRoot]) {
-    write(path.join(root, "package.json"), JSON.stringify({ name: "@waishnav/devspace", type: "module" }));
+    write(path.join(root, "package.json"), JSON.stringify({ name: "@waishnav/devspace", type: "module", bin: "dist/cli.js" }));
     write(path.join(root, "dist/cli.js"), "// stopped fixture runtime");
     write(path.join(root, "dist/config.js"), `export function loadConfig() { return { stateDir: ${JSON.stringify(state)} }; }`);
     write(path.join(root, "dist/db/client.js"), "import {join} from 'node:path'; export const databasePath = dir => join(dir, 'devspace.sqlite');");
-    write(path.join(root, "dist/user-config.js"), `export const devspaceConfigDir = () => ${JSON.stringify(install)}; export const devspaceConfigPath = () => ${JSON.stringify(path.join(install, "config.json"))};`);
+    write(path.join(root, "dist/user-config.js"), `import { readFileSync } from "node:fs"; import { join } from "node:path";
+      export const devspaceConfigDir = env => env.DEVSPACE_CONFIG_DIR || ${JSON.stringify(install)};
+      export const devspaceConfigPath = env => join(devspaceConfigDir(env), "config.json");
+      export const loadDevspaceFiles = env => ({config:JSON.parse(readFileSync(devspaceConfigPath(env),"utf8"))});`);
     for (const name of ["devspace-stack-setup.cjs", "stack-management.cjs", "stack-host-management.ps1", "install-devspace-watchdog-tray.ps1"])
       write(path.join(root, "scripts/windows", name), "// fixture");
   }
@@ -58,7 +61,24 @@ function Get-NetTCPConnection { [CmdletBinding()]param($LocalPort,$State) return
 try { & ${ps(path.join(scripts, "stack-activate.ps1"))} -InstallDir ${ps(install)} -CandidatePath ${ps(candidatePath)}; throw 'unexpected success' }
 catch { if ($_.Exception.Message -notmatch 'original configuration restored') { throw }; Write-Output $_.Exception.Message }
 `);
-  const run = spawnSync("powershell.exe", ["-NoProfile", "-File", harness], { encoding: "utf8", windowsHide: true, timeout: 30000 });
+  const routedConfig = JSON.stringify({ ...JSON.parse(configBefore), publicBaseUrl: "https://fixture.invalid/tyo/devspace_chatgpt" });
+  write(configPath, routedConfig);
+  write(path.join(candidateRoot, "dist/cli.js"), `import {createServer} from "node:http";
+    if (process.env.HERMES_TEST_SECRET) throw Error("inherited production environment");
+    const base = "http://127.0.0.1:" + process.env.PORT;
+    createServer((req, res) => {
+      if (req.url === "/mcp") res.writeHead(401, {"WWW-Authenticate": 'Bearer resource_metadata="' + base + '/.well-known/oauth-protected-resource/mcp"'});
+      res.end(JSON.stringify({token_endpoint: base + "/token"}));
+    }).listen(Number(process.env.PORT), "127.0.0.1");`);
+  const routed = spawnSync("powershell.exe", ["-NoProfile", "-File", harness], { env: { ...process.env, DEVSPACE_CONFIG_DIR: install, HERMES_TEST_SECRET: "test" }, encoding: "utf8", windowsHide: true, timeout: 60000 });
+  assert.equal(routed.status, 1, "a candidate that cannot serve the configured route must be refused");
+  assert.match(routed.stderr, /candidate.*routed MCP/i);
+  assert.match(routed.stderr, /MCP challenge must advertise the configured route/);
+  assert.ok(!fs.existsSync(path.join(temp, "mutated")), "the installer must not run");
+  assert.equal(fs.readFileSync(configPath, "utf8"), routedConfig);
+  write(path.join(candidateRoot, "dist/cli.js"), "// stopped fixture runtime");
+  write(configPath, configBefore);
+  const run = spawnSync("powershell.exe", ["-NoProfile", "-File", harness], { env: { ...process.env, DEVSPACE_CONFIG_DIR: install }, encoding: "utf8", windowsHide: true, timeout: 30000 });
   assert.equal(run.status, 0, run.stdout + run.stderr);
   assert.equal(fs.readFileSync(path.join(temp, "mutated"), "utf8"), "yes", "failure occurs after the candidate migrated the database");
   assert.deepEqual(fs.readFileSync(configPath), configBefore, "restore original runtime configuration");
@@ -101,17 +121,95 @@ if ([IO.File]::Exists($absent)) { throw 'Candidate database survived rollback of
   const firstInstall = JSON.parse(fs.readFileSync(candidatePath));
   firstInstall.action = "install";
   write(candidatePath, JSON.stringify(firstInstall));
-  const freshRun = spawnSync("powershell.exe", ["-NoProfile", "-File", harness], { encoding: "utf8", windowsHide: true, timeout: 30000 });
+  const unrelated = path.join(temp, "unrelated profile");
+  fs.mkdirSync(unrelated);
+  const otherEnv = { ...process.env, DEVSPACE_CONFIG_DIR: unrelated };
+  const freshRun = spawnSync("powershell.exe", ["-NoProfile", "-File", harness], { env: otherEnv, encoding: "utf8", windowsHide: true, timeout: 30000 });
   assert.equal(freshRun.status, 0, freshRun.stdout + freshRun.stderr);
   assert.deepEqual(JSON.parse(fs.readFileSync(configPath)), freshConfig);
-  // The newer runtime migrates the legacy file even on a configuration read.
+  db = new Database(dbPath, { readonly: true });
+  assert.deepEqual(db.prepare("SELECT * FROM marker").all(), [{ value: "original" }, { value: "committed-in-wal" }]);
+  db.close();
+  const resolver = path.join(scripts, "stack-database-path.cjs");
   const legacyPath = path.join(install, "config.json"), legacyBytes = fs.readFileSync(legacyPath);
+  for (const [allowedRoots, expected] of [[undefined, 1], [null, 1], [" , ", 1], [temp + ",", 0]]) {
+    write(legacyPath, JSON.stringify({ allowedRoots }));
+    const result = spawnSync(process.execPath, [resolver, firstInstall.cliPath, install, "--managed-profile", "install"], { env: otherEnv, encoding: "utf8" });
+    assert.equal(result.status, expected, result.stderr);
+  }
+  write(legacyPath, legacyBytes);
+  const oldPath = spawnSync(process.execPath, [resolver, path.join(oldRoot, "dist/cli.js"), install], { env: otherEnv, encoding: "utf8" });
+  assert.equal(oldPath.status, 1, "an unknown pre-existing profile must not be silently redirected");
+  const jsoncPath = path.join(install, "config.jsonc");
+  write(jsoncPath, '{"configVersion":1}');
+  const downgrade = spawnSync(process.execPath, [resolver, firstInstall.cliPath, install, "--managed-profile"], { env: otherEnv, encoding: "utf8" });
+  assert.equal(downgrade.status, 1, "a legacy candidate must not select an inactive config.json");
+  assert.equal(fs.readFileSync(jsoncPath, "utf8"), '{"configVersion":1}');
+  fs.unlinkSync(jsoncPath);
+  // A source launcher may ship beside a stale dist tree that still advertises legacy JSON.
+  const sourceCli = path.join(candidateRoot, "bin/devspace.js");
+  write(sourceCli, "// source launcher");
+  write(path.join(candidateRoot, "package.json"), JSON.stringify({ name: "@waishnav/devspace", type: "module", bin: "bin/devspace.js" }));
+  write(path.join(candidateRoot, "src/cli.ts"), "// source entry");
+  const sourceRead = path.join(temp, "source-read");
+  write(path.join(candidateRoot, "src/user-config.ts"), `import {writeFileSync} from "node:fs"; import {join} from "node:path";
+    export const devspaceConfigDir = env => env.DEVSPACE_CONFIG_DIR;
+    export function devspaceConfigPath(env) { writeFileSync(${JSON.stringify(sourceRead)}, "yes"); return join(devspaceConfigDir(env), "config.jsonc"); }`);
+  const sourcePreview = spawnSync(process.execPath, [resolver, sourceCli, install, "--managed-profile"],
+    { env: { ...otherEnv, NODE_PATH: path.dirname(path.dirname(require.resolve("tsx/package.json"))) }, encoding: "utf8" });
+  assert.ok(fs.existsSync(sourceRead), sourcePreview.stderr || "The source runtime did not read the configuration path.");
+  assert.equal(fs.readFileSync(sourceRead, "utf8"), "yes", sourcePreview.stderr);
+  assert.equal(sourcePreview.status, 1, "stale dist must not authorize a cross-format update");
+  // The newer runtime migrates the legacy file even on a configuration read.
   write(path.join(candidateRoot, "dist/user-config.js"), `export const devspaceConfigDir = () => ${JSON.stringify(install)}; export const devspaceConfigPath = () => ${JSON.stringify(path.join(install, "config.jsonc"))};`);
   write(path.join(candidateRoot, "dist/config.js"), `import fs from "node:fs"; export function loadConfig() { fs.renameSync(${JSON.stringify(legacyPath)}, ${JSON.stringify(legacyPath + ".v1.0.bak")}); return { stateDir: ${JSON.stringify(state)} }; }`);
   const preview = spawnSync(process.execPath, [path.join(scripts, "stack-database-path.cjs"), firstInstall.cliPath, install], { encoding: "utf8" });
   assert.equal(preview.status, 1, preview.stdout + preview.stderr);
   assert.deepEqual(fs.readFileSync(legacyPath), legacyBytes);
   assert.ok(!fs.existsSync(legacyPath + ".v1.0.bak"));
+  // With an existing JSONC, first installation must validate its roots and leave the inactive JSON alone.
+  write(path.join(candidateRoot, "dist/user-config.js"), `import fs from "node:fs"; import path from "node:path";
+    export const devspaceConfigDir = env => env.DEVSPACE_CONFIG_DIR;
+    export const devspaceConfigPath = env => path.join(devspaceConfigDir(env), "config.jsonc");
+    export const loadDevspaceFiles = env => ({config:JSON.parse(fs.readFileSync(devspaceConfigPath(env), "utf8"))});`);
+  write(path.join(candidateRoot, "dist/config.js"), `import fs from "node:fs"; import {devspaceConfigDir, loadDevspaceFiles} from "./user-config.js";
+    export function loadAgentConfig(env) {
+      if (devspaceConfigDir(env) === ${JSON.stringify(install)} || fs.existsSync(devspaceConfigDir(env) + "/auth.json")) throw new Error("Expected a private settings copy");
+      return loadDevspaceFiles(env).config.storage;
+    }`);
+  for (const allowedRoots of [undefined, [], ["   "], [null]]) {
+    write(jsoncPath, JSON.stringify({ workspaces: { allowedRoots }, storage: { stateDir: state } }));
+    const invalid = spawnSync(process.execPath, [resolver, firstInstall.cliPath, install, "--managed-profile", "install"], { env: otherEnv });
+    assert.equal(invalid.status, 1, "inactive legacy roots cannot authorize an unconfigured JSONC workspace");
+  }
+  const activeBytes = JSON.stringify({ workspaces: { allowedRoots: [temp] }, storage: { stateDir: state } });
+  write(jsoncPath, activeBytes);
+  const jsoncRun = spawnSync("powershell.exe", ["-NoProfile", "-File", harness], { env: otherEnv, encoding: "utf8", windowsHide: true, timeout: 30000 });
+  assert.equal(jsoncRun.status, 0, jsoncRun.stdout + jsoncRun.stderr);
+  // Update must compare both runtimes before any installer runs, then restore even a modified active JSONC.
+  write(configPath, configBefore);
+  write(candidatePath, JSON.stringify({ ...firstInstall, action: "update" }));
+  const runtimeConfig = path.join(candidateRoot, "dist/config.js");
+  for (const file of ["config.js", "user-config.js"])
+    fs.copyFileSync(path.join(candidateRoot, "dist", file), path.join(oldRoot, "dist", file));
+  write(runtimeConfig, `export function loadAgentConfig() { return { stateDir: ${JSON.stringify(path.join(temp, "other-data"))} }; }`);
+  const updateOptions = { env: { ...process.env, DEVSPACE_CONFIG_DIR: install }, encoding: "utf8", windowsHide: true, timeout: 30000 };
+  fs.unlinkSync(path.join(temp, "mutated"));
+  const rejected = spawnSync("powershell.exe", ["-NoProfile", "-File", harness], updateOptions);
+  assert.equal(rejected.status, 1, rejected.stderr);
+  assert.match(rejected.stderr, /Candidate changes the DevSpace database location/);
+  assert.ok(!fs.existsSync(path.join(temp, "mutated")));
+  fs.copyFileSync(path.join(oldRoot, "dist/config.js"), runtimeConfig);
+  fs.appendFileSync(mutate, `\nrequire("node:fs").writeFileSync(${JSON.stringify(jsoncPath)}, "{}");`);
+  const update = spawnSync("powershell.exe", ["-NoProfile", "-File", harness], updateOptions);
+  assert.equal(update.status, 0, update.stdout + update.stderr);
+  assert.ok(fs.existsSync(path.join(temp, "mutated")), "the update reached the failing installer");
+  assert.deepEqual(fs.readFileSync(configPath), configBefore);
+  assert.deepEqual(fs.readFileSync(legacyPath), legacyBytes);
+  assert.equal(fs.readFileSync(jsoncPath, "utf8"), activeBytes);
+  db = new Database(dbPath, { readonly: true });
+  assert.deepEqual(db.prepare("SELECT * FROM marker").all(), [{ value: "original" }, { value: "committed-in-wal" }]);
+  db.close();
   console.log("Activation rollback restores both configuration and the custom-state database.");
 } finally {
   fs.rmSync(temp, { recursive: true, force: true });

@@ -293,12 +293,10 @@ function Start-DevSpace {
     $outPath = New-ServeLogPath "out"
     $errPath = New-ServeLogPath "err"
     Write-WatchdogLog "starting devspace serve on 127.0.0.1:$port; stdout=$outPath; stderr=$errPath"
-    Start-Process `
-        -FilePath $nodePath `
-        -ArgumentList @($cliPath, "serve") `
-        -WindowStyle Hidden `
-        -RedirectStandardOutput $outPath `
-        -RedirectStandardError $errPath | Out-Null
+    Invoke-WithWatchdogEnvironment @{DEVSPACE_CONFIG_DIR=[IO.Path]::GetFullPath($stateDir)} {
+        Start-Process -FilePath $nodePath -ArgumentList ((ConvertTo-WatchdogNativeArgument $cliPath) + ' serve') `
+            -WorkingDirectory (Split-Path -Parent $cliPath) -WindowStyle Hidden -RedirectStandardOutput $outPath -RedirectStandardError $errPath | Out-Null
+    }
 }
 
 function Ensure-DevSpace {

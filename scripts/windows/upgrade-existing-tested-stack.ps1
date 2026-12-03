@@ -38,6 +38,9 @@ function Run([scriptblock]$command, [string]$failure) {
     & $command
     if ($LASTEXITCODE -ne 0) { Fail $failure }
 }
+function Set-UpgradeRevision([string]$RepoPath, [string]$Revision) {
+    Run { git -C $RepoPath checkout --no-overwrite-ignore --detach $Revision } "Could not select commit $Revision in $RepoPath."
+}
 function Test-IsElevated {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = New-Object Security.Principal.WindowsPrincipal($identity)
@@ -234,17 +237,75 @@ function Copy-CriticalState([string]$source, [string]$destination) {
         "mcp-router.cjs", "run-hermes-gpt.cmd", "run-devspace-watchdog-hidden.vbs",
         "ngrok-cloud-endpoint-*.policy.yml", "ngrok-cloud-endpoint-*.rule.yml"
     )) {
-        Get-ChildItem -LiteralPath $source -Filter $name -File -ErrorAction SilentlyContinue |
+        Get-ChildItem -LiteralPath $source -Filter $name -File -Force -ErrorAction Stop |
             ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $destination -Force }
     }
 }
+function Assert-CriticalStateBackup([string]$backupState) {
+    foreach ($name in @('config.json','auth.json','devspace-watchdog.config.json')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $backupState $name) -PathType Leaf)) { throw "Missing rollback settings: $name" }
+    }
+}
 function Restore-CriticalState([string]$backupState, [string]$destination) {
-    foreach ($file in @(Get-ChildItem -LiteralPath $backupState -File -ErrorAction SilentlyContinue)) {
+    foreach ($file in @(Get-ChildItem -LiteralPath $backupState -File -Force -ErrorAction Stop)) {
         Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $destination $file.Name) -Force
+    }
+}
+function Copy-UpgradeDirectory([string]$source, [string]$destination) {
+    $source = [IO.Path]::GetFullPath($source).TrimEnd('\')
+    $destination = [IO.Path]::GetFullPath($destination).TrimEnd('\')
+    foreach ($path in @($source, $destination)) {
+        if ($path -eq [IO.Path]::GetPathRoot($path).TrimEnd('\')) { throw "Cannot copy a volume root: $path" }
+        for ($item = $path; $item; $item = [IO.Path]::GetDirectoryName($item)) {
+            if ((Test-Path -LiteralPath $item) -and ((Get-Item -LiteralPath $item -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Directory path uses a link: $item"
+            }
+        }
+    }
+    if (($destination+'\').StartsWith($source+'\',[StringComparison]::OrdinalIgnoreCase) -or
+        ($source+'\').StartsWith($destination+'\',[StringComparison]::OrdinalIgnoreCase) -or
+        (Test-Path -LiteralPath $destination) -or -not [IO.Directory]::Exists($source)) {
+        throw "Expected a separate new destination for directory copy: $source to $destination"
+    }
+    # Preserve access rules and copy links themselves, including on a different volume.
+    $PSNativeCommandUseErrorActionPreference = $false # Robocopy returns 1 for a successful copy.
+    & robocopy.exe $source $destination /E /COPY:DATS /DCOPY:DAT /SL /SJ /R:0 /W:0 /NFL /NDL /NP /NJH /NJS | Out-Host
+    if ($LASTEXITCODE -notin @(0,1) -or -not [IO.Directory]::Exists($destination)) {
+        throw "Directory copy failed ($LASTEXITCODE): $source to $destination"
+    }
+}
+function Restore-UpgradeDirectory([string]$source, [string]$destination) {
+    $source = [IO.Path]::GetFullPath($source)
+    $destination = [IO.Path]::GetFullPath($destination).TrimEnd('\')
+    if (-not [IO.Path]::GetDirectoryName($destination) -or
+        ($source+'\').StartsWith($destination+'\',[StringComparison]::OrdinalIgnoreCase)) { throw "Unsafe rollback destination: $destination" }
+    $suffix = [guid]::NewGuid().ToString('N')
+    $stage = "$destination.restore-$suffix"
+    $previous = "$destination.before-rollback-$suffix"
+    Copy-UpgradeDirectory $source $stage
+    $hadPrevious = Test-Path -LiteralPath $destination
+    if ($hadPrevious) {
+        $item = Get-Item -LiteralPath $destination -Force
+        if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Expected a plain directory: $destination" }
+        Write-Warning "Preserving pre-rollback data at $previous"
+        [IO.Directory]::Move($destination, $previous)
+    }
+    try { [IO.Directory]::Move($stage, $destination) }
+    catch {
+        if ($hadPrevious -and -not (Test-Path -LiteralPath $destination)) { [IO.Directory]::Move($previous, $destination) }
+        throw
     }
 }
 function Invoke-Rollback($manifest, [string]$backupPath, $taskSnapshot) {
     Write-Warning "Attempting automatic rollback from $backupPath"
+    $directories = [ordered]@{}
+    if ($manifest.upgradeHermes) { $directories['hermes-venv'] = Join-Path $manifest.hermesDir '.venv' }
+    if ($manifest.externalStateBackedUp) { $directories['devspace-data'] = $manifest.stateDir }
+    if ($manifest.hermesHomeBackedUp) { $directories['hermes-home'] = Join-Path $env:LOCALAPPDATA 'hermes' }
+    foreach ($name in $directories.Keys) {
+        if (-not (Test-Path -LiteralPath (Join-Path $backupPath $name) -PathType Container)) { throw "Missing rollback directory: $name" }
+    }
+    Assert-CriticalStateBackup (Join-Path $backupPath 'state')
     try {
         $live = Read-Json (Join-Path $InstallDir "devspace-watchdog.config.json")
         $currentPlan = Get-ManagedListenerPlan $live
@@ -252,32 +313,16 @@ function Invoke-Rollback($manifest, [string]$backupPath, $taskSnapshot) {
         Stop-ManagedListeners $currentPlan
     } catch { throw "Rollback blocked before restoring data: $($_.Exception.Message)" }
     if ($manifest.upgradeDevSpace) {
-        & git -C $manifest.devspaceDir checkout --detach $manifest.devspaceHead | Out-Null
+        Set-UpgradeRevision $manifest.devspaceDir $manifest.devspaceHead
         Push-Location $manifest.devspaceDir
         try { & npm.cmd ci --include=dev; if ($LASTEXITCODE) { throw "npm ci rollback failed" }; & npm.cmd run build; if ($LASTEXITCODE) { throw "npm build rollback failed" }; & npm.cmd link; if ($LASTEXITCODE) { throw "npm link rollback failed" } } finally { Pop-Location }
     }
     if ($manifest.upgradeHermes) {
-        & git -C $manifest.hermesDir checkout --detach $manifest.hermesHead | Out-Null
-        $venvBackup = Join-Path $backupPath "hermes-venv"
-        $venvPath = Join-Path $manifest.hermesDir ".venv"
-        if (Test-Path $venvBackup) {
-            if (Test-Path $venvPath) { Remove-Item $venvPath -Recurse -Force }
-            Copy-Item $venvBackup $venvPath -Recurse
-        }
+        Set-UpgradeRevision $manifest.hermesDir $manifest.hermesHead
     }
     Restore-CriticalState (Join-Path $backupPath "state") $InstallDir
-    if ($manifest.externalStateBackedUp) {
-        $external = Join-Path $backupPath "devspace-data"
-        if (Test-Path $external) {
-            if (Test-Path $manifest.stateDir) { Remove-Item $manifest.stateDir -Recurse -Force }
-            Copy-Item $external $manifest.stateDir -Recurse
-        }
-    }
-    if ($manifest.hermesHomeBackedUp) {
-        $hermesHome = Join-Path $env:LOCALAPPDATA "hermes"
-        $source = Join-Path $backupPath "hermes-home"
-        if (Test-Path $hermesHome) { Remove-Item $hermesHome -Recurse -Force }
-        Copy-Item $source $hermesHome -Recurse
+    foreach ($name in $directories.Keys) {
+        Restore-UpgradeDirectory (Join-Path $backupPath $name) $directories[$name]
     }
     Start-ScheduledTask -TaskName $taskSnapshot.Name -TaskPath $taskSnapshot.Path -ErrorAction Stop
     Start-Sleep -Seconds 10
@@ -291,6 +336,7 @@ foreach ($required in @($CapabilityHelper, $WatchdogSource, $MigrationSource)) {
 . $CapabilityHelper
 
 $InstallDir = [IO.Path]::GetFullPath($InstallDir)
+if ([IO.File]::Exists((Join-Path $InstallDir 'config.jsonc'))) { Fail 'The historical tested pair cannot manage config.jsonc. Open the current DevSpace Stack Setup.' }
 $config = Read-Json (Join-Path $InstallDir "config.json")
 $auth = Read-Json (Join-Path $InstallDir "auth.json")
 $watchdogPath = Join-Path $InstallDir "devspace-watchdog.config.json"
@@ -378,8 +424,9 @@ Stop-ManagedListeners $listenerPlan
 try {
     $taskSnapshot.Xml | Set-Content (Join-Path $backup "watchdog-task.xml") -Encoding Unicode
     Copy-CriticalState $InstallDir (Join-Path $backup "state")
-    if ($stateDir -ne $InstallDir -and (Test-Path $stateDir)) {
-        Copy-Item $stateDir (Join-Path $backup "devspace-data") -Recurse
+    Assert-CriticalStateBackup (Join-Path $backup 'state')
+    if ($stateDir -ne $InstallDir -and (Test-Path -LiteralPath $stateDir)) {
+        Copy-UpgradeDirectory $stateDir (Join-Path $backup "devspace-data")
         $manifest.externalStateBackedUp = $true
     }
     if ($upgradeDevSpace) {
@@ -392,9 +439,9 @@ try {
         & git -C $HermesDir branch -f "backup/installer-$stamp-hermes" $CurrentHermesHead | Out-Null
         & git -C $HermesDir bundle create (Join-Path $backup "hermes-gpt.bundle") --all
         if ($LASTEXITCODE) { throw "Hermes git bundle backup failed." }
-        Copy-Item (Join-Path $HermesDir ".venv") (Join-Path $backup "hermes-venv") -Recurse
+        Copy-UpgradeDirectory (Join-Path $HermesDir ".venv") (Join-Path $backup "hermes-venv")
         $hermesHome = Join-Path $env:LOCALAPPDATA "hermes"
-        if (Test-Path $hermesHome) { Copy-Item $hermesHome (Join-Path $backup "hermes-home") -Recurse; $manifest.hermesHomeBackedUp = $true }
+        if (Test-Path -LiteralPath $hermesHome) { Copy-UpgradeDirectory $hermesHome (Join-Path $backup "hermes-home"); $manifest.hermesHomeBackedUp = $true }
     }
     $manifest | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $backup "rollback-manifest.json") -Encoding UTF8
 } catch {
@@ -405,7 +452,7 @@ try {
 try {
     if ($upgradeDevSpace) {
         Run { git -C $DevSpaceDir fetch --depth 1 $devRemote $DevSpaceRef } "Failed to fetch pinned DevSpace."
-        Run { git -C $DevSpaceDir checkout --detach $PinnedDevSpaceCommit } "Failed to select pinned DevSpace."
+        Set-UpgradeRevision $DevSpaceDir $PinnedDevSpaceCommit
         Push-Location $DevSpaceDir
         try {
             Run { npm.cmd ci --include=dev } "npm ci failed."
@@ -420,7 +467,7 @@ try {
     }
     if ($upgradeHermes) {
         Run { git -C $HermesDir fetch --depth 1 $hermesRemote $HermesRef } "Failed to fetch pinned Hermes-GPT."
-        Run { git -C $HermesDir checkout --detach $PinnedHermesCommit } "Failed to select pinned Hermes-GPT."
+        Set-UpgradeRevision $HermesDir $PinnedHermesCommit
         Run { & $hermesPython -m pip install $HermesDir } "Hermes-GPT install failed."
         if (-not $SkipSourceTests) {
             Run { & $hermesPython -m pip install "$HermesDir[dev]" } "Hermes-GPT test dependencies failed."

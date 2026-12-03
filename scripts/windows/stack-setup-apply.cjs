@@ -1,6 +1,7 @@
 "use strict";
 const fs = require("node:fs");
 const path = require("node:path");
+const { probeDevspaceHelp } = require("./stack-node-build.cjs");
 const { readJson, writeJson, managementDir } = require("./stack-jobs.cjs");
 
 function powershellPath() { return path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"); }
@@ -19,40 +20,27 @@ function installerParameters(setup, { installDir, packageRoot }) {
   }
   if (watchdog.cliPath && fs.existsSync(watchdog.cliPath)) result.SkipNpmInstall = true;
   if (watchdog.hermesServer && fs.existsSync(watchdog.hermesServer) && watchdog.hermesPython && fs.existsSync(watchdog.hermesPython)) result.SkipHermesInstall = true;
-  if (change("allowedRoots") && setup.allowedRoots) result.HermesAllowedRoots = setup.allowedRoots.split(/[;,]/).map(x => x.trim()).filter(Boolean);
-  if (setup.fullAccess) {
-    result.FullAccess = true;
-    if (setup.components.includes("DevSpace")) {
-      result.CapabilitySelection = [
-        "DevSpaceToolMode=full",
-        "DevSpaceWidgets=off",
-        "DevSpaceSkills=On",
-        "DevSpaceSubagents=On",
-        "DevSpaceMcpTransport=stateless-json",
-      ].join(";");
+  const revokeFullAccess = setup.existing && change("fullAccess") && !setup.fullAccess;
+  if (revokeFullAccess) result.AllowedRoots = setup.allowedRoots;
+  if (revokeFullAccess || (change("allowedRoots") && setup.allowedRoots)) {
+    result.HermesAllowedRoots = setup.allowedRoots.split(/[;,]/).map(x => x.trim()).filter(Boolean);
+  }
+  if (setup.fullAccess || revokeFullAccess) {
+    if (change("fullAccess")) result.FullAccess = setup.fullAccess;
+    const switches = [];
+    const onOff = setup.fullAccess ? "On" : "Off";
+    const addedDevSpace = change("installDevspace") && (watchdog.devspaceEnabled === false || !watchdog.cliPath);
+    if (setup.components.includes("DevSpace") && (change("fullAccess") || addedDevSpace)) {
+      switches.push("DevSpaceToolMode=" + (setup.fullAccess ? "full" : "minimal"), "DevSpaceSkills=" + onOff, "DevSpaceSubagents=" + onOff);
+      if (setup.fullAccess) switches.push("DevSpaceWidgets=off", "DevSpaceMcpTransport=stateless-json");
     }
-    if (setup.components.includes("Hermes")) {
-      result.CapabilitySelection = [
-        "HermesBridge=On",
-        "HermesReadOnlyTools=On",
-        "HermesVision=On",
-        "HermesWeb=On",
-        "HermesDiagnostics=On",
-        "HermesRunner=On",
-        "HermesRunnerWrite=On",
-        "HermesWorkspaceWrite=On",
-        "HermesMemoryWrite=On",
-        "HermesTerminal=On",
-        "HermesOperator=On",
-        "HermesOperatorDirect=On",
-        "HermesOwnerMode=On",
-        "HermesCron=On",
-        "HermesCronWrite=On",
-        "HermesSkillWrite=On",
-        "HermesPrivateNetwork=On",
-        "HermesFilesystemScope=full",
-      ].concat(result.CapabilitySelection ? [result.CapabilitySelection] : []).join(";");
+    if (setup.components.includes("Hermes") && (change("fullAccess") || (change("installHermes") && !watchdog.hermesEnabled))) {
+      if (setup.fullAccess) switches.push("HermesBridge=On", "HermesReadOnlyTools=On", "HermesDiagnostics=On");
+      for (const name of ["Vision", "Web", "Runner", "RunnerWrite", "WorkspaceWrite", "MemoryWrite", "Terminal", "Operator",
+        "OperatorDirect", "OwnerMode", "Cron", "CronWrite", "SkillWrite", "PrivateNetwork"]) switches.push("Hermes" + name + "=" + onOff);
+      switches.push("HermesFilesystemScope=" + (setup.fullAccess ? "full" : "restricted"));
     }
+    if (switches.length) result.CapabilitySelection = switches.join(";");
   }
   if (setup.installTools) result.InstallTools = true;
   if (setup.endpointMode === "CloudEndpoint" && change("internalAgentEndpoint")) result.NgrokAgentBaseUrl = setup.internalAgentEndpoint;
@@ -66,7 +54,7 @@ async function applySetup(setup, context, run) {
   const parameters = installerParameters(setup, context);
   if (parameters.CliPath) {
     if (!fs.existsSync(parameters.CliPath)) throw new Error("This package is missing the built DevSpace CLI.");
-    try { await run(process.execPath, [parameters.CliPath, "help"], { cwd: context.packageRoot }); }
+    try { await probeDevspaceHelp(process.execPath, parameters.CliPath, run); }
     catch {
       const npmCli = path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
       if (!fs.existsSync(npmCli)) throw new Error("npm is missing beside the selected Node runtime. Repair Node.js LTS and reopen Setup.");
@@ -75,7 +63,7 @@ async function applySetup(setup, context, run) {
         npmOptions.env = { ...npmOptions.env, npm_config_strict_ssl: "false", NODE_TLS_REJECT_UNAUTHORIZED: "0" };
       }
       await run(process.execPath, [npmCli, fs.existsSync(path.join(context.packageRoot, "package-lock.json")) ? "ci" : "install", "--omit=dev", "--no-audit", "--no-fund"], npmOptions);
-      await run(process.execPath, [parameters.CliPath, "help"], { cwd: context.packageRoot });
+      await probeDevspaceHelp(process.execPath, parameters.CliPath, run);
     }
   }
   // Splat JSON in PowerShell: arrays and literal path characters survive native CLI parsing.

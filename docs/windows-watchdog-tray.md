@@ -480,23 +480,21 @@ powershell.exe -ExecutionPolicy Bypass `
 
 Without `-InstallWatchdogTray`, existing installers retain the legacy poller.
 
-Migration order is enforced:
+During a normal migration the installer takes these steps in order.
 
-1. validate PowerShell, configuration, and loopback dashboard port ownership;
-2. back up overwritten Tray files, current non-secret configs, HKCU Run value,
-   and legacy Scheduled Task XML/state;
-3. copy Tray files;
-4. register the current-user HKCU Run value;
-5. start the hidden Tray;
-6. prove a fresh heartbeat, live Tray PID, loopback dashboard listener, and
-   persisted service-management state;
-7. only then disable the old Scheduled Task;
-8. retain the old task for rollback.
+1. Check the configuration, dashboard port and identities of the existing watchdog tasks. Acquire the update lock and record the current login command. An upgrade accepts the command in the existing receipt or the candidate's exact launcher. A custom entry or a removed recorded entry needs review.
+2. Back up the Tray files being replaced, the watchdog settings, the active DevSpace settings and the legacy task definitions and states. Check tracked Tray files against the previous installation receipt.
+3. Disable the identified legacy tasks and stop the old watchdog processes. When explicitly allowed, a compatible poller can instead use its disable marker. Verify the existing Tray has stopped before replacing files.
+4. Copy the Tray files, set the login command and start the Host and Tray. Check their heartbeats, the Host's dashboard listener and the saved desired service states. Recheck the legacy tasks.
+5. Configure the independent supervisor task and its recovery settings, start it and verify its new heartbeat against its process identity.
 
-The installer does not delete the old task. If readiness or task disabling
-fails, it reenables the task, restores files/autostart, stops the failed Tray,
-and reports the recovery backup. Managed services are not stopped by installer
-rollback.
+If the lock is busy or backup preparation fails, the running watchdog stays in place. After installation has started, recovery verifies that the Tray roles have exited and the dashboard port is free before restoring files and task states. It restores a login entry it changed only while that entry still matches the installed command. If recovery cannot verify exit, it reports the backup path.
+
+If a Tray file or installation receipt changes during the update, recovery preserves the conflicting file and reports its location and the backup directory. It reverses completed file changes that still match the installer’s records. Inspect both versions before resuming services.
+
+If stack installation or component activation fails, rollback restores the original settings. For each regular file it displaces, it prints the path of a sibling named `<filename>.devspace-recovery-<id>.bak`. This includes files created after the snapshot. Review these local copies for edits or credentials before discarding them.
+
+The installer restricts its regular-file snapshots to the Windows account running the installation. When rollback recreates a missing file, it reapplies the file's recorded access rules. A snapshot made by an older installer lacks those rules, so a recreated file stays private to the account performing recovery.
 
 ## 18. Uninstall and recovery
 
@@ -512,17 +510,18 @@ match, restores the previous HKCU Run value, and reenables the legacy task when
 it was previously enabled. Modified files are left in place with a warning.
 DevSpace, Hermes, Router, and ngrok are not stopped.
 
-Full pre-Tray recovery:
+To restore the pre-Tray configuration and legacy watchdog tasks, run the following command.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass `
   -File "$env:USERPROFILE\.devspace\restore-old-watchdog.ps1"
 ```
 
-This stops the Tray, disables Tray autostart, snapshots the then-current config,
-restores the install backup, re-registers/enables the old Scheduled Task, starts
-it, and checks configured listener ports. Use `-DoNotStartLegacyWatchdog` when
-an operator wants files/task restored without executing a watchdog cycle.
+Before stopping the Tray, the recovery command checks the recorded login command and verifies the hashes and ownership of all legacy task definitions it will restore. A changed login command or invalid task backup requires investigation. Normal uninstall performs the same checks for the tasks it will restore.
+
+Run either command with `-WhatIf` to check the current login entry and the legacy tasks selected for recovery while the Tray is running. Repeat the preview after resolving any reported conflict. Testing whether the restored services start requires an actual recovery.
+
+Recovery saves the current settings, restores the backed-up configuration and login command, and reapplies the recorded legacy task states. Use `-DoNotStartLegacyWatchdog` to restore without starting a legacy watchdog cycle. For a whole-stack rollback, the DevSpace database and Hermes profile data need their own verified backups.
 
 ## 19. TYO pilot checklist
 

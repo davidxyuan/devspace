@@ -179,10 +179,14 @@ async function main(argv = process.argv.slice(2)) {
   console.log(`Changed runtime files: ${plan.changes.length}`);
   for (const change of plan.changes) console.log(` - ${change.name}`);
   if (!plan.changes.length) { console.log("Installed Watchdog runtime already matches this source."); return { changed: 0, routerRestartRequired: false }; }
-  if (!args.apply) { console.log("Preview only. Re-run with --apply to update this verified installation."); return { changed: plan.changes.length, routerRestartRequired: plan.changes.some(x => x.name === "mcp-router.cjs") }; }
-  if (kasperskyEndpointSecurityActive()) {
-    throw new Error("Kaspersky Endpoint Security is active; batch updater Apply is disabled before any file writes. Use verified file-by-file deployment plus the existing Bootstrap/Dashboard lifecycle, or an IT-approved allowlist for the exact reviewed artifact.");
+  const applyRestriction = kasperskyEndpointSecurityActive()
+    ? "Kaspersky Endpoint Security detected. Batch updates are disabled on this computer."
+    : null;
+  if (!args.apply) {
+    console.log("Preview only. " + (applyRestriction ?? "Re-run with --apply to update this verified installation."));
+    return { changed: plan.changes.length, routerRestartRequired: plan.changes.some(x => x.name === "mcp-router.cjs") };
   }
+  if (applyRestriction) throw new Error(applyRestriction);
 
   applyWithPowerShell(args);
   return { changed: plan.changes.length, routerRestartRequired: false };

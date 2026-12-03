@@ -202,11 +202,12 @@ function Get-UpdateStableHealth([int]$Attempts = 8, [int]$DelayMilliseconds = 75
 }
 
 $lease = $null
+$applyRestriction = if (Test-UpdateKasperskyEndpointSecurity) {
+    'Kaspersky Endpoint Security detected. Batch updates are disabled on this computer.'
+}
 try {
 if ($Apply) {
-    if (Test-UpdateKasperskyEndpointSecurity) {
-        throw 'Kaspersky Endpoint Security is active; batch updater Apply is disabled before any file writes. Use verified file-by-file deployment plus the existing Bootstrap/Dashboard lifecycle, or an IT-approved allowlist for the exact reviewed artifact.'
-    }
+    if ($applyRestriction) { throw $applyRestriction }
     if ([IO.File]::Exists((Join-Path $InstallDir 'stack-management\node-runtime-update.lock'))) {
         throw 'An older Node runtime update is running or needs recovery; inspect its lock and backup before continuing.'
     }
@@ -269,7 +270,11 @@ Write-Host "InstallDir: $InstallDir"
 Write-Host "Changed runtime files: $($changes.Count)"
 foreach ($change in $changes) { Write-Host " - $($change.name)" }
 if (-not $changes.Count) { Write-Host 'Installed Watchdog runtime already matches this source.' -ForegroundColor Green; return }
-if (-not $Apply) { Write-Host 'Preview only. Re-run with -Apply to update this verified installation.'; return }
+if (-not $Apply) {
+    if ($applyRestriction) { Write-Host "Preview only. $applyRestriction" }
+    else { Write-Host 'Preview only. Re-run with -Apply to update this verified installation.' }
+    return
+}
 $backupDir = Join-Path $InstallDir ('configuration-backups\runtime-update-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0,8))
 [void][IO.Directory]::CreateDirectory($backupDir)
 $backupFiles = @()

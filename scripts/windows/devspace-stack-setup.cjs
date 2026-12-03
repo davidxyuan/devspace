@@ -62,7 +62,7 @@ function cachedInventory() {
 }
 function configurationFingerprint() {
   const hash = crypto.createHash("sha256");
-  for (const name of ["config.json", "devspace-watchdog.config.json", "auth.json"]) {
+  for (const name of ["config.json", "config.jsonc", "config.json.v1.0.bak", "devspace-watchdog.config.json", "auth.json"]) {
     const file = path.join(installDir, name);
     hash.update(name); hash.update(fs.existsSync(file) ? fs.readFileSync(file) : "missing");
   }
@@ -81,14 +81,19 @@ function originOf(value) {
 }
 
 function detectInstallState() {
-  const configPath = path.join(installDir, "config.json");
+  const jsoncPath = path.join(installDir, "config.jsonc");
+  const usesJsonc = fs.existsSync(jsoncPath);
+  const configPath = usesJsonc ? jsoncPath : path.join(installDir, "config.json");
   const watchdogPath = path.join(installDir, "devspace-watchdog.config.json");
   const authPath = path.join(installDir, "auth.json");
   const configExists = fs.existsSync(configPath);
   const watchdogExists = fs.existsSync(watchdogPath);
-  const config = readJson(configPath) || {};
-  const watchdog = readJson(watchdogPath) || {};
-  const auth = readJson(authPath) || {};
+  let config;
+  try { config = usesJsonc ? require("./stack-jsonc-settings.cjs").readSettings(configPath) : readJson(configPath); }
+  catch { config = null; }
+  const parsedWatchdog = readJson(watchdogPath);
+  const watchdog = parsedWatchdog || {};
+  const auth = readJson(authPath);
   const trayHeartbeat = readJson(path.join(installDir, "watchdog-tray-heartbeat.json"));
   const trayFresh = Boolean(trayHeartbeat && Date.now() - Date.parse(trayHeartbeat.timestamp) < 15000);
   const trayInstalled = [
@@ -97,10 +102,13 @@ function detectInstallState() {
     "devspace-watchdog-tray-ui.ps1",
     "run-devspace-watchdog-tray-hidden.vbs",
   ].every((name) => fs.existsSync(path.join(installDir, name)));
-  const configValid = !configExists || Boolean(readJson(configPath));
-  const watchdogValid = !watchdogExists || Boolean(readJson(watchdogPath));
-  const state = !configValid || !watchdogValid ? "Ambiguous" : configExists && watchdogExists ? "Existing" : (!configExists && !watchdogExists ? "Fresh" : "Partial");
-  const publicDomain = originOf(watchdog.ngrokEndpointMode === "AgentEndpoint" ? (watchdog.ngrokAgentBaseUrl || watchdog.publicBaseUrl) : watchdog.publicBaseUrl);
+  const configValid = !configExists || Boolean(config && typeof config === "object" && !Array.isArray(config));
+  const watchdogValid = !watchdogExists || Boolean(parsedWatchdog && typeof parsedWatchdog === "object" && !Array.isArray(parsedWatchdog));
+  const authExists = fs.existsSync(authPath);
+  const authValid = !authExists || Boolean(auth && typeof auth === "object" && !Array.isArray(auth));
+  const priorFiles = configExists || watchdogExists || authExists || fs.existsSync(path.join(installDir, "config.json.v1.0.bak"));
+  const state = !configValid || !watchdogValid || !authValid ? "Ambiguous" : configExists && watchdogExists ? "Existing" : priorFiles ? "Partial" : "Fresh";
+  const publicDomain = originOf((watchdog.ngrokEndpointMode === "AgentEndpoint" && watchdog.ngrokAgentBaseUrl) || watchdog.publicBaseUrl || config?.publicBaseUrl);
   const existingHermesDir = watchdog.hermesWorkingDirectory || hermesDefaultDir;
   return {
     state,
@@ -128,7 +136,7 @@ function detectInstallState() {
       endpointMode: watchdog.ngrokEndpointMode || "AgentEndpoint",
       publicDomain,
       internalAgentEndpoint: watchdog.ngrokEndpointMode === "CloudEndpoint" ? (watchdog.ngrokAgentBaseUrl || "") : "",
-      allowedRoots: Array.isArray(config.allowedRoots) ? config.allowedRoots.join(";") : process.cwd(),
+      allowedRoots: Array.isArray(config?.allowedRoots) ? config.allowedRoots.join(";") : (state === "Existing" || state === "Fresh") ? process.cwd() : "",
       hermesDir: existingHermesDir,
       installDevspace: state === "Fresh" ? true : Boolean(watchdog.devspaceEnabled !== false),
       installHermes: state === "Fresh" ? true : Boolean(watchdog.hermesEnabled),
@@ -138,7 +146,7 @@ function detectInstallState() {
       noLegacyPoller: true,
       fullAccess: Boolean(watchdog.fullAccess),
       ngrokAuthTokenConfigured: fs.existsSync(path.join(installDir, "ngrok-auth.dpapi.json")),
-      devspaceOwnerTokenConfigured: Boolean(auth.ownerToken),
+      devspaceOwnerTokenConfigured: Boolean(auth?.ownerToken),
     },
   };
 }

@@ -278,6 +278,12 @@ function pickRoute(url) {
       }
     }
   }
+  const resourceMetadata = "/.well-known/oauth-protected-resource";
+  if (url.startsWith(resourceMetadata + "/")) {
+    const resource = url.slice(resourceMetadata.length).split("?", 1)[0];
+    const owner = routes.find(route => resource === route.prefix || resource.startsWith(route.prefix + "/"));
+    if (owner) return { route: owner, path: url };
+  }
   return legacyRoute(url) || { route: defaultRoute, path: url };
 }
 

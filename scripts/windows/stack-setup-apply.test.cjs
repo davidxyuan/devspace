@@ -43,6 +43,9 @@ const { installerParameters, applySetup } = require("./stack-setup-apply.cjs");
     calls.push({ file, args, options });
     if (file === process.execPath && args[0] === path.join(packageRoot, "dist", "cli.js") && args[1] === "help") {
       cliProbeCount += 1;
+      assert.equal(options.env.DEVSPACE_CONFIG_DIR, path.join(options.cwd, "config"));
+      assert.equal(options.env.DEVSPACE_STATE_DIR, path.join(options.cwd, "state"));
+      assert.notEqual(options.cwd, packageRoot);
       if (cliProbeCount === 1) throw new Error("fixture missing dependencies");
     }
   };
@@ -63,6 +66,22 @@ const { installerParameters, applySetup } = require("./stack-setup-apply.cjs");
     assert.match(ownerParams.CapabilitySelection, /HermesRunner=On/);
     assert.match(ownerParams.CapabilitySelection, /HermesFilesystemScope=full/);
 
+    const existingOwner = { ...ownerSetup, existing: true, changes: ["machineName"] };
+    const sameAccess = installerParameters(existingOwner, { installDir, packageRoot });
+    assert.equal(sameAccess.CapabilitySelection, undefined);
+    assert.equal(sameAccess.FullAccess, undefined);
+    const withHermes = installerParameters({ ...existingOwner, changes: ["installHermes"] }, { installDir, packageRoot });
+    assert.match(withHermes.CapabilitySelection, /HermesBridge=On/);
+    assert.doesNotMatch(withHermes.CapabilitySelection, /DevSpace/);
+    const limited = installerParameters({ ...existingOwner, fullAccess: false, changes: ["fullAccess"], allowedRoots: installDir }, { installDir, packageRoot });
+    assert.equal(limited.FullAccess, false);
+    assert.equal(limited.AllowedRoots, installDir);
+    assert.deepEqual(limited.HermesAllowedRoots, [installDir]);
+    assert.match(limited.CapabilitySelection, /HermesOwnerMode=Off/);
+    assert.match(limited.CapabilitySelection, /HermesOperatorDirect=Off/);
+    assert.match(limited.CapabilitySelection, /HermesFilesystemScope=restricted/);
+    assert.match(limited.CapabilitySelection, /DevSpaceSubagents=Off/);
+    assert.doesNotMatch(limited.CapabilitySelection, /=On\b|DevSpaceMcpTransport=/);
     const readOnlyParams = installerParameters({ ...setup, components: ["DevSpace", "Hermes"], fullAccess: false }, { installDir, packageRoot });
     assert.equal(readOnlyParams.CapabilitySelection, undefined, "Hermes owner/direct capabilities must remain opt-in via Full Access");
 

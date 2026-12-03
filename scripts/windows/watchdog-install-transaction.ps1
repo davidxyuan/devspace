@@ -1,19 +1,35 @@
 # Installer-only helpers. Keep runtime state and secrets out of public inventory.
+Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
 . (Join-Path $PSScriptRoot 'watchdog-control-core.ps1')
 
-function Assert-InstallTrayAutostart($Record, [string]$RunPath) {
+function Get-InstallTrayAutostart([string]$RunPath, [string]$Name) {
     $key = $null
     try {
         try { $key = Get-Item -LiteralPath $RunPath -ErrorAction Stop }
         catch [System.Management.Automation.ItemNotFoundException] { }
-        $name = [string]$Record.runName
-        $value = $null
-        if ($key) { $value = $key.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) }
-        if ($null -eq $value -and $null -eq $Record.previousRunValue) { return }
-        if ($value -isnot [string] -or $key.GetValueKind($name) -ne 'String' -or $value -cne $Record.runValue) {
-            throw 'Tray autostart changed after installation; refusing to overwrite it.'
+        if (-not $key) { return $null }
+        $value = $key.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($null -ne $value -and ($value -isnot [string] -or $key.GetValueKind($Name) -ne 'String')) {
+            throw 'Tray autostart type changed; refusing to overwrite it.'
         }
+        return $value
     } finally { if ($key) { $key.Dispose() } }
+}
+
+function Assert-InstallTrayAutostart($Record, [string]$RunPath) {
+    $value = Get-InstallTrayAutostart $RunPath $Record.runName
+    if ($null -eq $value -and $null -eq $Record.previousRunValue) { return }
+    if ($null -eq $value -or $value -cne $Record.runValue) { throw 'Tray autostart changed after installation; refusing to overwrite it.' }
+}
+
+function Set-InstallTrayAutostart([string]$RunPath, [string]$Name, $Expected, $Value) {
+    $current = Get-InstallTrayAutostart $RunPath $Name
+    if ($null -eq $current -and $null -eq $Value) { return $false }
+    if ($current -cne $Expected) { throw 'Tray autostart changed; leaving the current entry intact.' }
+    if ($current -ceq $Value) { return $false }
+    if ($null -eq $Value) { Remove-ItemProperty -LiteralPath $RunPath -Name $Name -ErrorAction Stop }
+    else { Set-ItemProperty -LiteralPath $RunPath -Name $Name -Value $Value -ErrorAction Stop }
+    return $true
 }
 
 function Get-InstallSupervisorTaskSpec([string]$InstallDir) {
@@ -321,16 +337,42 @@ function Get-InstallTaskSnapshots([string]$InstallDir) {
     }
 }
 
+function Test-InstallTransactionFile([string]$Path) {
+    try { $attributes = [IO.File]::GetAttributes($Path) }
+    catch [IO.FileNotFoundException] { return $false }
+    catch [IO.DirectoryNotFoundException] { return $false }
+    if ($attributes -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint)) {
+        throw "Expected a regular file at $Path."
+    }
+    return $true
+}
+
+function Copy-InstallPrivateFile([string]$Source, [string]$Destination) {
+    $private = [Security.AccessControl.FileSecurity]::new()
+    $private.SetAccessRuleProtection($true, $false)
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $private.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user, 'FullControl', 'Allow'))
+    # Secure the empty file while exclusively open, before copying any credentials.
+    $empty = [IO.File]::Open($Destination, 'CreateNew', 'Write', 'None')
+    try { Set-Acl -LiteralPath $Destination -AclObject $private -ErrorAction Stop }
+    finally { $empty.Dispose() }
+    [IO.File]::Copy($Source, $Destination, $true)
+}
+
 function Start-InstallTransaction([string]$InstallDir, [string[]]$Paths, [object[]]$Tasks, [object[]]$LegacyProcesses = @()) {
     $backup = Join-Path $InstallDir ('configuration-backups\stack-install-' + [Guid]::NewGuid().ToString('N'))
     [void][IO.Directory]::CreateDirectory($backup)
     $files = @()
     foreach ($target in @($Paths | Select-Object -Unique)) {
         $target = [IO.Path]::GetFullPath($target)
-        $exists = [IO.File]::Exists($target)
+        $exists = Test-InstallTransactionFile $target
         $saved = Join-Path $backup ('file-' + $files.Count)
-        if ($exists) { [IO.File]::Copy($target, $saved, $false) }
-        $files += [pscustomobject]@{ target=$target; existed=$exists; backup=$saved; sha256=$(if ($exists) { Get-WatchdogFileSha256 $saved } else { '' }) }
+        $access = $null
+        if ($exists) {
+            $access = (Get-Acl -LiteralPath $target -ErrorAction Stop).GetSecurityDescriptorSddlForm('Access')
+            Copy-InstallPrivateFile $target $saved
+        }
+        $files += [pscustomobject]@{ target=$target; existed=$exists; backup=$saved; accessSddl=$access; sha256=$(if ($exists) { Get-WatchdogFileSha256 $saved } else { '' }) }
     }
     $transaction = [pscustomobject]@{ schemaVersion=1; installDir=$InstallDir; backupPath=$backup; files=$files; tasks=@($Tasks); disabledTasks=@(); createdTasks=@(); legacyProcesses=@($LegacyProcesses); stoppedLegacyProcesses=@(); completed=$false }
     [IO.File]::WriteAllText((Join-Path $backup 'transaction.json'), ($transaction | ConvertTo-Json -Depth 30), [Text.UTF8Encoding]::new($false))
@@ -424,6 +466,42 @@ function Restore-InstallDatabaseSnapshot($Files) {
     }
 }
 
+function Restore-InstallTransactionFile($Item) {
+    $target = [string]$Item.target
+    $exists = Test-InstallTransactionFile $target
+    if (-not $exists -and -not $Item.existed) { return }
+    if ($exists -and $Item.existed -and (Get-WatchdogFileSha256 $target) -eq $Item.sha256) { return }
+
+    # The transaction knows the original bytes but cannot identify the last writer.
+    # Displace the actual file on its own volume, including external policy files.
+    $recovery = "$target.devspace-recovery-$([guid]::NewGuid().ToString('N')).bak"
+    if ($Item.existed) {
+        $stage = "$recovery.tmp"
+        Copy-InstallPrivateFile $Item.backup $stage
+        try {
+            if ((Get-WatchdogFileSha256 $stage) -ne $Item.sha256) { throw "Rollback backup changed: $($Item.backup)" }
+            if (-not $exists) {
+                if ($Item.accessSddl) {
+                    $access = [Security.AccessControl.FileSecurity]::new()
+                    $access.SetSecurityDescriptorSddlForm($Item.accessSddl, 'Access')
+                    # Persist just the DACL without requesting the Windows audit privilege.
+                    if ($PSVersionTable.PSEdition -eq 'Desktop') { [IO.File]::SetAccessControl($stage, $access) }
+                    else { [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]::new($stage), $access) }
+                }
+                [IO.File]::Move($stage, $target)
+                return
+            }
+            [IO.File]::Replace($stage, $target, $recovery)
+        } catch {
+            if ([IO.File]::Exists($recovery)) { Write-Warning "Rollback retained $recovery after a restore failure." }
+            throw
+        } finally { if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) } }
+    } else {
+        [IO.File]::Move($target, $recovery)
+    }
+    Write-Warning "Rollback preserved the displaced file at $recovery"
+}
+
 function Undo-InstallTransaction($Transaction) {
     # Verify every backup before restoring any byte.
     foreach ($item in $Transaction.files) {
@@ -440,8 +518,7 @@ function Undo-InstallTransaction($Transaction) {
     }
     Restore-InstallDatabaseSnapshot @($Transaction.files | Where-Object { $_.database })
     foreach ($item in @($Transaction.files | Where-Object { -not $_.database })) {
-        if ($item.existed) { [IO.File]::Copy($item.backup, $item.target, $true) }
-        elseif ([IO.File]::Exists($item.target)) { [IO.File]::Delete($item.target) }
+        Restore-InstallTransactionFile $item
     }
     foreach ($snapshot in $Transaction.tasks) {
         if ($snapshot.name -notin $Transaction.disabledTasks) { continue }
@@ -453,20 +530,51 @@ function Undo-InstallTransaction($Transaction) {
     }
 }
 
-function Restore-InstallLegacyTaskBackups($Manifest, [string]$BackupPath, [string]$InstallDir, [switch]$StartPreviouslyRunning) {
-    foreach ($snapshot in @($Manifest.legacyTasks)) {
+function Get-InstallOwnedLegacyTask([string]$Name, [string]$TaskPath, [string]$InstallDir) {
+    if ($Name -notmatch '^[A-Za-z0-9 _.()-]{1,100}$') { throw 'Invalid legacy task backup identity.' }
+    $query = @{ TaskName=$Name; ErrorAction='Stop' }
+    if ($TaskPath) { $query.TaskPath = $TaskPath }
+    try { $current = @(Get-ScheduledTask @query) }
+    catch { if ($_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound*') { return }; throw }
+    if ($current.Count -eq 0) { return }
+    if ($current.Count -ne 1 -or $current[0].TaskName -ne $Name -or ($TaskPath -and $current[0].TaskPath -ne $TaskPath) -or
+        -not (Test-InstallTaskIdentity $current[0] $InstallDir)) { throw 'Current legacy task has an unknown owner.' }
+    return $current[0]
+}
+
+function Get-InstallLegacyTaskRestorePlan($Snapshots, [string]$BackupPath, [string]$InstallDir) {
+    foreach ($snapshot in $Snapshots) {
         if ([string]$snapshot.name -notmatch '^[A-Za-z0-9 _.()-]{1,100}$' -or [string]$snapshot.xml -ne "$($snapshot.name).xml") { throw 'Invalid legacy task backup identity.' }
         $xmlPath = Join-Path $BackupPath ([string]$snapshot.xml)
-        if (-not [IO.File]::Exists($xmlPath) -or (Get-WatchdogFileSha256 $xmlPath) -ne [string]$snapshot.sha256) { throw 'Legacy task backup is missing or corrupt.' }
-        $xmlText = [IO.File]::ReadAllText($xmlPath)
+        if (-not [IO.File]::Exists($xmlPath)) { throw 'Legacy task backup is missing or corrupt.' }
+        $handle = [IO.File]::Open($xmlPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        try {
+            if ((Get-WatchdogFileSha256 $xmlPath) -ne [string]$snapshot.sha256) { throw 'Legacy task backup is missing or corrupt.' }
+            $xmlText = [IO.File]::ReadAllText($xmlPath)
+        } finally { $handle.Dispose() }
         [xml]$xml = $xmlText
+        $actionNodes = @($xml.Task.Actions.ChildNodes | Where-Object NodeType -eq 'Element')
+        if ($actionNodes.Count -ne 1 -or $actionNodes[0].LocalName -ne 'Exec') { throw 'Legacy task XML has unsupported actions.' }
         $actions = @($xml.Task.Actions.Exec | ForEach-Object { [pscustomobject]@{Execute=[string]$_.Command;Arguments=[string]$_.Arguments} })
         if (-not (Test-InstallTaskIdentity ([pscustomobject]@{Actions=$actions}) $InstallDir)) { throw 'Legacy task XML targets another installation.' }
-        $current = Get-ScheduledTask -TaskName $snapshot.name -TaskPath $snapshot.path -ErrorAction SilentlyContinue
-        if ($current -and -not (Test-InstallTaskIdentity $current $InstallDir)) { throw 'Current legacy task has an unknown owner.' }
-        Register-ScheduledTask -TaskName $snapshot.name -TaskPath $snapshot.path -Xml $xmlText -Force -ErrorAction Stop | Out-Null
+        [void](Get-InstallOwnedLegacyTask $snapshot.name $snapshot.path $InstallDir)
+        [pscustomobject]@{snapshot=$snapshot; xml=$xmlText}
+    }
+}
+
+function Restore-InstallLegacyTasks($Plan, [string]$InstallDir, [switch]$StartPreviouslyRunning) {
+    foreach ($item in $Plan) {
+        $snapshot = $item.snapshot
+        [void](Get-InstallOwnedLegacyTask $snapshot.name $snapshot.path $InstallDir)
+        Register-ScheduledTask -TaskName $snapshot.name -TaskPath $snapshot.path -Xml $item.xml -Force -ErrorAction Stop | Out-Null
         if ($snapshot.enabled) { Enable-ScheduledTask -TaskName $snapshot.name -TaskPath $snapshot.path -ErrorAction Stop | Out-Null }
         else { Disable-ScheduledTask -TaskName $snapshot.name -TaskPath $snapshot.path -ErrorAction Stop | Out-Null }
         if ($StartPreviouslyRunning -and $snapshot.enabled -and $snapshot.running) { Start-ScheduledTask -TaskName $snapshot.name -TaskPath $snapshot.path -ErrorAction Stop }
     }
+}
+
+# Older installed Tray scripts can still call this helper during a partial runtime update.
+function Restore-InstallLegacyTaskBackups($Manifest, [string]$BackupPath, [string]$InstallDir, [switch]$StartPreviouslyRunning) {
+    $plan = @(Get-InstallLegacyTaskRestorePlan $Manifest.legacyTasks $BackupPath $InstallDir)
+    Restore-InstallLegacyTasks $plan $InstallDir -StartPreviouslyRunning:$StartPreviouslyRunning
 }

@@ -2211,6 +2211,7 @@ function Start-WatchdogManagedService([string]$Service, [string]$ConfigPath, $Co
                 if (-not [System.IO.File]::Exists($cli)) { throw "DevSpace CLI is missing: $cli" }
                 $caps = Get-WatchdogProperty (Get-WatchdogProperty $Config "capabilities" $null) "devspace" $null
                 $environment = @{
+                    DEVSPACE_CONFIG_DIR = $stateDir
                     PORT = [string]$Config.port
                     DEVSPACE_TRUST_PROXY = "true"
                     DEVSPACE_PUBLIC_BASE_URL = [string]$Config.publicBaseUrl
