@@ -519,6 +519,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
 
 Before stopping the Tray, the recovery command checks the recorded login command and verifies the hashes and ownership of all legacy task definitions it will restore. A changed login command or invalid task backup requires investigation. Normal uninstall performs the same checks for the tasks it will restore.
 
+Run either command with `-WhatIf` to check the current login entry and the legacy tasks selected for recovery while the Tray is running. Repeat the preview after resolving any reported conflict. Testing whether the restored services start requires an actual recovery.
+
 Recovery saves the current settings, restores the backed-up configuration and login command, and reapplies the recorded legacy task states. Use `-DoNotStartLegacyWatchdog` to restore without starting a legacy watchdog cycle. For a whole-stack rollback, the DevSpace database and Hermes profile data need their own verified backups.
 
 ## 19. TYO pilot checklist

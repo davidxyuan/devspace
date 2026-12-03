@@ -82,12 +82,14 @@ if ($taskName -and [string]$manifest.legacyTaskXml) {
     }
 }
 
-if ($PSCmdlet.ShouldProcess($InstallDir, "stop Tray, restore pre-Tray configuration, and re-enable the legacy watchdog")) {
-    $restoreLease = Enter-StackOperation $InstallDir
+$applyRestore = $PSCmdlet.ShouldProcess($InstallDir, "stop Tray, restore pre-Tray configuration, and re-enable the legacy watchdog")
+if ($applyRestore -or $WhatIfPreference) {
+    $restoreLease = if ($applyRestore) { Enter-StackOperation $InstallDir }
     try {
     $runPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
     Assert-InstallTrayAutostart $manifest $runPath
     $taskPlan = @(Get-InstallLegacyTaskRestorePlan $taskSnapshots $BackupPath $InstallDir)
+    if (-not $applyRestore) { return }
     $bootstrap = Join-Path $InstallDir "devspace-watchdog-bootstrap.ps1"
     $launcher = Join-Path $InstallDir "run-devspace-watchdog-tray-hidden.vbs"
     if ([System.IO.File]::Exists($bootstrap)) {

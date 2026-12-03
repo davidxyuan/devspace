@@ -210,6 +210,8 @@ if ($Once -and (Test-Path -LiteralPath $disableMarker)) { exit 0 }
         $currentTask = $null
         function Get-ScheduledTask { param($TaskName,$TaskPath,$ErrorAction) if ($currentTask) { $currentTask } }
         foreach ($script in @('restore-old-watchdog.ps1','uninstall-devspace-watchdog-tray.ps1')) {
+            try { & (Join-Path $PSScriptRoot $script) -InstallDir $instance -WhatIf; throw 'Preview accepted an invalid task backup.' }
+            catch { if ($_.Exception.Message -notmatch 'Legacy task backup is missing or corrupt') { throw } }
             try { & (Join-Path $PSScriptRoot $script) -InstallDir $instance -Confirm:$false; throw 'Expected invalid backup rejection.' }
             catch { if ($_.Exception.Message -notmatch 'Legacy task backup is missing or corrupt') { throw } }
         }

@@ -448,7 +448,17 @@ End Class
         }
         function Set-ItemProperty { throw 'Unexpected registry write' }
         function Remove-ItemProperty { throw 'Unexpected registry removal' }
-        foreach ($name in @('uninstall-devspace-watchdog-tray.ps1','restore-old-watchdog.ps1')) {
+        $recoveryScripts = @('uninstall-devspace-watchdog-tray.ps1','restore-old-watchdog.ps1')
+        [IO.File]::WriteAllText($bootstrap, $stopSentinel)
+        foreach ($name in $recoveryScripts) {
+            $path = Join-Path $PSScriptRoot $name
+            $fixtureKey.value = 'changed launcher'
+            Assert-Throws "$name previews a conflicting login command" { & $path -InstallDir $fixtureRoot -WhatIf } 'autostart.*changed'
+            $fixtureKey.value = $manifest.runValue
+            & $path -InstallDir $fixtureRoot -WhatIf
+        }
+        Assert-True 'recovery previews do not create a lease directory' (-not [IO.Directory]::Exists((Join-Path $fixtureRoot 'stack-management')))
+        foreach ($name in $recoveryScripts) {
             [IO.File]::WriteAllText($bootstrap, $stopSentinel)
             $path = Join-Path $PSScriptRoot $name
             foreach ($value in @('changed launcher','',$null)) {

@@ -71,8 +71,9 @@ foreach ($original in $retiredBackups) {
     if ([System.IO.File]::Exists($target) -and (Get-TrayFileSha256 $target) -ne [string]$original.sha256) { throw "Retired file was replaced after installation; refusing to overwrite $target." }
 }
 
-if ($PSCmdlet.ShouldProcess($InstallDir, "uninstall DevSpace Watchdog Tray without stopping managed services")) {
-    $uninstallLease = Enter-StackOperation $InstallDir
+$applyUninstall = $PSCmdlet.ShouldProcess($InstallDir, "uninstall DevSpace Watchdog Tray without stopping managed services")
+if ($applyUninstall -or $WhatIfPreference) {
+    $uninstallLease = if ($applyUninstall) { Enter-StackOperation $InstallDir }
     try {
     $runPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
     Assert-InstallTrayAutostart $record $runPath
@@ -82,6 +83,7 @@ if ($PSCmdlet.ShouldProcess($InstallDir, "uninstall DevSpace Watchdog Tray witho
             [void](Get-InstallOwnedLegacyTask $record.legacyTaskName '' $InstallDir)
         }
     }
+    if (-not $applyUninstall) { return }
     $bootstrap = Join-Path $InstallDir "devspace-watchdog-bootstrap.ps1"
     if ([System.IO.File]::Exists($bootstrap)) {
         & $bootstrap -Mode Stop -ConfigPath (Join-Path $InstallDir "devspace-watchdog.config.json")
