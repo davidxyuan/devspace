@@ -14,8 +14,6 @@ const {
   parseArgs,
 } = require("./update-installed-watchdog-runtime.cjs");
 const updaterSource = fs.readFileSync(path.join(__dirname, "update-installed-watchdog-runtime.cjs"), "utf8");
-assert.match(updaterSource, /Kaspersky Endpoint Security is active; batch updater Apply is disabled before any file writes/,
-  "Kaspersky-managed machines must fail closed before batch mutation");
 
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "devspace-node-runtime-update-test-"));
@@ -123,8 +121,10 @@ async function delegationChecks() {
   const vm = require("node:vm");
   const installDir = path.resolve(os.tmpdir(), "runtime fixture-'$();-測試");
   const sourceDir = path.resolve(__dirname);
-  for (const scenario of ["preview", "healthy", "invalid-port", "guard", "health", "child-failure", "spawn-failure"]) {
+  for (const scenario of ["preview", "guarded-preview", "healthy", "invalid-port", "guard", "health", "child-failure", "spawn-failure"]) {
     const invocations = [];
+    const messages = [];
+    const preview = scenario === "preview" || scenario === "guarded-preview";
     const config = {machineSlug: "fixture"};
     if (scenario === "preview") config.controlCenter = {dashboardPort: "18777"};
     if (scenario === "invalid-port") config.controlCenter = {dashboardPort: 0};
@@ -134,9 +134,9 @@ async function delegationChecks() {
         assert.equal(port, scenario === "preview" ? 18777 : 8777);
         if (scenario === "health") throw new Error("fixture unhealthy");
       },
-      guarded: () => scenario === "guard",
+      guarded: () => scenario === "guard" || scenario === "guarded-preview",
     };
-    const context = vm.createContext({module: {exports: {}}, __dirname, process, Buffer, console: {log() {}}, fixture,
+    const context = vm.createContext({module: {exports: {}}, __dirname, process, Buffer, console: {log: message => messages.push(message)}, fixture,
       require: name => name === "node:child_process" ? {spawnSync(command, args, options) {
         invocations.push({command, args: Array.from(args), options});
         return scenario === "spawn-failure" ? {error: new Error("fixture cannot spawn")}
@@ -144,7 +144,7 @@ async function delegationChecks() {
       }} : require(name)});
     vm.runInContext(updaterSource + "\nbuildPlan=fixture.plan; stableHealth=fixture.health; kasperskyEndpointSecurityActive=fixture.guarded; module.exports.main=main;", context);
     const argv = ["--install-dir", installDir, "--source-dir", sourceDir, "--expected-machine-slug", "fixture", "--allow-hermes-busy"];
-    if (scenario !== "preview") argv.push("--apply");
+    if (!preview) argv.push("--apply");
     let failure, result;
     try { result = await context.module.exports.main(argv); } catch (error) { failure = error; }
     if (scenario === "invalid-port") {
@@ -152,10 +152,20 @@ async function delegationChecks() {
       assert.equal(invocations.length, 0);
       continue;
     }
-    if (["preview", "guard", "health"].includes(scenario)) {
+    if (preview) {
+      assert.ifError(failure);
+      assert.equal(result.changed, 1);
+      assert.equal(result.routerRestartRequired, true);
+      assert.equal(invocations.length, 0);
+      if (scenario === "guarded-preview") {
+        assert.match(messages.at(-1), /Kaspersky.*disabled/);
+        assert.doesNotMatch(messages.join("\n"), /Re-run with --apply/i);
+      } else assert.match(messages.at(-1), /Re-run with --apply/);
+      continue;
+    }
+    if (["guard", "health"].includes(scenario)) {
       assert.equal(invocations.length, 0, `${scenario}: must not invoke a mutation`);
-      if (scenario !== "preview") assert.match(failure?.message || "", scenario === "guard" ? /Kaspersky/ : /fixture unhealthy/);
-      else { assert.ifError(failure); assert.equal(result.changed, 1); }
+      assert.match(failure?.message || "", scenario === "guard" ? /Kaspersky.*disabled/ : /fixture unhealthy/);
       continue;
     }
     assert.equal(invocations.length, 1);

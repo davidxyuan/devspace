@@ -39,8 +39,19 @@ Assert-Contains 'restarts only changed backend router' "Restart-WatchdogManagedS
 Assert-Contains 'restores payload on update failure' 'payload was restored'
 Assert-Contains 'requires explicit apply' 'if (-not $Apply)'
 Assert-Contains 'detects Kaspersky before batch mutation' 'function Test-UpdateKasperskyEndpointSecurity'
-Assert-Contains 'blocks Kaspersky-managed Apply before writes' 'Kaspersky Endpoint Security is active; batch updater Apply is disabled before any file writes'
-if ($source.IndexOf('if (Test-UpdateKasperskyEndpointSecurity)') -gt $source.IndexOf('$backupDir = Join-Path')) { throw 'Kaspersky guard must run before backup/copy mutation.' }
+Assert-Contains 'checks protection for preview and apply' '$applyRestriction = if (Test-UpdateKasperskyEndpointSecurity)'
+Assert-Contains 'blocks restricted Apply' 'if ($applyRestriction) { throw $applyRestriction }'
+if ($source.IndexOf('throw $applyRestriction') -gt $source.IndexOf('$lease = Enter-StackOperation')) { throw 'Restricted Apply must stop before acquiring the lease.' }
+& {
+    $preview = $ast.Find({param($node) $node -is [Management.Automation.Language.IfStatementAst] -and $node.Clauses[0].Item1.Extent.Text -eq '-not $Apply'}, $true)
+    $Apply = $false
+    foreach ($applyRestriction in @('Batch updates are disabled.', $null)) {
+        $message = & ([scriptblock]::Create($preview.Extent.Text)) 6>&1 | Out-String
+        if ($applyRestriction) {
+            if (-not $message.Contains($applyRestriction) -or $message.Contains('Re-run with')) { throw 'Restricted preview suggested applying the update.' }
+        } elseif (-not $message.Contains('Re-run with -Apply')) { throw 'Eligible preview omitted the apply command.' }
+    }
+}
 Assert-NotContains 'does not disable legacy scheduled task' 'Disable-ScheduledTask'
 Assert-NotContains 'does not unregister legacy scheduled task' 'Unregister-ScheduledTask'
 Assert-Contains 'migrates only verified supervisor action' 'Convert-InstallSupervisorTaskAction $InstallDir'
