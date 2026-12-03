@@ -9,7 +9,7 @@ const { once } = require("node:events");
 (async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "devspace-router-usage-"));
   const configPath = path.join(root, "config.json"), usagePath = path.join(root, "router-request-usage.json");
-  const backend = http.createServer((req, res) => res.end("ok"));
+  const backend = http.createServer((req, res) => res.end(req.url));
   backend.listen(0, "127.0.0.1"); await once(backend, "listening");
   const reservation = http.createServer(); reservation.listen(0, "127.0.0.1"); await once(reservation, "listening");
   const port = reservation.address().port; await new Promise(resolve => reservation.close(resolve));
@@ -78,7 +78,13 @@ const { once } = require("node:events");
     state=await usage(); assert.match(state.error,/preserved/); assert.equal(state.persistenceEnabled,false);
     await request("/usage/devspace_chatgpt/mcp",domain); await usage();
     assert.equal(fs.readFileSync(usagePath,"utf8"),"{broken history","corruption must not be silently replaced with zeros");
-    console.log("PASS: Router request usage classification, restart/domain isolation, calendar windows, retention, write recovery and corrupt-history preservation.");
+    for (const service of ["hermes_chatgpt", "devspace_chatgpt"]) {
+      const metadataPath = "/.well-known/oauth-protected-resource/usage/" + service + "/mcp?version=1";
+      const response = await fetch("http://127.0.0.1:" + port + metadataPath);
+      assert.equal(response.headers.get("x-mcp-router-target"), service);
+      assert.equal(await response.text(), metadataPath, "forward the full resource metadata path and query");
+    }
+    console.log("PASS: Router resource discovery, request usage classification, restart/domain isolation, calendar windows, retention, write recovery and corrupt-history preservation.");
   } finally {
     await stop(); await new Promise(resolve=>backend.close(resolve));
     assert(path.resolve(root).startsWith(path.resolve(os.tmpdir())+path.sep) && path.basename(root).startsWith("devspace-router-usage-"));
