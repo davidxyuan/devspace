@@ -49,7 +49,11 @@ const fetch = async (url, options) => {
   if (url.includes("registry.npmjs.org")) body = { name: "@waishnav/devspace", bin: { devspace: "dist/cli.js" }, version: "1.0.5", dist: { integrity: "sha512-YWJjZA==" }, gitHead: nextHead };
   else if (url.endsWith("/releases/latest")) body = { tag_name: pmRelease && url.includes("hermes-agent") ? "v0.22.2" : "v2026.8.31" };
   else if (url.includes("/commits/")) body = { sha: nextHead };
-  else if (url.includes("/compare/")) body = { status: compareStatus };
+  else if (url.includes("/compare/")) {
+    body = { status: compareStatus };
+    const page = new URL(url).searchParams.get("page");
+    if (!page || page === "1") body.files = [{ patch: "x".repeat(2 * 1024 * 1024) }];
+  }
   else if (url.includes("/contents/")) body = { encoding: "base64", content: Buffer.from(url.includes("package.json") ? JSON.stringify({ version: "1.0.5" }) : `version = "${url.includes("hermes-agent") ? pmRelease ? "0.0.0" : "0.21.0" : "0.5.1"}"`).toString("base64") };
   else throw new Error(`Unexpected URL ${url}`);
   return { ok: true, text: async () => JSON.stringify(body) };
@@ -104,7 +108,7 @@ function hermesStagingPlan(inventory, id, actionId) {
   assert.doesNotMatch(JSON.stringify(i), /SECRET|user:|PASSWORD/);
 
   i = await collect({ checkLatest: true });
-  assert.equal(action(i, "devspace-tray-fork", "update").enabled, true);
+  assert.equal(action(i, "devspace-tray-fork", "update").enabled, true, "a large first-page file diff must not hide a verified forward update");
   assert.equal(component(i, "hermes-agent").latest.tag, "v2026.8.31");
   assert.equal(component(i, "hermes-agent").latest.version, "0.21.0");
   const calls = networkCalls;

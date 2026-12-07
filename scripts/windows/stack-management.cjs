@@ -185,7 +185,8 @@ async function latestSource(source, installed, fetcher) {
   }
   let comparison = installed.source?.head === commit.sha ? "identical" : "unknown";
   if (installed.source?.head && comparison !== "identical" && (!sourceProblem(installed.id, installed.source) || installed.source.historical)) {
-    const compare = await requestJson(`${base}/compare/${installed.source.head}...${commit.sha}`, fetcher);
+    // GitHub includes the file diff only on page one. Every page reports the full comparison status.
+    const compare = await requestJson(`${base}/compare/${installed.source.head}...${commit.sha}?per_page=1&page=2`, fetcher);
     comparison = ["ahead", "behind", "diverged", "identical"].includes(compare.status) ? compare.status : "unknown";
   }
   return { version: version || null, tag, commit: commit.sha, url: `https://github.com/${source.repository}/${tag ? `releases/tag/${encodeURIComponent(tag)}` : `commit/${commit.sha}`}`, comparison };
