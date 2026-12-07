@@ -95,6 +95,7 @@ function httpJson({ port, method = "GET", pathname = "/api/status", body, timeou
     const request = http.request({ hostname: "127.0.0.1", port, path: pathname, method, timeout: timeoutMs,
       headers: payload ? { "content-type": "application/json", "content-length": payload.length } : undefined }, response => {
       const chunks = [];
+      response.on("error", reject);
       response.on("data", chunk => chunks.push(chunk));
       response.on("end", () => {
         const text = Buffer.concat(chunks).toString("utf8");
@@ -102,7 +103,7 @@ function httpJson({ port, method = "GET", pathname = "/api/status", body, timeou
         try { resolve(JSON.parse(text)); } catch { reject(new Error(`${method} ${pathname} returned invalid JSON.`)); }
       });
     });
-    request.on("timeout", () => request.destroy(new Error(`${method} ${pathname} timed out.`)));
+    request.on("timeout", () => request.destroy(Object.assign(new Error(`${method} ${pathname} timed out.`), { code: "ETIMEDOUT" })));
     request.on("error", reject);
     if (payload) request.write(payload);
     request.end();
@@ -120,8 +121,13 @@ async function stableHealth(port, allowHermesBusy, attempts = 5) {
   let consecutive = 0;
   let last;
   for (let i = 0; i < attempts; i++) {
-    last = await httpJson({ port });
-    const ok = ["devspace", "hermes", "router", "ngrok"].every(name => serviceAcceptable(name, last.services?.[name], allowHermesBusy));
+    try {
+      last = await httpJson({ port });
+    } catch (error) {
+      if (!["ETIMEDOUT", "ECONNRESET", "ECONNREFUSED"].includes(error.code) || i + 1 === attempts) throw error;
+      last = undefined;
+    }
+    const ok = last !== undefined && ["devspace", "hermes", "router", "ngrok"].every(name => serviceAcceptable(name, last.services?.[name], allowHermesBusy));
     if (ok) { consecutive++; if (consecutive >= 2) return last; }
     else consecutive = 0;
     if (i + 1 < attempts) await new Promise(resolve => setTimeout(resolve, 500));
@@ -195,4 +201,4 @@ async function main(argv = process.argv.slice(2)) {
 if (require.main === module) {
   main().catch(error => { console.error(error?.stack || String(error)); process.exitCode = 1; });
 }
-module.exports = { PAYLOAD_FILES, BACKEND_FILES, ALL_FILES, sha256File, contentEqual, supervisorTaskName, buildPlan, serviceAcceptable, parseArgs, kasperskyEndpointSecurityActive, applyWithPowerShell };
+module.exports = { PAYLOAD_FILES, BACKEND_FILES, ALL_FILES, sha256File, contentEqual, supervisorTaskName, buildPlan, serviceAcceptable, stableHealth, parseArgs, kasperskyEndpointSecurityActive, applyWithPowerShell };
