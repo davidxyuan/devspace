@@ -11,6 +11,7 @@ const {
   supervisorTaskName,
   buildPlan,
   serviceAcceptable,
+  stableHealth,
   parseArgs,
 } = require("./update-installed-watchdog-runtime.cjs");
 const updaterSource = fs.readFileSync(path.join(__dirname, "update-installed-watchdog-runtime.cjs"), "utf8");
@@ -183,4 +184,32 @@ async function delegationChecks() {
   }
   console.log("PASS: preview, guarded apply, shared PowerShell delegation, literal paths, and child failure propagation.");
 }
-delegationChecks().catch(error => { console.error(error); process.exitCode = 1; });
+async function healthRetryChecks() {
+  const http = require("node:http");
+  const { once } = require("node:events");
+  const services = Object.fromEntries(["devspace", "hermes", "router", "ngrok"]
+    .map(name => [name, { enabled: true, healthy: true }]));
+  let replies = ["healthy", "timeout", "healthy", "healthy"];
+  const server = http.createServer((request, response) => {
+    const reply = replies.shift();
+    if (reply === "timeout") return;
+    if (reply === "disconnect") return request.socket.destroy();
+    response.end(reply === "healthy" ? JSON.stringify({ services }) : "invalid status");
+  });
+  server.listen(0, "127.0.0.1");
+  try {
+    await once(server, "listening");
+    const port = server.address().port;
+    assert.deepEqual((await stableHealth(port, false, 4)).services, services);
+    assert.deepEqual(replies, [], "a timeout must break consecutive healthy readings");
+    replies = ["disconnect", "disconnect", "healthy"];
+    await assert.rejects(stableHealth(port, false, 2), { code: "ECONNRESET" });
+    assert.equal(replies.length, 1, "retries must stop at the configured limit");
+    replies = ["invalid", "healthy", "healthy"];
+    await assert.rejects(stableHealth(port, false, 3), /invalid JSON/);
+    assert.equal(replies.length, 2, "an invalid dashboard response must be reported immediately");
+  } finally {
+    server.close();
+  }
+}
+delegationChecks().then(healthRetryChecks).catch(error => { console.error(error); process.exitCode = 1; });
