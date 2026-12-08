@@ -6,7 +6,7 @@ const path = require("node:path");
 const os = require("node:os");
 const crypto = require("node:crypto");
 const { execFileSync, execFile } = require("node:child_process");
-const { collectInventory, planComponentAction, executeComponentAction } = require("./stack-management.cjs");
+const { collectInventory, currentComponentActions, planComponentAction: planAtTime, executeComponentAction } = require("./stack-management.cjs");
 
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), "devspace-management-test-"));
 const installDir = path.join(temp, "installation");
@@ -59,6 +59,7 @@ const fetch = async (url, options) => {
   return { ok: true, text: async () => JSON.stringify(body) };
 };
 const collect = (extra = {}) => collectInventory({ ...base, fetch, cache, now: () => clock, ...extra });
+const planComponentAction = (req, inventory, context) => planAtTime(req, inventory, { ...context, now: () => clock });
 const component = (i, id) => i.components.find((c) => c.id === id);
 const action = (i, id, name) => component(i, id).actions.find((a) => a.id === name);
 const request = (i, id, name) => ({ componentId: id, action: name, expectedRevision: i.revision });
@@ -507,6 +508,17 @@ function hermesStagingPlan(inventory, id, actionId) {
   clock += 16 * 60 * 1000;
   i = await collect({ checkLatest: true });
   const npmPlan = planComponentAction(request(i, "devspace-official", "install"), i);
+  const official = component(i, "devspace-official");
+  const checked = Date.parse(official.latest.checkedAt);
+  const expiry = checked + 15 * 60 * 1000;
+  assert.ok(currentComponentActions(official, expiry - 1).find(a => a.id === "install").enabled);
+  for (const now of [checked - 1, expiry]) {
+    assert.equal(currentComponentActions(official, now).find(a => a.id === "install").enabled, false);
+    assert.throws(() => planAtTime(request(i, official.id, "install"), i, { now: () => now }), /重新檢查更新/);
+  }
+  assert.deepEqual(currentComponentActions(component(i, "tray"), expiry), component(i, "tray").actions);
+  const bundled = { id: "devspace-tray-fork", latest: official.latest, actions: [{ id: "install", enabled: true }, { id: "update", enabled: true }] };
+  assert.deepEqual(currentComponentActions(bundled, expiry).map(a => a.enabled), [true, false]);
   let badIntegrity = false;
   const npmRun = async (command, args) => {
     if (args.includes("--prefix")) {
