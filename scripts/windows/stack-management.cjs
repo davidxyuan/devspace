@@ -197,14 +197,18 @@ function latestIsCurrent(latest, now, maxAge = TTL) {
   return latest?.state === "current" && age >= 0 && age < maxAge;
 }
 
-function currentComponentActions(component, now = Date.now()) {
-  const actions = component.actions || [];
-  if (!SOURCES[component.id] || latestIsCurrent(component.latest, now)) return actions;
-  return actions.map(action => {
+function currentComponentView(component, now = Date.now()) {
+  if (!SOURCES[component.id] || latestIsCurrent(component.latest, now)) return component;
+  const latest = component.latest?.state === "current" ? { ...component.latest, state: "stale" } : component.latest;
+  const actions = (component.actions || []).map(action => {
     // Installing the bundled Tray needs no remote version check.
     if (!action.enabled || (component.id === "devspace-tray-fork" && action.id === "install")) return action;
     return { ...action, enabled: false, reason: "版本資訊已過期或無法驗證；請重新檢查更新。" };
   });
+  return { ...component, latest, actions };
+}
+function currentComponentActions(component, now) {
+  return currentComponentView(component, now).actions || [];
 }
 function newerVersion(a, b) {
   if (!VERSION.test(a || "") || !VERSION.test(b || "") || a.includes("-") || b.includes("-")) return null;
@@ -518,4 +522,4 @@ async function executeComponentAction(plan, callbacks = {}) {
   return { candidate, activation: result ?? null };
 }
 
-module.exports = { collectInventory, currentComponentActions, planComponentAction, executeComponentAction };
+module.exports = { collectInventory, currentComponentActions, currentComponentView, planComponentAction, executeComponentAction };

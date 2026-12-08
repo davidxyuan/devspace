@@ -5,7 +5,27 @@ $script:managementDirectory = Join-Path $script:stackInstallDir 'stack-managemen
 
 function Get-CachedStackInventory {
     $path = Join-Path $script:managementDirectory 'inventory.json'
-    try { return Read-WatchdogJson $path } catch { return [pscustomobject]@{schemaVersion=1;revision='';components=@();blockers=@();checkedAt=$null} }
+    try { $inventory = Read-WatchdogJson $path } catch { return [pscustomobject]@{schemaVersion=1;revision='';components=@();blockers=@();checkedAt=$null} }
+    # Host polling reads the file without starting Setup. Apply the same 15-minute window here.
+    $now = [DateTimeOffset]::UtcNow
+    foreach ($component in $inventory.components) {
+        if ($component.id -notin @('devspace-official','devspace-tray-fork','hermes-gpt','hermes-agent')) { continue }
+        if ($component.latest.state -eq 'current') {
+            $checked = [DateTimeOffset]::MinValue
+            $stamp = $component.latest.checkedAt
+            if ($stamp -is [datetime]) { $checked = [DateTimeOffset]$stamp }
+            else { [void][DateTimeOffset]::TryParse([string]$stamp, [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$checked) }
+            $age = ($now - $checked).TotalMinutes
+            if ($age -ge 0 -and $age -lt 15) { continue }
+            $component.latest.state = 'stale'
+        }
+        foreach ($action in $component.actions) {
+            if (!$action.enabled -or ($component.id -eq 'devspace-tray-fork' -and $action.id -eq 'install')) { continue }
+            $action.enabled = $false
+            $action | Add-Member -Force -NotePropertyName reason -NotePropertyValue 'Version information expired or could not be verified. Check for updates again.'
+        }
+    }
+    return $inventory
 }
 function Get-CachedStackJob {
     try {

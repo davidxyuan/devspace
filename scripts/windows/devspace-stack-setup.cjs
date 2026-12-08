@@ -59,7 +59,8 @@ function activeJob() {
 }
 function cachedInventory() {
   const inventory = readJson(inventoryPath) || { schemaVersion: 1, revision: "", checkedAt: null, refreshing: false, components: [], blockers: [] };
-  for (const component of inventory.components || []) component.actions = management.currentComponentActions(component);
+  const now = Date.now();
+  inventory.components = (inventory.components || []).map(component => management.currentComponentView(component, now));
   return inventory;
 }
 function configurationFingerprint() {

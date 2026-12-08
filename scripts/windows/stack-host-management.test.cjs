@@ -103,6 +103,36 @@ try {
     const proxyBase="http://127.0.0.1:"+jobs.readJson(hostReady).port+"/";
     let response=await request(proxyBase,"/api/components");
     assert.equal(response.status,200,response.text);assert.equal(response.data.components.length,12,"actual GET is forwarded through real PowerShell runspace");
+    const cachePath=path.join(installDir,"stack-management","inventory.json");
+    const originalCache=jobs.readJson(cachePath);
+    const now=Date.now();
+    const cases=[
+      ["devspace-official","install","current",now-14*60000,true,true,"current"],
+      ["devspace-official","install","current",now-900000,true,false,"stale"],
+      ["hermes-agent","migrate","current",now+60000,true,false,"stale"],
+      ["hermes-gpt","update","offline",now,false,false,"offline"],
+      ["devspace-tray-fork","install","current",null,true,true,"stale"],
+      ["devspace-tray-fork","update","current",null,true,false,"stale"],
+      ["tray","repair","unknown",null,true,true,"unknown"],
+    ];
+    try {
+      for (const [id, action, state, time, enabled, expectedEnabled, expectedState] of cases) {
+        const cache = structuredClone(originalCache);
+        const entry = cache.components.find(c => c.id === id);
+        entry.latest = {state, checkedAt: time === null ? null : new Date(time).toISOString()};
+        entry.actions = [{id: action, enabled, reason: enabled ? null : "existing blocker"}];
+        jobs.writeJson(cachePath, cache);
+        for (const [base, route] of [[proxyBase, "/fixture/status"], [managerBase, "/api/status"]]) {
+          const result = await request(base, route);
+          assert.equal(result.status, 200, result.text);
+          const view = result.data.inventory.components.find(c => c.id === id);
+          assert.equal(view.latest.state, expectedState, route + " " + id);
+          assert.equal(view.actions[0].enabled, expectedEnabled, route + " " + action);
+          if (!enabled) assert.equal(view.actions[0].reason, "existing blocker");
+        }
+        assert.deepEqual(jobs.readJson(cachePath), cache, "reading status leaves the cache intact");
+      }
+    } finally {jobs.writeJson(cachePath,originalCache);}
     fake=http.createServer((req,res)=>{
       fakeRequests.push({method:req.method,path:req.url});
       const send=value=>{res.writeHead(200,{"content-type":"application/json; charset=utf-8"});res.end(JSON.stringify(value))};
