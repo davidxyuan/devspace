@@ -192,6 +192,24 @@ async function latestSource(source, installed, fetcher) {
   return { version: version || null, tag, commit: commit.sha, url: `https://github.com/${source.repository}/${tag ? `releases/tag/${encodeURIComponent(tag)}` : `commit/${commit.sha}`}`, comparison };
 }
 function emptyLatest(reason = "尚未查詢；按檢查更新取得遠端版本。") { return { state: "unknown", version: null, tag: null, commit: null, url: null, checkedAt: null, reason }; }
+function latestIsCurrent(latest, now, maxAge = TTL) {
+  const age = now - Date.parse(latest?.checkedAt);
+  return latest?.state === "current" && age >= 0 && age < maxAge;
+}
+
+function currentComponentView(component, now = Date.now()) {
+  if (!SOURCES[component.id] || latestIsCurrent(component.latest, now)) return component;
+  const latest = component.latest?.state === "current" ? { ...component.latest, state: "stale" } : component.latest;
+  const actions = (component.actions || []).map(action => {
+    // Installing the bundled Tray needs no remote version check.
+    if (!action.enabled || (component.id === "devspace-tray-fork" && action.id === "install")) return action;
+    return { ...action, enabled: false, reason: "版本資訊已過期或無法驗證；請重新檢查更新。" };
+  });
+  return { ...component, latest, actions };
+}
+function currentComponentActions(component, now) {
+  return currentComponentView(component, now).actions || [];
+}
 function newerVersion(a, b) {
   if (!VERSION.test(a || "") || !VERSION.test(b || "") || a.includes("-") || b.includes("-")) return null;
   const aa = a.split(".").map(Number), bb = b.split(".").map(Number);
@@ -319,7 +337,7 @@ async function collectInventory(options = {}) {
     const previousMatches = previous && previous.source?.head === entry.source.head && previous.installedVersion === entry.installedVersion && sameRepository(previous.latest?.repository, source.repository) && previous.latest?.branch === source.branch;
     const cached = remoteCache[key] || (previousMatches && previous.latest.checkedAt ? previous.latest : null);
     entry.latest = cached ? { ...cached } : emptyLatest();
-    if (!options.checkLatest || (cached && now - Date.parse(cached.checkedAt) < (options.cacheTtlMs ?? TTL))) return;
+    if (!options.checkLatest || latestIsCurrent(cached, now, options.cacheTtlMs ?? TTL)) return;
     try {
       entry.latest = { state: "current", ...(await latestSource(source, entry, fetcher)), repository: source.repository, branch: source.branch, checkedAt, reason: null };
       remoteCache[key] = { ...entry.latest };
@@ -331,7 +349,7 @@ async function collectInventory(options = {}) {
     if (SOURCES[entry.id]) {
       const missing = entry.installState === "missing", problem = !missing ? sourceProblem(entry.id, entry.source) : null;
       if (problem && !entry.source.historical && entry.source.kind === "git") entry.latest.comparison = "unknown";
-      const latest = entry.latest, current = latest.state === "current" && now - Date.parse(latest.checkedAt) < TTL;
+      const latest = entry.latest, current = latestIsCurrent(latest, now);
       const updateAvailable = entry.source.kind === "npm" ? newerVersion(latest.version, entry.installedVersion) === true : latest.comparison === "ahead";
       const devspaceConflict = entry.id === "devspace-official" && activeRoot && !samePath(activeRoot, entry.path);
       const installReason = devspaceConflict ? "另一個 DevSpace 來源已啟用，禁止隱含切換。" : !installedConfig ? "請先使用一鍵安裝精靈設定工作目錄與連線。" : !current && entry.id !== "devspace-tray-fork" ? "先檢查更新，取得可驗證的安裝版本。" : null;
@@ -363,7 +381,7 @@ async function collectInventory(options = {}) {
 function planComponentAction(request, inventory, context = {}) {
   if (!request || !inventory || request.expectedRevision !== inventory.revision) throw new Error("安裝狀態已改變；請重新整理後再操作。");
   const component = inventory.components.find((c) => c.id === request.componentId);
-  const action = component?.actions.find((a) => a.id === request.action);
+  const action = component && currentComponentActions(component, context.now?.()).find((a) => a.id === request.action);
   if (!component || !action?.enabled) throw new Error(action?.reason || "此元件操作不受支援。");
   const installDir = safePath(context.installDir || inventory.installDir), packageRoot = safePath(context.packageRoot || inventory.packageRoot);
   if (!installDir || !packageRoot) throw new Error("缺少安裝位置。");
@@ -504,4 +522,4 @@ async function executeComponentAction(plan, callbacks = {}) {
   return { candidate, activation: result ?? null };
 }
 
-module.exports = { collectInventory, planComponentAction, executeComponentAction };
+module.exports = { collectInventory, currentComponentActions, currentComponentView, planComponentAction, executeComponentAction };

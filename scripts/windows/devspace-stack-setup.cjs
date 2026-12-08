@@ -58,7 +58,10 @@ function activeJob() {
   catch { return null; }
 }
 function cachedInventory() {
-  return readJson(inventoryPath) || { schemaVersion: 1, revision: "", checkedAt: null, refreshing: false, components: [], blockers: [] };
+  const inventory = readJson(inventoryPath) || { schemaVersion: 1, revision: "", checkedAt: null, refreshing: false, components: [], blockers: [] };
+  const now = Date.now();
+  inventory.components = (inventory.components || []).map(component => management.currentComponentView(component, now));
+  return inventory;
 }
 function configurationFingerprint() {
   const hash = crypto.createHash("sha256");

@@ -114,13 +114,27 @@ const defaultInteractive = await manager.start({
 assert.equal(defaultInteractive.running, true);
 assert.ok(defaultInteractive.sessionId);
 
-const defaultInputResult = await manager.write({
+const writeStarted = performance.now();
+let defaultInputResult = await manager.write({
   workspaceId: "workspace-a",
   sessionId: defaultInteractive.sessionId,
   chars: "hello\n",
 });
-assert.equal(defaultInputResult.running, false);
-assert.match(defaultInputResult.output, /default-input:hello/);
+// The default write can yield while the shell is still starting the child.
+assert.ok(performance.now() - writeStarted >= 90, "default input waits for the delayed reply or its yield window");
+let defaultInputOutput = defaultInputResult.output;
+while (defaultInputResult.running) {
+  assert.equal(defaultInputResult.sessionId, defaultInteractive.sessionId);
+  assert.ok(performance.now() - writeStarted < 5_000, "input session did not finish");
+  defaultInputResult = await manager.write({
+    workspaceId: "workspace-a",
+    sessionId: defaultInteractive.sessionId,
+    yieldTimeMs: 1_000,
+  });
+  defaultInputOutput += defaultInputResult.output;
+}
+assert.equal(defaultInputResult.exitCode, 0);
+assert.equal(defaultInputOutput.trim(), "default-input:hello");
 
 const noisyInteractive = await manager.start({
   workspaceId: "workspace-a",
