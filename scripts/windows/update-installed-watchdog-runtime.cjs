@@ -147,13 +147,18 @@ function kasperskyEndpointSecurityActive() {
 }
 function parseArgs(argv) {
   const args = { apply: false, allowHermesBusy: false };
+  const valueFor = index => {
+    const value = argv[index];
+    if (!value?.trim() || value.startsWith("--")) throw new Error(`Missing value for ${argv[index - 1]}.`);
+    return value;
+  };
   for (let i = 0; i < argv.length; i++) {
     const key = argv[i];
     if (key === "--apply") args.apply = true;
     else if (key === "--allow-hermes-busy") args.allowHermesBusy = true;
-    else if (key === "--install-dir") args.installDir = argv[++i];
-    else if (key === "--source-dir") args.sourceDir = argv[++i];
-    else if (key === "--expected-machine-slug") args.expectedMachineSlug = argv[++i];
+    else if (key === "--install-dir") args.installDir = valueFor(++i);
+    else if (key === "--source-dir") args.sourceDir = valueFor(++i);
+    else if (key === "--expected-machine-slug") args.expectedMachineSlug = valueFor(++i);
     else throw new Error(`Unknown argument: ${key}`);
   }
   if (!args.installDir || !args.sourceDir) throw new Error("--install-dir and --source-dir are required.");

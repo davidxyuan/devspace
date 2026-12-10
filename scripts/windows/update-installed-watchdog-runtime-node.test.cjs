@@ -107,6 +107,14 @@ try {
   assert.equal(parsed.apply, true);
   assert.equal(parsed.allowHermesBusy, true);
   assert.equal(parsed.expectedMachineSlug, "fixture");
+  const requiredPaths = ["--install-dir", installDir, "--source-dir", sourceDir];
+  assert.equal(parseArgs(requiredPaths).expectedMachineSlug, undefined);
+  for (const option of ["--expected-machine-slug", "--install-dir", "--source-dir"]) {
+    for (const suffix of [[], [""], ["   "], ["--apply"]]) {
+      assert.throws(() => parseArgs([...requiredPaths, option, ...suffix]),
+        { message: `Missing value for ${option}.` });
+    }
+  }
 
   fs.appendFileSync(path.join(installDir, "devspace-watchdog-tray.ps1"), "tampered\n");
   assert.throws(() => buildPlan({ installDir, sourceDir, expectedMachineSlug: "fixture" }), /Installed payload changed since the install record/,
