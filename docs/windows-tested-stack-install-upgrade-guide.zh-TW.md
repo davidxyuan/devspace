@@ -144,6 +144,16 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
 | 7676 | DevSpace |
 | 8766 | MCP Router |
 
+### 從 Tray 介面驗收
+
+在已安裝 Tray 的試點電腦上，升級前後各做一次。兩份紀錄分別寫下機器名稱、時間，以及當下安裝的管理元件版本。
+
+1. 從 Windows 通知區的 DevSpace 圖示選 **Open Dashboard**，按 **Refresh**。切到 **Control**，記下該機 DevSpace 與 Hermes 的執行狀態和健康狀態。若直接從瀏覽器開啟控制台，請把通知區圖示列為未測。
+2. 在該機設定的狀態目錄查看 `watchdog-host-heartbeat.json`、`watchdog-tray-heartbeat.json`、`watchdog-supervisor-heartbeat.json`。每個角色各記兩筆前進的時間戳，並用 PID 和 Windows 程序開始時間確認仍是同一個程序。若身分變更，記下重啟時間。
+3. 用連到該機的 DevSpace connector 讀取一個已授權工作區中的已知檔案，核對回傳內容。再用該機的 Hermes connector 執行 `hermes_operator_status`，核對 `success` 與預期的操作權限。
+
+這組結果涵蓋控制台、心跳與兩條唯讀連線。候選版需在部署後重新驗收。故障自動恢復與整機升級回復需要各自的實測紀錄。
+
 ## 7. 備份與回復
 
 預設備份位置：
