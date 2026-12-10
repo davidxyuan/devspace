@@ -1,0 +1,15 @@
+# Windows Installer transaction pilot
+
+This pilot uses its own Windows Installer product family and install directory. The two unsigned packages contain the Tray guide, the pinned release manifest and a version marker. The installer owns these three files. The production updater, endpoint protection settings, services, scheduled tasks, authorization and Hermes data stay outside this package.
+
+Build both versions on Windows with 64-bit CPython 3.10 through 3.12 and an unused output directory:
+
+```text
+python scripts/windows/msi-pilot/build.py path-to-new-output-directory
+```
+
+The build uses the Windows-only Python `msilib` module. Python is a build dependency only. CPython 3.13 removed the module.
+
+The **Tray MSI transaction pilot** workflow runs on a fresh Windows Server runner. It installs 1.0, writes an unowned settings file, and requests a controlled failure after 1.1 applies its file operations but before the transaction commits. It verifies the previous product registration, file contents and settings, then retries successfully, checks downgrade rejection and uninstalls. The failure action is a Windows Installer type 19 error message.
+
+A successful run demonstrates Windows Installer file transactions. A production candidate still needs its own payload ownership and migration review, approved signing and deployment route, backups and TYO service-level acceptance.

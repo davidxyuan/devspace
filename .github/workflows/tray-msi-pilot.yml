@@ -1,0 +1,30 @@
+name: Tray MSI transaction pilot
+on:
+  push:
+    branches: ['codex/tray-msi-*']
+    paths:
+      - 'scripts/windows/msi-pilot/**'
+      - '.github/workflows/tray-msi-pilot.yml'
+      - 'scripts/windows/stack-release-manifest.json'
+      - 'docs/windows-watchdog-tray.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  transaction:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Install, interrupt upgrade, retry, and uninstall the files-only pilot
+        env:
+          PILOT_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python scripts/windows/msi-pilot/verify.py
