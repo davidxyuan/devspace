@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 
 from build import GUIDE, MANIFEST, NAME, VERSIONS, build, guid
+from file_state import snapshot
 
 
 def state(version):
@@ -66,11 +67,16 @@ def run_test():
     with user_file.open("xb") as stream:
         stream.write(settings)
     verify_installed(first)
+    original = snapshot(product_dir)
     log = execute("abort-upgrade", "/i", next_version, "PILOTTESTFAIL=1", expected=1603)
+    abort_at = log.find("Intentional pilot rollback test")
+    copy_at = log.find("Executing op: FileCopy(SourceName=version.txt")
     require(re.search(r"InstallExecute\. Return value 1\.", log) and
-            "Intentional pilot rollback test" in log and "Rollback:" in log,
+            0 <= copy_at < abort_at and "Executing op:" in log[abort_at:],
             "Missing evidence of execution followed by the deliberate error and rollback")
     verify_installed(first)
+    require(snapshot(product_dir) == original, "Installed file contents or access rules changed on rollback")
+    require("Error in rollback skipped." not in log, "Windows Installer reported a skipped rollback operation")
     print("Rollback restored the original product, payload and user settings")
     execute("upgrade", "/i", next_version)
     verify_installed(next_version)

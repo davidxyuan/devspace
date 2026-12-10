@@ -62,6 +62,8 @@ def build(folder, version):
     if version == VERSIONS[1]:
         add("CustomAction", ("AbortPilotTest", 19, None, "Intentional pilot rollback test"))
         add("InstallExecuteSequence", ("AbortPilotTest", 'PILOTTESTFAIL="1" AND NOT Installed', 6550))
+        add("AdminExecuteSequence", ("InstallExecute", None, 6500),
+            ("AbortPilotTest", 'PILOTTESTFAIL="1"', 6550))
 
     with TemporaryDirectory() as tmp:
         marker = Path(tmp) / "version.txt"

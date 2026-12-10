@@ -3,7 +3,7 @@ on:
   push:
     branches: ['codex/tray-msi-*']
     paths:
-      - 'scripts/windows/msi-pilot/**'
+      - 'tests/windows/msi-pilot/**'
       - '.github/workflows/tray-msi-pilot.yml'
       - 'scripts/windows/stack-release-manifest.json'
       - 'docs/windows-watchdog-tray.md'
@@ -27,4 +27,4 @@ jobs:
       - name: Install, interrupt upgrade, retry, and uninstall the files-only pilot
         env:
           PILOT_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python scripts/windows/msi-pilot/verify.py
+        run: python tests/windows/msi-pilot/verify.py
