@@ -1,12 +1,31 @@
 """Verify an administrative image without registering a product on this computer."""
 import argparse
 import json
+import msilib
 import subprocess
 from pathlib import Path
 
-from build import GUIDE, MANIFEST, NAME, VERSIONS, build
+from build import GUIDE, MANIFEST, NAME, VERSIONS, build, guid
 from file_state import digest, snapshot
 from verify import require, state
+
+
+def check_image_package(directory, version):
+    package = directory / f"tray-pilot-{version}.msi"
+    db = msilib.OpenDatabase(str(package), msilib.MSIDBOPEN_READONLY)
+    try:
+        view = db.OpenView("SELECT `Property`, `Value` FROM `Property`")
+        view.Execute(None)
+        properties = {}
+        while record := view.Fetch():
+            properties[record.GetString(1)] = record.GetString(2)
+        view.Close()
+    finally:
+        db.Close()
+    require(properties.get("ProductVersion") == version and properties.get("ProductCode") == guid(version),
+            f"Unexpected product or version in {package}")
+    return {"file": package.name, "productVersion": properties["ProductVersion"],
+            "productCode": properties["ProductCode"]}
 
 
 def verify_images(output, stage_separately):
@@ -38,8 +57,12 @@ def verify_images(output, stage_separately):
             with settings.open("xb") as stream:
                 stream.write(b'{"profile":"pilot-user"}\n')
         contents, security = snapshot(image)
-        result[label] = {"exitCode": code, "hashes": contents, "securityHashes": security}
-        if stage_separately and label != "baseline":
+        phase = result[label] = {"exitCode": code, "imageDirectory": image.name,
+                                 "hashes": contents, "securityHashes": security,
+                                 "targetDirectory": destination.name}
+        if destination != image:
+            staged_files, staged_security = snapshot(destination) if destination.exists() else ({}, {})
+            phase["stagedImage"] = {"hashes": staged_files, "securityHashes": staged_security}
             require(contents == result["baseline"]["hashes"] and
                     security == result["baseline"]["securityHashes"], "Baseline staging image changed")
         if label == "interrupt":
@@ -47,15 +70,15 @@ def verify_images(output, stage_separately):
             copied_at = details.find("Executing op: FileCopy(SourceName=version.txt")
             require(0 <= copied_at < fail_at, "No file operation before deliberate failure")
             require("Executing op: FileRemove(" in details[fail_at:], "No rollback cleanup in log")
-            if stage_separately:
-                remaining = [p.name for p in destination.rglob("*") if p.is_file()]
-                require(not remaining, f"Failed stage contains leftover files: {remaining}")
+            if destination != image:
+                require(not staged_files, f"Failed stage contains leftover files: {list(staged_files)}")
             require(contents == result["baseline"]["hashes"], "Administrative image was not restored")
             result[label]["securityRestored"] = security == result["baseline"]["securityHashes"]
             result[label]["rollbackWarnings"] = [
                 line.strip() for line in details.splitlines() if "Error in rollback skipped." in line]
         marker = first if label == "interrupt" else version
         inspected = destination / NAME if label == "retry" else payload
+        phase["verifiedPackage"] = {"directory": inspected.parent.name, **check_image_package(inspected.parent, marker)}
         require((inspected / "version.txt").read_text().strip() == marker, "Wrong version")
         for source in (GUIDE, MANIFEST):
             require(digest(inspected / source.name) == digest(source), f"{source.name} differs")
