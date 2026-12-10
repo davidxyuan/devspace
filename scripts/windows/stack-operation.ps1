@@ -36,11 +36,15 @@ function Test-StackOperationBusy([string]$InstallDir) {
     } catch [IO.IOException] { return $true }
 }
 
-function Enter-StackOperation([string]$InstallDir) {
+function Enter-StackOperation([string]$InstallDir, [switch]$OnlyIfIdle) {
     $path = Get-StackOperationPath $InstallDir
     [void][IO.Directory]::CreateDirectory((Split-Path $path -Parent))
     try { $stream = [IO.File]::Open($path, 'OpenOrCreate', 'ReadWrite', 'Read') }
     catch [IO.IOException] {
+        if ($OnlyIfIdle) {
+            if (($_.Exception.GetBaseException().HResult -band 0xffff) -in @(32,33)) { return $null }
+            throw
+        }
         # A child installer joins only the operation inherited from its supervisor.
         if ($env:DEVSPACE_STACK_OPERATION_TOKEN) {
             try {
@@ -58,6 +62,7 @@ function Enter-StackOperation([string]$InstallDir) {
     $pending = $null
     try {
         $pending = Get-PendingStackOperation $InstallDir
+        if ($OnlyIfIdle -and $pending) { $stream.Dispose(); return $null }
         if ($pending -and -not (Test-StackOperationParticipant $InstallDir $pending)) { throw 'A stack job is still running or requires recovery. Inspect its recorded backup before another mutation.' }
     } catch { $stream.Dispose(); throw }
     $token = if ($pending) { $env:DEVSPACE_STACK_OPERATION_TOKEN } else { [guid]::NewGuid().ToString('N') }
