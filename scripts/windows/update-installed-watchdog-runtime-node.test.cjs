@@ -61,6 +61,16 @@ try {
     "line-ending-only differences should be ignored");
   const plan = buildPlan({ installDir, sourceDir, expectedMachineSlug: "fixture" });
   assert.deepEqual(plan.changes.map(item => item.name), ["mcp-router.cjs"], "only semantic runtime changes should be planned");
+  if (process.platform === "win32") {
+    const alternateCase = path.join(root, "INSTALLED");
+    if (fs.existsSync(alternateCase)) {
+      assert.deepEqual(buildPlan({ installDir: alternateCase, sourceDir }).changes, plan.changes);
+    }
+  }
+  const recordPath = path.join(installDir, "watchdog-tray-install.json");
+  fs.writeFileSync(recordPath, JSON.stringify({ ...record, installDir: sourceDir }));
+  assert.throws(() => buildPlan({ installDir, sourceDir }), /install record belongs to another installation/);
+  fs.writeFileSync(recordPath, JSON.stringify(record));
   const archived = path.join(previousPackage, "scripts", "windows", router);
   fs.mkdirSync(path.dirname(archived), { recursive: true });
   fs.writeFileSync(archived, originalRouter);
@@ -107,6 +117,14 @@ try {
   assert.equal(parsed.apply, true);
   assert.equal(parsed.allowHermesBusy, true);
   assert.equal(parsed.expectedMachineSlug, "fixture");
+  const requiredPaths = ["--install-dir", installDir, "--source-dir", sourceDir];
+  assert.equal(parseArgs(requiredPaths).expectedMachineSlug, undefined);
+  for (const option of ["--expected-machine-slug", "--install-dir", "--source-dir"]) {
+    for (const suffix of [[], [""], ["   "], ["--apply"]]) {
+      assert.throws(() => parseArgs([...requiredPaths, option, ...suffix]),
+        { message: `Missing value for ${option}.` });
+    }
+  }
 
   fs.appendFileSync(path.join(installDir, "devspace-watchdog-tray.ps1"), "tampered\n");
   assert.throws(() => buildPlan({ installDir, sourceDir, expectedMachineSlug: "fixture" }), /Installed payload changed since the install record/,

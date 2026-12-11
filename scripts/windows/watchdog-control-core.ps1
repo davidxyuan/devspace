@@ -589,7 +589,14 @@ function Reset-WatchdogRecoveryForRetry($State, [string]$Service) {
     Set-WatchdogProperty $State.recovery $Service (New-WatchdogRecoveryRecord)
 }
 
-function Update-WatchdogRecoveryDecision($State, [string]$Service, $Health, $Settings, [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow) {
+function Register-WatchdogRecoveryAttempt($Record, [DateTimeOffset]$Now) {
+    $Record.attemptCount = [int]$Record.attemptCount + 1
+    $Record.phase = "Recovering"
+    $Record.lastRecoveryUtc = ConvertTo-WatchdogIso $Now
+    $Record.nextRetryUtc = $null
+}
+
+function Update-WatchdogRecoveryDecision($State, [string]$Service, $Health, $Settings, [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow, [switch]$DeferAttempt) {
     $record = Get-WatchdogProperty $State.recovery $Service $null
     if ($null -eq $record) { $record = New-WatchdogRecoveryRecord; Set-WatchdogProperty $State.recovery $Service $record }
     $desired = [string](Get-WatchdogProperty $State.desired $Service "running")
@@ -652,10 +659,7 @@ function Update-WatchdogRecoveryDecision($State, [string]$Service, $Health, $Set
             return [pscustomobject]@{ action="Wait"; reason="backoff"; record=$record }
         }
     }
-    $record.attemptCount = [int]$record.attemptCount + 1
-    $record.phase = "Recovering"
-    $record.lastRecoveryUtc = ConvertTo-WatchdogIso $Now
-    $record.nextRetryUtc = $null
+    if (-not $DeferAttempt) { Register-WatchdogRecoveryAttempt $record $Now }
     return [pscustomobject]@{ action="Recover"; reason="confirmed_failure"; record=$record }
 }
 

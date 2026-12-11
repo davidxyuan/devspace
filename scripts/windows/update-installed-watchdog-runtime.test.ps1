@@ -1,5 +1,14 @@
 $ErrorActionPreference = 'Stop'
 $path = Join-Path $PSScriptRoot 'update-installed-watchdog-runtime.ps1'
+$missingInstall = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
+foreach ($blankSlug in @('', " `t ")) {
+    try {
+        & $path -InstallDir $missingInstall -ExpectedMachineSlug $blankSlug
+        throw 'Updater accepted a blank machine slug.'
+    } catch {
+        if ($_.Exception.Message -ne 'ExpectedMachineSlug requires a nonblank value.') { throw }
+    }
+}
 $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$errors)
 if ($errors.Count) { throw $errors[0].Message }

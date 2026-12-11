@@ -12,7 +12,7 @@ function Read-Ast([string]$Name) {
 }
 $ast = Read-Ast 'devspace-watchdog-tray.ps1'
 foreach ($name in @('Start-HealthRunspace','Stop-HealthRunspace','Update-HealthRunspace','Complete-HealthRunspace',
-    'Get-OverallTrayState','Write-ControlHeartbeat','Read-LoopbackHttpRequest','Write-LoopbackHttpResponse',
+    'Get-OverallTrayState','Get-ServiceFromSnapshot','Write-ControlHeartbeat','Read-LoopbackHttpRequest','Write-LoopbackHttpResponse',
     'Write-ControlJson','Invoke-ControlHttpRequest','Invoke-PendingDashboardRequest','Assert-ControlMutationAvailable',
     'Start-AutomaticRecovery','Complete-AutomaticRecovery','Complete-ControlNgrokSwitch','Wait-ControlMutationDrain')) {
     $fn = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name}, $true)
@@ -123,11 +123,50 @@ function Invoke-WatchdogServiceRecovery($Service,$Path,$Config,$Health) {
     [void]$gate.Set()
     while ($script:healthAsync) { Complete-HealthRunspace; [Threading.Thread]::Sleep(20) }
 
-    function Complete-WatchdogRecoveryAttempt($State,$Service,$Result) { $script:recovered=$Result.success }
+    function Complete-WatchdogRecoveryAttempt($State,$Service,$Result) {
+        if (-not $Result.success) { throw "Fixture recovery failed: $($Result.error)" }
+        $script:recovered=$Result.success
+    }
     function Save-WatchdogState {}
     function Request-ImmediatePublicProbe($Reason) { $script:publicReason=$Reason }
     [void]$gate.Reset(); [void]$entered.Reset()
-    Start-AutomaticRecovery 'devspace' @{} ([pscustomobject]@{reason='fixture';record=@{attemptCount=1}})
+    & {
+        $apply = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Apply-HealthSnapshot'}, $true)
+        Invoke-Expression $apply.Extent.Text
+        function Write-HealthTransitions($Snapshot) {}
+        $priorSettings = $script:settings
+        $script:settings = Get-WatchdogControlSettings $script:config
+        $script:settings.dashboardPort = $priorSettings.dashboardPort
+        $script:settings.failureThreshold = 1
+        $script:settings.maxRecoveryAttempts = 1
+        $script:settings.backoffSeconds = @(0)
+        $script:state = New-WatchdogState $script:config
+        $snapshot = [pscustomobject]@{services=@{devspace=@{healthy=$false;error='missing'}};public=$null}
+        try {
+            $held = Enter-StackOperation $tempRoot
+            try {
+                Apply-HealthSnapshot $snapshot
+                Apply-HealthSnapshot $snapshot
+                $record = $script:state.recovery.devspace
+                Assert-True 'waiting for the installation lock preserves all recovery attempts' (
+                    $record.attemptCount -eq 0 -and -not $record.lastRecoveryUtc -and
+                    -not $script:pendingRecovery -and -not $script:mutationAsync)
+            } finally { Exit-StackOperation $held }
+            $jobId = '0123456789abcdef01234567'
+            $jobs = [IO.Directory]::CreateDirectory((Join-Path $tempRoot 'stack-management\jobs'))
+            [IO.File]::WriteAllText((Join-Path $jobs.FullName "$jobId.json"), '{"phase":"rollback_failed"}')
+            $active = Join-Path $tempRoot 'stack-management\active.json'
+            [IO.File]::WriteAllText($active, (@{id=$jobId} | ConvertTo-Json))
+            try {
+                Apply-HealthSnapshot $snapshot
+                Assert-True 'a pending repair preserves the restart budget and reservation' (
+                    $record.attemptCount -eq 0 -and -not $script:pendingRecovery -and (Get-PendingStackOperation $tempRoot).phase -eq 'rollback_failed')
+            } finally { [IO.File]::Delete($active) }
+            Apply-HealthSnapshot $snapshot
+            Assert-True "first dispatched recovery counts once after the lock is released (phase=$($record.phase), count=$($record.attemptCount), pending=$($script:pendingRecovery.attempt))" (
+                $record.attemptCount -eq 1 -and $record.lastRecoveryUtc -and $script:pendingRecovery.attempt -eq 1)
+        } finally { $script:settings = $priorSettings }
+    }
     Assert-True 'automatic recovery runs in background' ($entered.WaitOne(5000) -and $script:mutationInProgress -and -not $script:mutationAsync.IsCompleted)
     Write-ControlHeartbeat -Force
     Assert-True 'recovery heartbeat protects transaction' ((Read-WatchdogJson $script:heartbeatPath).mutationInProgress)

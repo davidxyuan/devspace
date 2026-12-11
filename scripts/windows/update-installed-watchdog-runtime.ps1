@@ -9,6 +9,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($PSBoundParameters.ContainsKey('ExpectedMachineSlug') -and [string]::IsNullOrWhiteSpace($ExpectedMachineSlug)) {
+    throw 'ExpectedMachineSlug requires a nonblank value.'
+}
 if (-not $PSBoundParameters.ContainsKey('SourceDir')) { $SourceDir = $PSScriptRoot }
 $InstallDir = [IO.Path]::GetFullPath($InstallDir)
 $SourceDir = [IO.Path]::GetFullPath($SourceDir)

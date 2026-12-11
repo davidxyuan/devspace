@@ -50,7 +50,27 @@ async function main() {
   ]) assert.match(setupSource, new RegExp(requiredTrayFile.replaceAll(".", "\\.")));
   assert.doesNotMatch(setupSource, /-ExecutionPolicy["', ]+Bypass/);
 
-  const isolated = fs.mkdtempSync(path.join(os.tmpdir(), "devspace-setup-http-"));
+  const invalidTarget = fs.mkdtempSync(path.join(os.tmpdir(), "devspace-setup-args-"));
+  try {
+    for (const args of [
+      ["--install-dir"], ["--install-dir", ""], ["--install-dir", "   "], ["--install-dir="],
+      ["--install-dir", "--no-open"], ["--install-dir", "first", "--install-dir", "second"],
+      ["--install-dri", "typo"],
+    ]) {
+      const result = spawnSync(process.execPath, [script, "--no-open", ...args], {
+        cwd: invalidTarget, timeout: 5000, windowsHide: true, encoding: "utf8",
+        env: { ...process.env, DEVSPACE_STACK_INSTALL_DIR: path.join(invalidTarget, "fallback") },
+      });
+      assert.ifError(result.error);
+      assert.equal(result.status, 1, JSON.stringify(args));
+      assert.match(result.stderr, /--install-dir|--install-dri/);
+      assert.deepEqual(fs.readdirSync(invalidTarget), [], "invalid arguments must not create Setup files");
+    }
+  } finally {
+    fs.rmSync(invalidTarget, { recursive: true, force: true });
+  }
+
+  const isolated = fs.mkdtempSync(path.join(os.tmpdir(), "devspace setup http-"));
   const watchdogConfig = path.join(isolated, "devspace-watchdog.config.json");
   fs.writeFileSync(watchdogConfig, JSON.stringify({ managementPackageRoot: path.join(isolated, "previous-package") }));
   fs.writeFileSync(path.join(isolated, "config.json"), "{}");

@@ -484,7 +484,7 @@ function Apply-HealthSnapshot($Snapshot) {
                     Set-WatchdogProperty $health 'activeRequestProtected' $true
                 }
             }
-            $decision = Update-WatchdogRecoveryDecision $script:state $service $health $script:settings
+            $decision = Update-WatchdogRecoveryDecision $script:state $service $health $script:settings -DeferAttempt
             if ($decision.action -eq "Recover") {
                 Start-AutomaticRecovery $service $health $decision
                 break
@@ -496,7 +496,6 @@ function Apply-HealthSnapshot($Snapshot) {
 
 function Start-AutomaticRecovery([string]$Service, $Health, $Decision) {
     Assert-ControlMutationAvailable
-    $script:pendingRecovery = [pscustomobject]@{ service=$Service; reason=$Decision.reason; attempt=$Decision.record.attemptCount }
     $scriptText = @'
 param($CorePath, $ConfigurationPath, $Service, $HealthJson)
 $ErrorActionPreference = "Stop"
@@ -507,8 +506,15 @@ try {
     [pscustomobject]@{success=$false;error=(Protect-WatchdogText $_.Exception.Message)} | ConvertTo-Json -Compress
 }
 '@
+    $script:stackMutationLease = Enter-StackOperation -InstallDir $script:stateDir -OnlyIfIdle
+    if (-not $script:stackMutationLease) {
+        $Decision.record.phase = "Confirming"
+        $Decision.record.lastError = "Recovery is waiting for the active stack operation to finish or be recovered."
+        return
+    }
     try {
-        $script:stackMutationLease = Enter-StackOperation -InstallDir $script:stateDir
+        Register-WatchdogRecoveryAttempt $Decision.record ([DateTimeOffset]::UtcNow)
+        $script:pendingRecovery = [pscustomobject]@{ service=$Service; reason=$Decision.reason; attempt=$Decision.record.attemptCount }
         $script:mutationInProgress = $true
         $script:mutationKind = "service_recovery"
         Write-ControlHeartbeat -Force

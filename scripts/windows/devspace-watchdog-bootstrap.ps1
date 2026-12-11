@@ -249,7 +249,7 @@ function Get-RoleHeartbeatStatus([string]$Path, [int]$ExpectedSessionId = -1) {
     $status = [pscustomobject]@{ state="unknown"; reason="heartbeat_unreadable"; identity=""; ageSeconds=$null; sessionId=-1 }
     $heartbeat = Read-RoleHeartbeat $Path
     if (-not $heartbeat) { return $status }
-    $matches = @(Get-RoleProcesses $Path | Where-Object { [int]$_.ProcessId -eq [int]$heartbeat.pid })
+    $matches = @(Get-RoleProcesses $Path -ExpectedProcessId $heartbeat.pid)
     # CIM has microsecond precision; PID alone can match a later process generation.
     if ($matches.Count -ne 1 -or [Math]::Abs((([datetime]$matches[0].CreationDate).ToUniversalTime() - $heartbeat.processStartUtc.UtcDateTime).Ticks) -ge 10) { $status.reason="process_identity_unavailable"; return $status }
     $status.identity = "$($heartbeat.pid):$(([datetime]$matches[0].CreationDate).ToUniversalTime().Ticks)"
@@ -265,9 +265,12 @@ function Get-RoleHeartbeatStatus([string]$Path, [int]$ExpectedSessionId = -1) {
     return $status
 }
 
-function Get-RoleProcesses([string]$HeartbeatPath) {
+function Get-RoleProcesses([string]$HeartbeatPath, [int]$ExpectedProcessId = 0) {
     $isHost = $HeartbeatPath -eq $hostHeartbeatPath
-    foreach ($process in @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction Stop)) {
+    $filter = "Name='powershell.exe'"
+    # A heartbeat identifies one process. Discovery before stopping or starting a role still checks every candidate.
+    if ($ExpectedProcessId -gt 0) { $filter += " AND ProcessId=$ExpectedProcessId" }
+    foreach ($process in @(Get-CimInstance Win32_Process -Filter $filter -ErrorAction Stop)) {
         $command = [string]$process.CommandLine
         if (-not $command) {
             # CIM can transiently expose a live PowerShell row before CommandLine
@@ -278,7 +281,7 @@ function Get-RoleProcesses([string]$HeartbeatPath) {
             $remaining.Dispose()
             for ($attempt = 0; $attempt -lt 4 -and -not $command; $attempt++) {
                 Start-Sleep -Milliseconds 75
-                $refreshed = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { [int]$_.ProcessId -eq [int]$process.ProcessId } | Select-Object -First 1)
+                $refreshed = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' AND ProcessId=$([int]$process.ProcessId)" -ErrorAction SilentlyContinue)
                 if (-not $refreshed.Count) { break }
                 $process = $refreshed[0]
                 $command = [string]$process.CommandLine

@@ -13,10 +13,53 @@ $start = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDe
 Invoke-Expression $start.Extent.Text
 $workerAssignment = $ast.Find({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$trayWorkerBody' }, $true)
 Invoke-Expression $workerAssignment.Extent.Text
-$timerHook = [regex]::Match($source, '(?s)\$timer\.add_Tick\(\{.*?\r?\n\}\)').Value
+$tickMatch = [regex]::Match($source, '(?s)\$timer\.add_Tick\(\{(.*?)\r?\n\}\)')
+$timerHook = $tickMatch.Value
 Assert-True "production UI timer found" ([bool]$timerHook)
 Assert-True "timer contains no sleep, file writes, or process launch" ($timerHook -notmatch 'Start-Sleep|Write-WatchdogAtomicJson|Start-Process|Start-Hidden|\[.*File\]')
 Assert-True "Repair menu only queues intent" ($source.Contains('$repairHostItem.add_Click({ $script:trayShared.RepairRequested = $true })'))
+
+# Run the production timer and presentation against completed status requests.
+& {
+    foreach ($name in @("Complete-StatusProbe", "Update-Presentation")) {
+        $func = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
+        Invoke-Expression $func.Extent.Text
+    }
+    function Start-StatusProbe {}
+    $tick = [scriptblock]::Create($tickMatch.Groups[1].Value)
+    $stopEvent = [Threading.ManualResetEvent]::new($false)
+    $statusItem = [Windows.Forms.ToolStripMenuItem]::new()
+    $notify = @{Text=""; Icon=$null}
+    $icons = @{GREEN=$null; YELLOW=$null}
+    $serviceItems = @{}
+    $connectionItem = @{}; $publicItem = @{}; $repairHostItem = @{}
+    $script:trayShared = @{StatusText="Checking"}
+    $script:statusFailures = 0
+    $script:statusTask = $null
+    try {
+        & $tick
+        Assert-True "heartbeat stays Checking until a probe completes" ($script:trayShared.StatusText -eq "Checking")
+        $healthy = [Threading.Tasks.Task]::FromResult('{"overall":{"label":"Healthy","color":"GREEN"}}')
+        $failure = [Threading.Tasks.TaskCompletionSource[string]]::new()
+        $failure.SetCanceled()
+        $script:statusTask = $healthy
+        & $tick
+        Assert-True "healthy heartbeat" ($script:trayShared.StatusText -eq "Healthy")
+        $script:statusTask = $failure.Task
+        & $tick
+        Assert-True "one transient failure retains status" ($script:trayShared.StatusText -eq "Healthy")
+        $script:statusTask = $failure.Task
+        & $tick
+        Assert-True "two failures update the menu" ($statusItem.Text -eq "Status: Host unavailable")
+        Assert-True "two failures update the heartbeat" ($script:trayShared.StatusText -eq "Host unavailable")
+        $script:statusTask = $healthy
+        & $tick
+        Assert-True "next success restores menu and heartbeat" ($statusItem.Text -eq "Status: Healthy" -and $script:trayShared.StatusText -eq "Healthy")
+    } finally {
+        $statusItem.Dispose()
+        $stopEvent.Dispose()
+    }
+}
 
 $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("devspace-tray-responsive-" + [guid]::NewGuid().ToString("N"))
 $worker = $null; $timer = $null; $finishTimer = $null; $stopEvent = $null
@@ -39,7 +82,7 @@ function Write-WatchdogAtomicJson($Path, $Value, $Timeout) {
         EnsureRequested=$false; ManagementBusy=$true; ChildRunning=$false; StatusText="Checking"; WorkerMessage=""
         UiReady=[Threading.ManualResetEventSlim]::new($false); WriteStarted=$false; WriteCompleted=$false
     })
-    $script:lastStatus = $null; $script:statusFailures = 0
+    $script:statusFailures = 0
     $script:ticksDuringWrite = 0; $script:totalTicks = 0
     $repairHostItem = [pscustomobject]@{Enabled=$false;Text=""}
     $statusItem = [pscustomobject]@{Text=""}
