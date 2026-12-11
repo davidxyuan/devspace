@@ -90,6 +90,14 @@ catch { if ($_.Exception.Message -notmatch 'original configuration restored') { 
   write(safety, `$ErrorActionPreference='Stop'
 . ${ps(path.join(scripts, "watchdog-install-transaction.ps1"))}
 $data = ${ps(dbPath)}
+$ownerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$originalAcl = [Security.AccessControl.FileSecurity]::new()
+$originalAcl.SetAccessRuleProtection($true, $false)
+$originalAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($ownerSid, 'FullControl', 'Allow'))
+$systemSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+$originalAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($systemSid, 'Read', 'Allow'))
+[IO.File]::SetAccessControl($data, $originalAcl)
+$originalDacl = (Get-Acl -LiteralPath $data).GetSecurityDescriptorSddlForm('Access')
 $tx = Start-InstallTransaction ${ps(install)} @() @() @()
 $held = [IO.File]::Open($data,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None)
 try {
@@ -100,7 +108,6 @@ try {
 Add-InstallDatabaseSnapshot $tx $data
 $backupAcl = Get-Acl -LiteralPath $tx.backupPath
 if (-not $backupAcl.AreAccessRulesProtected) { throw 'Transaction backup inherits permissions from the installation directory' }
-$ownerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
 foreach ($entry in @($tx.backupPath, (Join-Path $tx.backupPath 'transaction.json')) + @($tx.files | Where-Object existed | ForEach-Object backup)) {
   $rules = (Get-Acl -LiteralPath $entry).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
   if ($rules.Count -ne 1 -or $rules[0].IdentityReference -ne $ownerSid -or $rules[0].AccessControlType -ne 'Allow' -or $rules[0].FileSystemRights -ne 'FullControl') {
@@ -108,6 +115,31 @@ foreach ($entry in @($tx.backupPath, (Join-Path $tx.backupPath 'transaction.json
   }
 }
 $before = Get-WatchdogFileSha256 $data
+[IO.File]::Move($data, ($data + '.original'))
+$journal = $data + '-journal'
+$held = [IO.File]::Open($journal, 'CreateNew', 'Write', 'None')
+try {
+  try { Undo-InstallTransaction $tx; throw 'unexpected rollback of locked database set' }
+  catch { if ($_.Exception.GetBaseException() -isnot [IO.IOException]) { throw } }
+  if ([IO.File]::Exists($data)) { throw 'Rollback created an empty database before locking the journal' }
+} finally { $held.Dispose(); [IO.File]::Delete($journal) }
+Undo-InstallTransaction $tx
+if ((Get-WatchdogFileSha256 $data) -ne $before -or (Get-Acl -LiteralPath $data).GetSecurityDescriptorSddlForm('Access') -cne $originalDacl) {
+  throw 'Recreated database must retain both its bytes and its original access rules'
+}
+[IO.File]::Move($data, ($data + '.recovered'))
+[IO.File]::WriteAllText($data, 'replacement with different permissions')
+try { Undo-InstallTransaction $tx; throw 'unexpected replacement restore' }
+catch { if ($_.Exception.Message -notmatch 'permissions changed') { throw } }
+if ([IO.File]::ReadAllText($data) -cne 'replacement with different permissions') { throw 'Rollback modified the replacement file' }
+[IO.File]::Move($data, ($data + '.replacement'))
+$tx.files[0].PSObject.Properties.Remove('accessSddl')
+Undo-InstallTransaction $tx
+$legacyAcl = Get-Acl -LiteralPath $data
+$rules = $legacyAcl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+if (-not $legacyAcl.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $ownerSid) {
+  throw 'Legacy snapshot restored a missing database with unverified permissions'
+}
 [IO.File]::WriteAllText($tx.files[0].backup,'corrupt')
 try { Undo-InstallTransaction $tx; throw 'unexpected restore' }
 catch { if ($_.Exception.Message -notmatch 'missing or corrupt') { throw } }
