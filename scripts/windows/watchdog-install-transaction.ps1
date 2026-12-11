@@ -484,6 +484,10 @@ function Restore-InstallDatabaseSnapshot($Files) {
             }
             # Keep the new file empty and exclusively open until its access rules are verified.
             $streams[$item.target] = [IO.File]::Open($item.target, 'CreateNew', 'Write', 'None')
+            if ($item.accessSddl -and (Get-Acl -LiteralPath $item.target -ErrorAction Stop).GetSecurityDescriptorSddlForm('Access') -ceq $item.accessSddl) {
+                # A file recreated in the original directory may already inherit the exact saved DACL.
+                continue
+            }
             Set-InstallFileAccess $item.target $access
             if ($item.accessSddl -and (Get-Acl -LiteralPath $item.target -ErrorAction Stop).GetSecurityDescriptorSddlForm('Access') -cne $item.accessSddl) {
                 throw "Cannot recreate the saved database permissions: $($item.target)"
