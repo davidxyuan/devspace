@@ -360,8 +360,16 @@ function Copy-InstallPrivateFile([string]$Source, [string]$Destination) {
 }
 
 function Start-InstallTransaction([string]$InstallDir, [string[]]$Paths, [object[]]$Tasks, [object[]]$LegacyProcesses = @()) {
-    $backup = Join-Path $InstallDir ('configuration-backups\stack-install-' + [Guid]::NewGuid().ToString('N'))
-    [void][IO.Directory]::CreateDirectory($backup)
+    $parent = [IO.Directory]::CreateDirectory((Join-Path $InstallDir 'configuration-backups'))
+    $backup = Join-Path $parent.FullName ('stack-install-' + [Guid]::NewGuid().ToString('N'))
+    # SQLite snapshots and their journals inherit this ACL at creation.
+    $private = [Security.AccessControl.DirectorySecurity]::new()
+    $private.SetAccessRuleProtection($true, $false)
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $private.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+    $directory = [IO.DirectoryInfo]::new($backup)
+    if ($PSVersionTable.PSEdition -eq 'Desktop') { $directory.Create($private) }
+    else { [IO.FileSystemAclExtensions]::Create($directory, $private) }
     $files = @()
     foreach ($target in @($Paths | Select-Object -Unique)) {
         $target = [IO.Path]::GetFullPath($target)

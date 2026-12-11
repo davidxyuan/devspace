@@ -98,6 +98,15 @@ try {
   if ($tx.files.Count -ne 0) { throw 'A locked database recorded a usable backup' }
 } finally { $held.Dispose() }
 Add-InstallDatabaseSnapshot $tx $data
+$backupAcl = Get-Acl -LiteralPath $tx.backupPath
+if (-not $backupAcl.AreAccessRulesProtected) { throw 'Transaction backup inherits permissions from the installation directory' }
+$ownerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+foreach ($entry in @($tx.backupPath, (Join-Path $tx.backupPath 'transaction.json')) + @($tx.files | Where-Object existed | ForEach-Object backup)) {
+  $rules = (Get-Acl -LiteralPath $entry).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+  if ($rules.Count -ne 1 -or $rules[0].IdentityReference -ne $ownerSid -or $rules[0].AccessControlType -ne 'Allow' -or $rules[0].FileSystemRights -ne 'FullControl') {
+    throw "Expected only the current user to have file access: $entry"
+  }
+}
 $before = Get-WatchdogFileSha256 $data
 [IO.File]::WriteAllText($tx.files[0].backup,'corrupt')
 try { Undo-InstallTransaction $tx; throw 'unexpected restore' }
