@@ -10,18 +10,52 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 spec = importlib.util.spec_from_file_location("manager", Path(__file__).with_name("hermes-gateway-supervisor.py"))
 manager = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(manager)
 
 
+def cleanup_fixture(cleanup):
+    """Allow pending Windows deletes to settle in this test's temporary directory."""
+    for delay in (0.05, 0.1, 0.2, 0.4):
+        try:
+            return cleanup()
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 145:  # ERROR_DIR_NOT_EMPTY
+                raise
+            time.sleep(delay)
+    cleanup()  # Surface a persistent failure to unittest.
+
+
+class FixtureCleanupTests(unittest.TestCase):
+    def test_transient_nonempty_directory_is_retried(self):
+        cleanup = Mock(side_effect=[ctypes.WinError(145), None])
+        cleanup_fixture(cleanup)
+        self.assertEqual(cleanup.call_count, 2)
+
+    def test_persistent_nonempty_directory_still_fails(self):
+        cleanup = Mock(side_effect=ctypes.WinError(145))
+        with self.assertRaises(OSError) as raised:
+            cleanup_fixture(cleanup)
+        self.assertEqual(raised.exception.winerror, 145)
+        self.assertLessEqual(cleanup.call_count, 5)
+
+    def test_access_denied_is_never_retried(self):
+        cleanup = Mock(side_effect=ctypes.WinError(5))
+        with self.assertRaises(PermissionError):
+            cleanup_fixture(cleanup)
+        cleanup.assert_called_once_with()
+
+
 class ProfileTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="gateway-profile-")
+        self.addCleanup(cleanup_fixture, self.temp.cleanup)
         self.base = Path(self.temp.name).resolve()
         self.home = self.base / "profile"
         self.old = self.base / "old-runtime"
@@ -30,6 +64,7 @@ class ProfileTests(unittest.TestCase):
         self.new.mkdir()
         self.runtime = patch.object(manager, "prepared_runtime", return_value=(self.new, Path(sys.executable)))
         self.validate_runtime = self.runtime.start()
+        self.addCleanup(self.runtime.stop)
         self.call("init", "--prepared", str(self.old))
         (self.home / "config.yaml").write_text("model: old\n", encoding="utf-8")
         (self.home / "empty").mkdir()
@@ -39,10 +74,6 @@ class ProfileTests(unittest.TestCase):
             db.execute("insert into history values ('old conversation')")
         self.control = manager.control_directory(self.home)
         self.before = manager.profile_inventory(self.home)
-
-    def tearDown(self):
-        self.runtime.stop()
-        self.temp.cleanup()
 
     def call(self, action, *args):
         with patch.object(sys, "argv", ["manager", action, "--home", str(self.home), *args]), contextlib.redirect_stdout(io.StringIO()):
