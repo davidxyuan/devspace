@@ -297,18 +297,33 @@ switch ($Mode) {
     . ([scriptblock]::Create($copyDefinition.Extent.Text))
     $copyFile = (Get-Command Copy-UpdateFile -CommandType Function).ScriptBlock
     function Copy-UpdateFile {
-        param($Source,$Destination,$ExpectedHash,[switch]$CreateNew)
+        param($Source,$Destination,$ExpectedHash,[switch]$CreateNew,$DestinationHash)
         if ($global:RuntimeRollbackFixture.running) { throw 'attempted overwrite while fixture role was running' }
         $global:RuntimeRollbackFixture.events.Add($(if ($Source -like '*backup*') {'restore'} else {'copy-new'}))
-        & $copyFile $Source $Destination $ExpectedHash -CreateNew:$CreateNew
+        $isRestore = $Source -like '*backup*'
+        $lockCopy = ($scenario -in @('retry-edit','retry-unchanged') -and -not $isRestore) -or
+            ($scenario -eq 'restore-retry-edit' -and $isRestore -and $Destination -like '*payload.ps1') -or
+            ($scenario -eq 'record-retry-edit' -and $isRestore -and $Destination -like '*record.json')
+        if ($lockCopy) {
+            # Hold a real Windows read lock for the first attempt. Release it at the retry boundary.
+            $reader = [IO.File]::OpenRead($Destination)
+            function Start-Sleep {
+                param($Milliseconds)
+                $reader.Dispose()
+                $global:RuntimeRollbackFixture.events.Add('retry')
+                if ($scenario -ne 'retry-unchanged') { [IO.File]::WriteAllText($Destination, 'user edit during retry') }
+            }
+        }
+        try { & $copyFile $Source $Destination $ExpectedHash -CreateNew:$CreateNew -DestinationHash $DestinationHash }
+        finally { if ($lockCopy) { $reader.Dispose() } }
         if ($scenario -eq 'copied-payload-edited' -and $Source -notlike '*backup*') { [IO.File]::WriteAllText($Destination, 'user edit') }
         if ($global:RuntimeRollbackFixture.copyFails -and $Source -notlike '*backup*') { throw 'fixture copy failed after replacing its destination' }
     }
     $previousSupervisorTaskXml='<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><RegistrationInfo><Description>original</Description></RegistrationInfo><Actions><Exec><Command>original.exe</Command></Exec></Actions></Task>'
     $candidateXml=$previousSupervisorTaskXml.Replace('original.exe','candidate.exe')
     $foreignXml=$candidateXml.Replace('>original<','>user edit<')
-    foreach ($scenario in @('healthy','readiness-failure','partial-start-failure','copy-failure','stop-failure','check-failure','rollback-readiness-failure','corrupt-record-backup','corrupt-later-backup','changed-source','addition-rollback','addition-conflict','existing-file-conflict','receipt-conflict','task-rollback-conflict','task-rollback-owned','copied-payload-edited','published-receipt-edited')) {
-        $global:RuntimeRollbackFixture = @{events=[Collections.Generic.List[string]]::new(); running=$false; ready=$scenario -eq 'healthy'; startFails=$scenario -eq 'partial-start-failure'; copyFails=$scenario -eq 'copy-failure'; stopFails=$scenario -eq 'stop-failure'; checkFails=$scenario -eq 'check-failure'}
+    foreach ($scenario in @('healthy','retry-edit','restore-retry-edit','record-retry-edit','retry-unchanged','readiness-failure','partial-start-failure','copy-failure','stop-failure','check-failure','rollback-readiness-failure','corrupt-record-backup','corrupt-later-backup','changed-source','addition-rollback','addition-conflict','existing-file-conflict','receipt-conflict','task-rollback-conflict','task-rollback-owned','copied-payload-edited','published-receipt-edited')) {
+        $global:RuntimeRollbackFixture = @{events=[Collections.Generic.List[string]]::new(); running=$false; ready=$scenario -in @('healthy','retry-unchanged'); startFails=$scenario -eq 'partial-start-failure'; copyFails=$scenario -eq 'copy-failure'; stopFails=$scenario -eq 'stop-failure'; checkFails=$scenario -eq 'check-failure'}
         $configPath = Join-Path $InstallDir 'fixture.json'; $config=@{}; $record=@{}; $recordPath=Join-Path $InstallDir 'record.json'
         $payloadFiles=@('payload.ps1')
         $installedMap=@{'payload.ps1'=@{sha256='old'}}; $supervisorSpec=@{name='fixture-supervisor'}
@@ -348,7 +363,15 @@ switch ($Mode) {
         $lease='fixture-lease'; $rolesStopped=$false; $failureMessage=''
         try { . $transactionBlock } catch { $failureMessage=$_.Exception.Message }
         $events=$global:RuntimeRollbackFixture.events
-        if ($scenario -eq 'healthy') {
+        if ($scenario -like '*retry-edit') {
+            $edited = if ($scenario -eq 'record-retry-edit') { $recordPath } else { Join-Path $InstallDir 'payload.ps1' }
+            if (-not $events.Contains('retry') -or $failureMessage -notlike '*Rollback also needs attention*' -or
+                $failureMessage -notlike '*Destination changed before write*' -or
+                [IO.File]::ReadAllText($edited) -cne 'user edit during retry') {
+                throw "$scenario overwrote a concurrent edit or failed to report the conflict: $failureMessage"
+            }
+        } elseif ($scenario -in @('healthy','retry-unchanged')) {
+            if ($scenario -eq 'retry-unchanged' -and -not $events.Contains('retry')) { throw 'Expected a sharing violation and retry.' }
             if ($failureMessage -or $events.Contains('restore')) { throw "Healthy update failed: $failureMessage" }
             if ([IO.File]::ReadAllText((Join-Path $InstallDir 'payload.ps1')) -ne 'new payload') { throw 'Successful update did not copy its payload.' }
         } elseif ($scenario -eq 'task-rollback-conflict') {
