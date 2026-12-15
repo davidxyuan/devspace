@@ -162,6 +162,7 @@ function Read-InstallerHeartbeat([string]$Path) {
             processStartUtc = $value.processStartUtc
             timestamp = $timestamp
             role = [string]$value.role
+            status = Get-WatchdogProperty $value 'status'
             dashboard = [string]$value.dashboard
             sessionId = $sessionId
         }
@@ -444,7 +445,8 @@ try {
                 $hostHeartbeat = Read-InstallerHeartbeat $hostHeartbeatPath
                 $trayProcess = if ($trayHeartbeat) { Get-Process -Id ([int]$trayHeartbeat.pid) -ErrorAction SilentlyContinue } else { $null }
                 $traySessionReady = $activeConsoleSession -lt 0 -or ($trayProcess -and [int]$trayProcess.SessionId -eq $activeConsoleSession)
-                $trayReady = (Test-InstallerHeartbeatFresh $trayHeartbeat "tray-ui") -and $traySessionReady
+                $trayReady = (Test-InstallerHeartbeatFresh $trayHeartbeat "tray-ui") -and $traySessionReady -and
+                    (Test-WatchdogTrayStatusReady $trayHeartbeat.status)
                 $hostReady = Test-InstallerHeartbeatFresh $hostHeartbeat "host"
                 $dashboardOwnersNow = @(Get-NetTCPConnection -LocalPort $settings.dashboardPort -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique)
                 $hostOwnsDashboard = $hostReady -and [int]$hostHeartbeat.pid -in $dashboardOwnersNow

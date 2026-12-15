@@ -111,6 +111,7 @@ function Read-UpdateHeartbeat([string]$Name) {
 function Test-UpdateHeartbeat([string]$Name, [string]$Role, [int]$MaxAgeSeconds = 15) {
     $heartbeat = Read-UpdateHeartbeat $Name
     if (-not $heartbeat -or [string]$heartbeat.role -ne $Role) { return $false }
+    if ($Role -eq 'tray-ui' -and -not (Test-WatchdogTrayStatusReady $heartbeat.status)) { return $false }
     $stamp = [DateTimeOffset]::MinValue
     if (-not [DateTimeOffset]::TryParse([string]$heartbeat.timestamp, [ref]$stamp)) { return $false }
     $age = ([DateTimeOffset]::UtcNow - $stamp.ToUniversalTime()).TotalSeconds

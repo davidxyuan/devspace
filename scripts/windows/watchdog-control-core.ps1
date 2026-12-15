@@ -1126,6 +1126,13 @@ function Test-WatchdogExecutablePath($Process, [string]$ExpectedPath) {
     } catch { return $false }
 }
 
+function Test-WatchdogTrayStatusReady($Status) {
+    # A live Tray can still be waiting for its first Host response or have lost the link.
+    # Keep service health separate from whether the Tray has received a status.
+    return $Status -is [string] -and -not [string]::IsNullOrWhiteSpace($Status) -and
+        $Status.Trim() -notin @('Checking', 'Host unavailable')
+}
+
 function Test-WatchdogHeartbeatProcess($Heartbeat, [string]$Role, [string]$ConfigPath) {
     try {
         $rolePid = [int]$Heartbeat.pid

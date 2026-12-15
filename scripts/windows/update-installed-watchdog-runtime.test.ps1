@@ -90,6 +90,18 @@ Assert-NotContains 'does not stop ngrok service' "Stop-WatchdogManagedService 'n
     $worker.CreationDate = $born
     $worker.CommandLine = $worker.CommandLine.Replace('C:\test instance\devspace-watchdog.config.json', 'C:\other\devspace-watchdog.config.json')
     if (Test-UpdateHeartbeat 'fixture' 'supervisor') { throw 'Another installation was accepted.' }
+
+    $worker.CommandLine = 'powershell -File "C:\test instance\devspace-watchdog-tray-ui.ps1" -ConfigPath "C:\test instance\devspace-watchdog.config.json"'
+    $sample = [pscustomobject]@{pid=42;role='tray-ui';timestamp=[DateTimeOffset]::UtcNow.ToString('o');processStartUtc=$born.ToString('o');status='Healthy'}
+    if (-not (Test-UpdateHeartbeat 'fixture' 'tray-ui')) { throw 'Connected Tray was rejected.' }
+    foreach ($status in @('Host unavailable', 'Checking', ' ', $null, $false)) {
+        $sample.status = $status
+        if (Test-UpdateHeartbeat 'fixture' 'tray-ui') { throw "Tray with status '$status' was accepted as ready." }
+    }
+    $sample.status = 'Healthy (public verification pending)'
+    if (-not (Test-UpdateHeartbeat 'fixture' 'tray-ui')) { throw 'Connected Tray was rejected after recovery.' }
+    $sample.processStartUtc = $born.AddSeconds(-1).ToString('o')
+    if (Test-UpdateHeartbeat 'fixture' 'tray-ui') { throw 'A healthy label masked a reused Tray PID.' }
 }
 
 & {
