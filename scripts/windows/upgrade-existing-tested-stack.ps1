@@ -230,15 +230,60 @@ function Get-CurrentCapabilityArguments($watchdog) {
         HermesFilesystemScope=[string]$hermes.filesystemScope; HermesAllowedRoots=@($hermes.allowedRoots)
     }
 }
-function Copy-CriticalState([string]$source, [string]$destination) {
-    New-Item -ItemType Directory -Path $destination -Force | Out-Null
+function Get-CriticalStateFiles([string]$source) {
     foreach ($name in @(
         "config.json", "auth.json", "devspace-watchdog.config.json", "devspace-watchdog.ps1", "devspace-watchdog-legacy.ps1",
         "mcp-router.cjs", "run-hermes-gpt.cmd", "run-devspace-watchdog-hidden.vbs",
         "ngrok-cloud-endpoint-*.policy.yml", "ngrok-cloud-endpoint-*.rule.yml"
     )) {
-        Get-ChildItem -LiteralPath $source -Filter $name -File -Force -ErrorAction Stop |
-            ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $destination -Force }
+        Get-ChildItem -LiteralPath $source -Filter $name -File -Force -ErrorAction Stop
+    }
+}
+function Copy-CriticalState([string]$source, [string]$destination) {
+    New-Item -ItemType Directory -Path $destination -Force | Out-Null
+    Get-CriticalStateFiles $source | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $destination -Force }
+}
+function Assert-BackupFileReadable([string]$path) {
+    # Check access without reading secrets or blocking live writers and atomic renames.
+    try {
+        $stream = [IO.File]::Open($path, 'Open', 'Read', ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        $stream.Dispose()
+    } catch { throw "Cannot read backup input: $path ($($_.Exception.GetBaseException().GetType().Name))" }
+}
+function Assert-BackupDirectoryReadable([string]$path, [switch]$Optional) {
+    $path = [IO.Path]::GetFullPath($path)
+    $root = [IO.Path]::GetPathRoot($path)
+    if ($path.TrimEnd('\') -eq $root.TrimEnd('\')) { throw "Cannot copy a volume root: $path" }
+    $current = $root
+    foreach ($part in $path.Substring($root.Length).TrimEnd('\').Split('\')) {
+        $current = [IO.Path]::Combine($current, $part)
+        try { $attributes = [IO.File]::GetAttributes($current) }
+        catch [IO.DirectoryNotFoundException], [IO.FileNotFoundException] {
+            if ($Optional) { return }
+            throw
+        }
+        if ($attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Directory path uses a link: $current" }
+        if (-not ($attributes -band [IO.FileAttributes]::Directory)) { throw "Expected a backup directory: $current" }
+    }
+    $pending = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
+    $pending.Push([IO.DirectoryInfo]::new($path))
+    while ($pending.Count) {
+        $directory = $pending.Pop()
+        foreach ($item in $directory.EnumerateFileSystemInfos()) {
+            # Robocopy /SL /SJ preserves child links without following their targets.
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            if ($item -is [IO.DirectoryInfo]) { $pending.Push($item) }
+            else { Assert-BackupFileReadable $item.FullName }
+        }
+    }
+}
+function Assert-UpgradeInputsReadable([string]$install, [string]$state, [bool]$includeHermes, [string]$hermes) {
+    Assert-CriticalStateBackup $install
+    foreach ($file in (Get-CriticalStateFiles $install)) { Assert-BackupFileReadable $file.FullName }
+    if ($state -ne $install) { Assert-BackupDirectoryReadable $state -Optional }
+    if ($includeHermes) {
+        Assert-BackupDirectoryReadable (Join-Path $hermes '.venv')
+        Assert-BackupDirectoryReadable (Join-Path $env:LOCALAPPDATA 'hermes') -Optional
     }
 }
 function Assert-CriticalStateBackup([string]$backupState) {
@@ -304,8 +349,10 @@ function Invoke-Rollback($manifest, [string]$backupPath, $taskSnapshot) {
     if ($manifest.hermesHomeBackedUp) { $directories['hermes-home'] = Join-Path $env:LOCALAPPDATA 'hermes' }
     foreach ($name in $directories.Keys) {
         if (-not (Test-Path -LiteralPath (Join-Path $backupPath $name) -PathType Container)) { throw "Missing rollback directory: $name" }
+        Assert-BackupDirectoryReadable (Join-Path $backupPath $name)
     }
     Assert-CriticalStateBackup (Join-Path $backupPath 'state')
+    Assert-BackupDirectoryReadable (Join-Path $backupPath 'state')
     try {
         $live = Read-Json (Join-Path $InstallDir "devspace-watchdog.config.json")
         $currentPlan = Get-ManagedListenerPlan $live
@@ -396,6 +443,12 @@ $newCapabilities = [ordered]@{
 $oldCapsJson = if ($watchdog.capabilities) { $watchdog.capabilities | ConvertTo-Json -Depth 8 -Compress } else { "<legacy>" }
 $newCapsJson = $newCapabilities | ConvertTo-Json -Depth 8 -Compress
 $applyCapabilities = [bool]$CapabilitySelection -or $HermesAllowedRoots.Count -gt 0
+$stateDir = if ($config.stateDir) { [IO.Path]::GetFullPath([string]$config.stateDir) } else { [IO.Path]::GetFullPath("$env:USERPROFILE\.local\share\devspace") }
+# Check before taking the listener snapshot. The authoritative backup and its
+# error checks still run after shutdown, since inputs may change.
+if ($DryRun -or -not $VerifyOnly) {
+    Assert-UpgradeInputsReadable $InstallDir $stateDir $upgradeHermes $HermesDir
+}
 $ngrokInspectorPort = Find-NgrokInspectorPort $watchdog
 $listenerPlan = Get-ManagedListenerPlan $watchdog
 Assert-CanStopManagedListeners $listenerPlan
@@ -406,7 +459,6 @@ else { Write-Host "Preserve current effective settings (no capability write requ
 if ($DryRun) { Write-Host "Dry run complete; no live state changed." -ForegroundColor Green; exit 0 }
 if ($VerifyOnly) { Verify-Live; Write-Host "Verification complete." -ForegroundColor Green; exit 0 }
 
-$stateDir = if ($config.stateDir) { [IO.Path]::GetFullPath([string]$config.stateDir) } else { [IO.Path]::GetFullPath("$env:USERPROFILE\.local\share\devspace") }
 $legacyOauth = Join-Path $stateDir "oauth-state.json"
 $sqlite = Join-Path $stateDir "devspace.sqlite"
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"

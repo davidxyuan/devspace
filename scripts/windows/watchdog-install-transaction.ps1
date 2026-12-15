@@ -360,8 +360,16 @@ function Copy-InstallPrivateFile([string]$Source, [string]$Destination) {
 }
 
 function Start-InstallTransaction([string]$InstallDir, [string[]]$Paths, [object[]]$Tasks, [object[]]$LegacyProcesses = @()) {
-    $backup = Join-Path $InstallDir ('configuration-backups\stack-install-' + [Guid]::NewGuid().ToString('N'))
-    [void][IO.Directory]::CreateDirectory($backup)
+    $parent = [IO.Directory]::CreateDirectory((Join-Path $InstallDir 'configuration-backups'))
+    $backup = Join-Path $parent.FullName ('stack-install-' + [Guid]::NewGuid().ToString('N'))
+    # SQLite snapshots and their journals inherit this ACL at creation.
+    $private = [Security.AccessControl.DirectorySecurity]::new()
+    $private.SetAccessRuleProtection($true, $false)
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $private.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+    $directory = [IO.DirectoryInfo]::new($backup)
+    if ($PSVersionTable.PSEdition -eq 'Desktop') { $directory.Create($private) }
+    else { [IO.FileSystemAclExtensions]::Create($directory, $private) }
     $files = @()
     foreach ($target in @($Paths | Select-Object -Unique)) {
         $target = [IO.Path]::GetFullPath($target)
@@ -422,32 +430,67 @@ function Add-InstallDatabaseSnapshot($Transaction, [string]$DatabasePath) {
     $records = @()
     try {
         foreach ($target in $paths) {
-            if ([IO.File]::Exists($target)) { $streams[$target] = [IO.File]::Open($target, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None) }
+            if (Test-InstallTransactionFile $target) { $streams[$target] = [IO.File]::Open($target, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None) }
         }
         foreach ($target in $paths) {
             # Shared-memory locks/indexes are disposable; SQLite reconstructs them
             # from the restored database/WAL. Never restore stale process locks.
             $exists = $streams.ContainsKey($target) -and -not $target.EndsWith('-shm')
             $saved = Join-Path $Transaction.backupPath ('database-' + $records.Count)
+            $access = $null
             if ($exists) {
+                $access = (Get-Acl -LiteralPath $target -ErrorAction Stop).GetSecurityDescriptorSddlForm('Access')
                 $destination = [IO.File]::Open($saved, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
                 try { $streams[$target].CopyTo($destination); $destination.Flush($true) } finally { $destination.Dispose() }
             }
-            $records += [pscustomobject]@{ target=$target; existed=$exists; backup=$saved; sha256=$(if ($exists) { Get-WatchdogFileSha256 $saved } else { '' }); database=$true }
+            $records += [pscustomobject]@{ target=$target; existed=$exists; backup=$saved; sha256=$(if ($exists) { Get-WatchdogFileSha256 $saved } else { '' }); accessSddl=$access; database=$true }
         }
         $Transaction.files += $records
         [IO.File]::WriteAllText((Join-Path $Transaction.backupPath 'transaction.json'), ($Transaction | ConvertTo-Json -Depth 30), [Text.UTF8Encoding]::new($false))
     } finally { foreach ($stream in $streams.Values) { $stream.Dispose() } }
 }
 
+function Set-InstallFileAccess([string]$Path, [Security.AccessControl.FileSecurity]$Access) {
+    # Apply only the DACL, including its inheritance flags, without requesting audit access.
+    if ($PSVersionTable.PSEdition -eq 'Desktop') { [IO.File]::SetAccessControl($Path, $Access) }
+    else { [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]::new($Path), $Access) }
+}
+
 function Restore-InstallDatabaseSnapshot($Files) {
     $streams = @{}
+    $missing = @()
     try {
         # Acquire every handle before changing any database byte. Access denied or
         # another client keeps rollback failed/closed and the old service stopped.
         foreach ($item in $Files) {
-            if ($item.existed -or [IO.File]::Exists($item.target)) {
-                $streams[$item.target] = [IO.File]::Open($item.target, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            if (Test-InstallTransactionFile $item.target) {
+                $streams[$item.target] = [IO.File]::Open($item.target, 'Open', 'Write', 'None')
+                if ($item.existed -and $item.accessSddl -and (Get-Acl -LiteralPath $item.target -ErrorAction Stop).GetSecurityDescriptorSddlForm('Access') -cne $item.accessSddl) {
+                    throw "Database permissions changed; preserving the current file: $($item.target)"
+                }
+            } elseif ($item.existed) {
+                $missing += $item
+            }
+        }
+        foreach ($item in $missing) {
+            $access = [Security.AccessControl.FileSecurity]::new()
+            if ($item.accessSddl) {
+                $access.SetSecurityDescriptorSddlForm($item.accessSddl, 'Access')
+            } else {
+                # Older snapshots did not record database permissions.
+                $access.SetAccessRuleProtection($true, $false)
+                $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+                $access.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user, 'FullControl', 'Allow'))
+            }
+            # Keep the new file empty and exclusively open until its access rules are verified.
+            $streams[$item.target] = [IO.File]::Open($item.target, 'CreateNew', 'Write', 'None')
+            if ($item.accessSddl -and (Get-Acl -LiteralPath $item.target -ErrorAction Stop).GetSecurityDescriptorSddlForm('Access') -ceq $item.accessSddl) {
+                # A file recreated in the original directory may already inherit the exact saved DACL.
+                continue
+            }
+            Set-InstallFileAccess $item.target $access
+            if ($item.accessSddl -and (Get-Acl -LiteralPath $item.target -ErrorAction Stop).GetSecurityDescriptorSddlForm('Access') -cne $item.accessSddl) {
+                throw "Cannot recreate the saved database permissions: $($item.target)"
             }
         }
         foreach ($item in $Files) {
@@ -484,9 +527,7 @@ function Restore-InstallTransactionFile($Item) {
                 if ($Item.accessSddl) {
                     $access = [Security.AccessControl.FileSecurity]::new()
                     $access.SetSecurityDescriptorSddlForm($Item.accessSddl, 'Access')
-                    # Persist just the DACL without requesting the Windows audit privilege.
-                    if ($PSVersionTable.PSEdition -eq 'Desktop') { [IO.File]::SetAccessControl($stage, $access) }
-                    else { [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]::new($stage), $access) }
+                    Set-InstallFileAccess $stage $access
                 }
                 [IO.File]::Move($stage, $target)
                 return

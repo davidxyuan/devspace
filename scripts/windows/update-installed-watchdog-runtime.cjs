@@ -54,6 +54,18 @@ function supervisorTaskName(installDir) {
   const hash = crypto.createHash("sha256").update(path.resolve(installDir).toLowerCase(), "utf8").digest("hex").slice(0, 12);
   return `DevSpaceWatchdogSupervisor-${hash}`;
 }
+function matchesInstallDirectory(recorded, installDir) {
+  if (typeof recorded !== "string" || !path.isAbsolute(recorded)) return false;
+  const stored = path.resolve(recorded);
+  if (stored === installDir) return true;
+  if (process.platform !== "win32" || stored.toLowerCase() !== installDir.toLowerCase()) return false;
+  // Individual Windows directories can be case-sensitive. Ask the filesystem before accepting a variant.
+  try {
+    return fs.realpathSync.native(stored) === fs.realpathSync.native(installDir);
+  } catch {
+    return false;
+  }
+}
 function buildPlan({ installDir, sourceDir, expectedMachineSlug = "" }) {
   installDir = path.resolve(installDir);
   sourceDir = path.resolve(sourceDir);
@@ -66,9 +78,9 @@ function buildPlan({ installDir, sourceDir, expectedMachineSlug = "" }) {
   }
   const config = readJson(configPath);
   const record = readJson(recordPath);
-  if (path.resolve(String(config.stateDir || "")) !== installDir) throw new Error("Watchdog stateDir does not match InstallDir.");
+  if (!matchesInstallDirectory(config.stateDir, installDir)) throw new Error("Watchdog stateDir does not match InstallDir.");
   if (expectedMachineSlug && String(config.machineSlug) !== expectedMachineSlug) throw new Error(`Machine slug mismatch: expected ${expectedMachineSlug}, found ${config.machineSlug}.`);
-  if (path.resolve(String(record.installDir || "")) !== installDir) throw new Error("Tray install record belongs to another installation directory.");
+  if (!matchesInstallDirectory(record.installDir, installDir)) throw new Error("Tray install record belongs to another installation directory.");
   const installedMap = new Map((record.installedFiles || []).map(item => [String(item.name), item]));
   for (const name of PAYLOAD_FILES) {
     const entry = installedMap.get(name);
@@ -147,13 +159,18 @@ function kasperskyEndpointSecurityActive() {
 }
 function parseArgs(argv) {
   const args = { apply: false, allowHermesBusy: false };
+  const valueFor = index => {
+    const value = argv[index];
+    if (!value?.trim() || value.startsWith("--")) throw new Error(`Missing value for ${argv[index - 1]}.`);
+    return value;
+  };
   for (let i = 0; i < argv.length; i++) {
     const key = argv[i];
     if (key === "--apply") args.apply = true;
     else if (key === "--allow-hermes-busy") args.allowHermesBusy = true;
-    else if (key === "--install-dir") args.installDir = argv[++i];
-    else if (key === "--source-dir") args.sourceDir = argv[++i];
-    else if (key === "--expected-machine-slug") args.expectedMachineSlug = argv[++i];
+    else if (key === "--install-dir") args.installDir = valueFor(++i);
+    else if (key === "--source-dir") args.sourceDir = valueFor(++i);
+    else if (key === "--expected-machine-slug") args.expectedMachineSlug = valueFor(++i);
     else throw new Error(`Unknown argument: ${key}`);
   }
   if (!args.installDir || !args.sourceDir) throw new Error("--install-dir and --source-dir are required.");

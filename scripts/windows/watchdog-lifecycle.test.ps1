@@ -54,11 +54,17 @@ try {
     $script:cimReads = 0
     $script:populateUnreadableAfterRead = $false
     function Get-CimInstance {
+        param($ClassName, $Filter)
         $script:cimReads++
         if ($script:populateUnreadableAfterRead -and $script:cimReads -ge 2 -and $script:inventory.Count -gt 1 -and -not [string]$script:inventory[1].CommandLine) {
             $script:inventory[1].CommandLine = 'powershell.exe -NoProfile -Command unrelated'
         }
-        return @($script:inventory | Where-Object { $script:alive })
+        if (-not $script:alive) { return @() }
+        if ($Filter -match 'ProcessId\s*=\s*(\d+)') {
+            $requestedId = [int]$Matches[1]
+            return @($script:inventory | Where-Object { $_.ProcessId -eq $requestedId })
+        }
+        return $script:inventory
     }
     $script:childModes = @()
     function Start-HiddenWatchdogProcess { param($ScriptPath, $ChildMode) $script:signals++; $script:childModes += $ChildMode }
@@ -99,6 +105,12 @@ try {
     $script:inventory[1].CommandLine = $null
     $script:cimReads = 0
     Assert-Throws "live unreadable process still blocks recovery" { Get-RoleProcesses $hostHeartbeatPath } 'Cannot verify PowerShell process 998'
+    Write-TestHeartbeat
+    Assert-True "fresh verified Host heartbeat is independent of unrelated unreadable processes" (Test-RoleHeartbeatFresh $hostHeartbeatPath)
+    Assert-Throws "unreadable process still prevents proof of exit" { Assert-RoleStopped $hostHeartbeatPath } 'Cannot verify PowerShell process 998'
+    $script:inventory[0].CreationDate = $started.AddMinutes(-5)
+    Assert-True "reused heartbeat PID cannot prove health" (-not (Test-RoleHeartbeatFresh $hostHeartbeatPath))
+    $script:inventory[0].CreationDate = $started
     $script:inventory = @($script:inventory[0])
 
     # Use production argument serialization so the fixture matches actual launches.

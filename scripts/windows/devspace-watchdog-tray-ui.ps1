@@ -248,7 +248,6 @@ Write-TrayStartupTrace "notify-visible"
 $http = New-Object System.Net.Http.HttpClient
 $http.Timeout = [TimeSpan]::FromSeconds(2)
 $script:statusTask = $null
-$script:lastStatus = $null
 $script:lastStatusStart = [DateTimeOffset]::MinValue
 $script:statusFailures = 0
 
@@ -261,6 +260,7 @@ function Start-StatusProbe {
 
 function Update-Presentation($Status) {
     if (-not $Status) {
+        $script:trayShared.StatusText = "Host unavailable"
         $notify.Icon = $icons.YELLOW
         $notify.Text = "DevSpace Watchdog - Host unavailable"
         $statusItem.Text = "Status: Host unavailable"
@@ -270,6 +270,7 @@ function Update-Presentation($Status) {
         return
     }
     $overall = $Status.overall
+    $script:trayShared.StatusText = [string]$overall.label
     $color = [string]$overall.color
     if (-not $icons.ContainsKey($color)) { $color = "YELLOW" }
     $notify.Icon = $icons[$color]
@@ -296,9 +297,9 @@ function Complete-StatusProbe {
     if (-not $script:statusTask -or -not $script:statusTask.IsCompleted) { return }
     try {
         if ($script:statusTask.IsCanceled -or $script:statusTask.IsFaulted) { throw "Host status request failed." }
-        $script:lastStatus = $script:statusTask.Result | ConvertFrom-Json
+        $status = $script:statusTask.Result | ConvertFrom-Json
+        Update-Presentation $status
         $script:statusFailures = 0
-        Update-Presentation $script:lastStatus
     } catch {
         $script:statusFailures++
         if ($script:statusFailures -ge 2) { Update-Presentation $null }
@@ -338,7 +339,6 @@ $timer.add_Tick({
         Complete-StatusProbe
         Start-StatusProbe
         if ($script:statusFailures -ge 2) { $script:trayShared.EnsureRequested = $true }
-        $script:trayShared.StatusText = if ($script:lastStatus) { [string]$script:lastStatus.overall.label } else { "Host unavailable" }
         $repairHostItem.Enabled = -not $script:trayShared.ManagementBusy -and -not $script:trayShared.ChildRunning -and -not $script:trayShared.RepairRequested
         $repairHostItem.Text = if ($script:trayShared.ManagementBusy) { "Repair Watchdog Host (management busy)" } elseif ($script:trayShared.ChildRunning) { "Watchdog Host action in progress..." } else { "Repair Watchdog Host" }
         if ($script:trayShared.WorkerMessage) { $statusItem.Text = [string]$script:trayShared.WorkerMessage }

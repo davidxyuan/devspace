@@ -690,6 +690,21 @@ try {
     Assert-True "Tray-only migration does not unconditionally restart user-stopped services" (-not $stackInstallerSource.Contains('& (Join-Path $InstallDir "devspace-watchdog.ps1") -Once'))
     Assert-Contains "installer verifies Host owns dashboard port" $installerSource 'hostOwnsDashboard'
     Assert-Contains "installer verifies Tray is in active console session" $installerSource 'traySessionReady'
+    & {
+        $installerAst = [Management.Automation.Language.Parser]::ParseInput($installerSource, [ref]$null, [ref]$null)
+        $reader = $installerAst.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Read-InstallerHeartbeat'}, $true)
+        . ([scriptblock]::Create($reader.Extent.Text))
+        $path = Join-Path $tempRoot 'tray-readiness.json'
+        $beat = @{role='tray-ui'; pid=$PID; sessionId=1; timestamp=[DateTimeOffset]::UtcNow.ToString('o'); processStartUtc=(Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o'); dashboard='http://127.0.0.1:18777/'}
+        foreach ($label in @('Healthy', 'Checking', 'Host unavailable', 'Checking public MCP', 'Degraded')) {
+            $beat.status = $label
+            Write-WatchdogAtomicJson $path $beat
+            $read = Read-InstallerHeartbeat $path
+            Assert-True "installer retains $label heartbeat for process tracking" ($null -ne $read -and $read.pid -eq $PID)
+            Assert-Equal "installer Tray readiness for $label" (Test-WatchdogTrayStatusReady $read.status) ($label -notin @('Checking', 'Host unavailable'))
+        }
+    }
+    Assert-Contains "installer waits for Tray to reach Host" $installerSource 'Test-WatchdogTrayStatusReady $trayHeartbeat.status'
     Assert-Contains "OpenCodex Tray repair delegates to bootstrap bridge" $coreSource "'RepairOpenCodexTray'"
     Assert-Contains "OpenCodex Tray repair prefers native hidden launcher" $bootstrapSource 'opencodex-tray-launcher.exe'
     Assert-Contains "OpenCodex Tray repair retains VBS compatibility fallback" $bootstrapSource 'opencodex-tray.vbs'

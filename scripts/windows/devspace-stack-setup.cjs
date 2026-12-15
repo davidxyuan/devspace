@@ -7,14 +7,28 @@ const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
+const { parseArgs } = require("node:util");
 const jobsApi = require("./stack-jobs.cjs");
 const management = require("./stack-management.cjs");
-if (!process.argv.includes("--worker")) { delete process.env.DEVSPACE_STACK_OPERATION_TOKEN; delete process.env.DEVSPACE_STACK_JOB_ID; }
 
 if (process.platform !== "win32") {
   console.error("devspace-stack setup currently supports Windows only.");
   process.exit(1);
 }
+
+const { values: options } = parseArgs({
+  args: require.main === module ? process.argv.slice(2) : [],
+  options: {
+    "install-dir": { type: "string", multiple: true },
+    "no-open": { type: "boolean" },
+    worker: { type: "boolean" },
+  },
+});
+const directories = options["install-dir"] || [];
+if (directories.length > 1) throw new Error("Specify --install-dir only once.");
+const requestedDirectory = directories[0] ?? (process.env.DEVSPACE_STACK_INSTALL_DIR || path.join(os.homedir(), ".devspace"));
+if (!requestedDirectory.trim()) throw new Error("--install-dir requires a nonblank directory.");
+if (!options.worker) { delete process.env.DEVSPACE_STACK_OPERATION_TOKEN; delete process.env.DEVSPACE_STACK_JOB_ID; }
 
 const scriptDir = __dirname;
 const packageRoot = path.resolve(process.env.DEVSPACE_STACK_PACKAGE_ROOT || path.join(scriptDir, "..", ".."));
@@ -22,8 +36,7 @@ const templatePath = path.join(scriptDir, "devspace-stack-setup.html");
 const installerPath = path.join(scriptDir, "install-devspace-watchdog.ps1");
 const cliPath = path.join(packageRoot, "dist", "cli.js");
 const packageJsonPath = path.join(packageRoot, "package.json");
-const installDirArgument = process.argv.indexOf("--install-dir");
-const installDir = path.resolve(installDirArgument >= 0 ? process.argv[installDirArgument + 1] : (process.env.DEVSPACE_STACK_INSTALL_DIR || path.join(os.homedir(), ".devspace")));
+const installDir = path.resolve(requestedDirectory);
 const hermesDefaultDir = path.join(os.homedir(), "hermes-gpt");
 const controlToken = crypto.randomBytes(24).toString("base64url");
 const stateDirectory = jobsApi.managementDir(installDir);
@@ -377,7 +390,7 @@ function listen() {
       jobsApi.writeJson(path.join(stateDirectory, "endpoint.json"), { installDir, port, token: controlToken, pid: process.pid, startedAt: new Date().toISOString() });
       console.log(`DevSpace Stack Setup: ${url}`);
       console.log("Keep this window open while installation/update is running.");
-      if (!process.argv.includes("--no-open")) {
+      if (!options["no-open"]) {
         const child = spawn(path.join(process.env.SystemRoot || "C:\\Windows", "System32", "rundll32.exe"), ["url.dll,FileProtocolHandler", url], { windowsHide: true, detached: true, stdio: "ignore" });
         child.unref();
       }
@@ -387,7 +400,7 @@ function listen() {
 }
 
 if (require.main === module) {
-  if (process.argv.includes("--worker")) runWorker().catch(error => { console.error(error.message); process.exitCode = 1; });
+  if (options.worker) runWorker().catch(error => { console.error(error.message); process.exitCode = 1; });
   else { listen(); refreshInventory(false).catch(() => {}); }
 }
 module.exports = { detectInstallState, validateSetup, configurationFingerprint, server, listen };

@@ -107,8 +107,11 @@ if (-not $rollback) { throw 'Rollback function missing.' }
 & {
     $WarningPreference = 'SilentlyContinue'
     Invoke-Expression $rollback.Extent.Text
-    $assertBackup = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-CriticalStateBackup'}, $true)
-    Invoke-Expression $assertBackup.Extent.Text
+    foreach ($name in @('Assert-CriticalStateBackup','Get-CriticalStateFiles','Assert-BackupFileReadable','Assert-BackupDirectoryReadable','Assert-UpgradeInputsReadable')) {
+        $definition = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name}, $true)
+        if (-not $definition) { throw "Missing function: $name" }
+        Invoke-Expression $definition.Extent.Text
+    }
     $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
     $repo = Join-Path $temp ('devspace-upgrade-checkout-' + [guid]::NewGuid().ToString('N'))
     $InstallDir = Join-Path $repo 'install'
@@ -161,6 +164,45 @@ if (-not $rollback) { throw 'Rollback function missing.' }
         try { Invoke-Rollback $manifest $backup $task } catch { $failure = $_.Exception.Message }
         if ($failure -ne 'Missing rollback settings: auth.json' -or $boundary.actions.Count) { throw 'Missing credentials must block rollback before changes.' }
         [IO.File]::Move("$auth.held", $auth)
+        $check = $source.IndexOf('Assert-UpgradeInputsReadable $InstallDir')
+        if ($check -lt 0 -or $check -gt $source.IndexOf('if ($DryRun)') -or $check -gt $source.IndexOf('Stop-ScheduledTask')) {
+            throw 'Upgrade and dry run must check backup inputs before shutdown.'
+        }
+        $settingsRoot = Join-Path $backup 'state'
+        $lock = [IO.File]::Open($auth, 'Open', 'ReadWrite', 'None')
+        try {
+            $failure = ''
+            try { Invoke-Rollback $manifest $backup $task } catch { $failure = $_.Exception.Message }
+            if ($boundary.actions.Count -or $failure -notlike '*Cannot read backup input*auth.json*') { throw 'Locked credentials must block rollback before shutdown.' }
+        } finally { $lock.Dispose() }
+        [void][IO.Directory]::CreateDirectory((Join-Path $repo '.venv'))
+        Assert-UpgradeInputsReadable $settingsRoot $live $true $repo
+        $jobRoot = Join-Path $repo 'hermes\job-supervisor'
+        [void][IO.Directory]::CreateDirectory($jobRoot)
+        $job = Join-Path $jobRoot 'job [1].json'
+        [IO.File]::WriteAllText($job, 'private contents')
+        $lock = [IO.File]::Open($job, 'Open', 'ReadWrite', 'None')
+        try {
+            $link = Join-Path $live 'job-link'
+            New-Item -ItemType Junction -Path $link -Target $jobRoot -ErrorAction Stop | Out-Null
+            try {
+                Assert-BackupDirectoryReadable $live
+                $failure = ''
+                try { Assert-BackupDirectoryReadable (Join-Path $link 'absent') -Optional } catch { $failure = $_.Exception.Message }
+                if ($failure -notlike '*Directory path uses a link*') { throw 'Optional paths must reject link ancestors.' }
+            } finally { [IO.Directory]::Delete($link) }
+            Assert-UpgradeInputsReadable $settingsRoot $live $false $repo
+            $failure = ''
+            try { Assert-UpgradeInputsReadable $settingsRoot $live $true $repo } catch { $failure = $_.Exception.Message }
+            if ($failure -notlike '*Cannot read backup input*' -or -not $failure.Contains($job) -or $failure.Contains('private contents')) { throw 'Unreadable Hermes job must block only Hermes upgrades.' }
+        } finally { $lock.Dispose() }
+        Assert-UpgradeInputsReadable $settingsRoot $live $true $repo
+        $lock = [IO.File]::Open($userFile, 'Open', 'ReadWrite', 'None')
+        try {
+            $failure = ''
+            try { Assert-UpgradeInputsReadable $settingsRoot $live $false $repo } catch { $failure = $_.Exception.Message }
+            if ($failure -notlike '*Cannot read backup input*local.data*') { throw 'Unreadable external state must block upgrades.' }
+        } finally { $lock.Dispose() }
         foreach ($case in @(
             @{flag='upgradeHermes';name='hermes-venv'}, @{flag='hermesHomeBackedUp';name='hermes-home'},
             @{flag='externalStateBackedUp';name='devspace-data'}
@@ -184,6 +226,13 @@ if (-not $rollback) { throw 'Rollback function missing.' }
             try { Restore-UpgradeDirectory $dataBackup $live } catch { $failure = $_.Exception.Message }
             if ($failure -notlike '*Directory copy failed*' -or [IO.File]::ReadAllText($userFile) -cne 'user data') {
                 throw 'Unreadable backup changed live data.'
+            }
+            $boundary.actions.Clear()
+            $failure = ''
+            try { Invoke-Rollback @{externalStateBackedUp=$true;stateDir=$live} $backup $task }
+            catch { $failure = $_.Exception.Message }
+            if ($boundary.actions.Count -or $failure -notlike '*Cannot read backup input*saved.data*') {
+                throw "Locked rollback data must fail before service or settings changes. Actions: $($boundary.actions -join ','); error: $failure"
             }
         } finally { $lock.Dispose() }
         Invoke-Rollback @{externalStateBackedUp=$true;stateDir=$live} $backup $task
