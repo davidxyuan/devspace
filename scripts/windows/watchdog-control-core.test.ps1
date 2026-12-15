@@ -208,11 +208,46 @@ try {
     $protectedConflict = [pscustomobject]@{healthy=$false;busyIndeterminate=$true;activeRequestProtected=$true;identityConflict=$true;httpReachable=$false;error="wrong owner"}
     Assert-Equal "identity conflict overrides active request protection" (Update-WatchdogRecoveryDecision (New-WatchdogState $config) "hermes" $protectedConflict $testSettings $now).record.phase "RecoveryFailed"
     $hungState = New-WatchdogState $config
-    $hung = [pscustomobject]@{healthy=$false;busyIndeterminate=$true;activeRequestProtected=$false;identityConflict=$false;httpReachable=$false;error="transport timeout"}
+    $hung = [pscustomobject]@{healthy=$false;busyIndeterminate=$true;activeRequestProtected=$false;identityConflict=$false;httpReachable=$false;error="transport timeout";pid=101;processStartTicks="100"}
     for ($i = 1; $i -lt $testSettings.busyTransportFailureThreshold; $i++) {
         Assert-Equal "unreachable busy transport confirms before hung threshold $i" (Update-WatchdogRecoveryDecision $hungState "hermes" $hung $testSettings $now.AddSeconds($i)).reason "busy_indeterminate"
     }
-    Assert-Equal "confirmed hung transport can recover" (Update-WatchdogRecoveryDecision $hungState "hermes" $hung $testSettings $now.AddSeconds($testSettings.busyTransportFailureThreshold)).action "Recover"
+    $hungState = Copy-WatchdogObject $hungState
+    Assert-Equal "confirmed hung transport can recover after state roundtrip" (Update-WatchdogRecoveryDecision $hungState "hermes" $hung $testSettings $now.AddSeconds($testSettings.busyTransportFailureThreshold)).action "Recover"
+    $timeout = $hung
+    $reachable = Copy-WatchdogObject $timeout
+    $reachable.httpReachable = $true
+    $reused = [pscustomobject]@{healthy=$false;busyIndeterminate=$true;httpReachable=$false;pid=101;processStartTicks="200"}
+    $newPid = [pscustomobject]@{healthy=$false;busyIndeterminate=$true;httpReachable=$false;pid=102;processStartTicks="100"}
+    $unknown = [pscustomobject]@{healthy=$false;busyIndeterminate=$true;pid=101;processStartTicks="100"}
+    $noBirth = [pscustomobject]@{healthy=$false;busyIndeterminate=$true;httpReachable=$false;pid=101}
+    foreach ($boundary in "reachable","protected","conflict","unknown","noBirth","newPid","reused","missing","legacy") {
+        $streak = New-WatchdogState $config
+        for ($i = 1; $i -lt $testSettings.busyTransportFailureThreshold; $i++) {
+            $null = Update-WatchdogRecoveryDecision $streak "hermes" $timeout $testSettings $now
+        }
+        $interrupt = switch ($boundary) {
+            "reachable" { $reachable }
+            "protected" { $protectedBusy }
+            "conflict" { $protectedConflict }
+            "unknown" { $unknown }
+            "noBirth" { $noBirth }
+        }
+        if ($interrupt) {
+            $paused = Update-WatchdogRecoveryDecision $streak "hermes" $interrupt $testSettings $now
+            Assert-Equal "$boundary does not dispatch recovery" $paused.action "None"
+        }
+        if ($boundary -eq "legacy") { $streak.recovery.hermes.PSObject.Properties.Remove("failureSeries") }
+        $next = switch ($boundary) {
+            "newPid" { $newPid }
+            "reused" { $reused }
+            "missing" { $failed }
+            default { $timeout }
+        }
+        $decision = Update-WatchdogRecoveryDecision $streak "hermes" $next $testSettings $now -DeferAttempt
+        Assert-Equal "$boundary breaks the transport failure streak" $decision.action "None"
+        Assert-Equal "$boundary starts a new count" $decision.record.consecutiveFailures 1
+    }
     $conflict = [pscustomobject]@{healthy=$false;busyIndeterminate=$false;identityConflict=$true;error="wrong owner"}
     Assert-Equal "identity conflict fails closed" (Update-WatchdogRecoveryDecision (New-WatchdogState $config) "devspace" $conflict $testSettings $now).record.phase "RecoveryFailed"
     $healthyState = New-WatchdogState $config; $healthyState.recovery.devspace.attemptCount = 2

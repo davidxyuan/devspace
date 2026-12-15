@@ -478,6 +478,7 @@ function New-WatchdogRecoveryRecord {
     return [pscustomobject][ordered]@{
         phase = "Checking"
         consecutiveFailures = 0
+        failureSeries = ""
         attemptCount = 0
         lastError = ""
         lastRecoveryUtc = $null
@@ -600,6 +601,12 @@ function Update-WatchdogRecoveryDecision($State, [string]$Service, $Health, $Set
     $record = Get-WatchdogProperty $State.recovery $Service $null
     if ($null -eq $record) { $record = New-WatchdogRecoveryRecord; Set-WatchdogProperty $State.recovery $Service $record }
     $desired = [string](Get-WatchdogProperty $State.desired $Service "running")
+    # Only consecutive failures of the same kind count. Older persisted records
+    # have no series, so their mixed failure counts cannot authorize recovery.
+    $previousSeries = [string](Get-WatchdogProperty $record "failureSeries" "")
+    $previousCount = [int]$record.consecutiveFailures
+    Set-WatchdogProperty $record "failureSeries" ""
+    $record.consecutiveFailures = 0
     if ($desired -eq "stopped_by_user") {
         $record.phase = "ManualStop"; $record.nextRetryUtc = $null
         return [pscustomobject]@{ action="None"; reason="stopped_by_user"; record=$record }
@@ -610,7 +617,6 @@ function Update-WatchdogRecoveryDecision($State, [string]$Service, $Health, $Set
     }
     if ([bool](Get-WatchdogProperty $Health "healthy" $false)) {
         $record.phase = "Healthy"
-        $record.consecutiveFailures = 0
         $record.attemptCount = 0
         $record.lastError = ""
         $record.nextRetryUtc = $null
@@ -627,14 +633,21 @@ function Update-WatchdogRecoveryDecision($State, [string]$Service, $Health, $Set
         $record.nextRetryUtc = $null
         return [pscustomobject]@{ action="None"; reason="active_request"; record=$record }
     }
-    $record.consecutiveFailures = [int]$record.consecutiveFailures + 1
-    if ([bool](Get-WatchdogProperty $Health "busyIndeterminate" $false)) {
-        $transportUnreachable = -not [bool](Get-WatchdogProperty $Health "httpReachable" $false)
-        $hungTransportConfirmed = $transportUnreachable -and [int]$record.consecutiveFailures -ge [int]$Settings.busyTransportFailureThreshold
-        if (-not $hungTransportConfirmed) {
-            $record.phase = "Confirming"; $record.nextRetryUtc = $null
-            return [pscustomobject]@{ action="None"; reason="busy_indeterminate"; record=$record }
+    $busy = [bool](Get-WatchdogProperty $Health "busyIndeterminate" $false)
+    if ($busy) {
+        $series = Get-WatchdogTransportIdentity $Health
+        if ($series -and $false.Equals((Get-WatchdogProperty $Health "httpReachable" $null))) {
+            $record.failureSeries = $series
         }
+    } else {
+        $record.failureSeries = "service"
+    }
+    if ($record.failureSeries) {
+        $record.consecutiveFailures = if ($previousSeries -ceq $record.failureSeries) { $previousCount + 1 } else { 1 }
+    }
+    if ($busy -and $record.consecutiveFailures -lt [int]$Settings.busyTransportFailureThreshold) {
+        $record.phase = "Confirming"; $record.nextRetryUtc = $null
+        return [pscustomobject]@{ action="None"; reason="busy_indeterminate"; record=$record }
     }
     if ([int]$record.consecutiveFailures -lt [int]$Settings.failureThreshold) {
         $record.phase = if ([int]$record.consecutiveFailures -eq 1) { "Suspect" } else { "Confirming" }
@@ -1232,6 +1245,13 @@ function Get-WatchdogServicePort([string]$Service, $Config) {
     return 0
 }
 
+function Get-WatchdogTransportIdentity($Observation) {
+    $ownerId = [string](Get-WatchdogProperty $Observation "pid" "")
+    $birth = [string](Get-WatchdogProperty $Observation "processStartTicks" "")
+    if ($ownerId -match '^[1-9][0-9]*$' -and $birth -match '^[1-9][0-9]*$') { return "transport/$ownerId/$birth" }
+    return ""
+}
+
 function Get-WatchdogProcessLayer([string]$Service, $Config, $Processes) {
     $port = Get-WatchdogServicePort $Service $Config
     $listeners = if ($port -gt 0) { @(Get-WatchdogListenOwners $port) } else { @() }
@@ -1242,14 +1262,20 @@ function Get-WatchdogProcessLayer([string]$Service, $Config, $Processes) {
     $primary = @($managed | Where-Object { [int]$_.ProcessId -in $managedListeners } | Select-Object -First 1)
     if ($primary.Count -eq 0) { $primary = @($managed | Select-Object -First 1) }
     $uptime = $null
+    $birth = $null
     if ($primary.Count -and $primary[0].CreationDate) {
-        try { $uptime = [Math]::Max(0, [int]([DateTimeOffset]::Now - [DateTimeOffset]$primary[0].CreationDate).TotalSeconds) } catch { }
+        try {
+            $created = [DateTimeOffset]$primary[0].CreationDate
+            $birth = [string]$created.UtcDateTime.Ticks
+            $uptime = [Math]::Max(0, [int]([DateTimeOffset]::Now - $created).TotalSeconds)
+        } catch { }
     }
     return [pscustomobject]@{
         processFound = ($managed.Count -gt 0)
         listenerFound = ($managedListeners.Count -gt 0)
         identityConflict = ($unknownListeners.Count -gt 0)
         pid = if ($primary.Count) { [int]$primary[0].ProcessId } else { $null }
+        processStartTicks = $birth
         uptimeSeconds = $uptime
         managedPids = $managedPids
         listenerPids = $listeners
@@ -1344,6 +1370,7 @@ function Get-WatchdogServiceHealth([string]$Service, $Config, $Processes) {
     return [pscustomobject][ordered]@{
         service=$Service; enabled=$true; healthy=[bool]$healthy; processFound=[bool]$layer.processFound; listenerFound=[bool]$layer.listenerFound
         identityConflict=[bool]$layer.identityConflict; busyIndeterminate=[bool]$busy; pid=$layer.pid; port=$port; uptimeSeconds=$layer.uptimeSeconds
+        processStartTicks=(Get-WatchdogProperty $layer "processStartTicks" $null)
         httpReachable=[bool]$httpReachable; protocolHealthy=[bool]$protocolHealthy; error=(Protect-WatchdogText $error); detail=$detail; connections=$connectionMetrics
     }
 }
@@ -2340,7 +2367,7 @@ function Stop-WatchdogProcessTree([object[]]$Roots, [object[]]$Processes) {
     }
 }
 
-function Stop-WatchdogManagedService([string]$Service, $Config) {
+function Stop-WatchdogManagedService([string]$Service, $Config, $RecoveryHealth = $null) {
     $serviceLease = $null
     try {
         $serviceInstallDir = if ([string](Get-WatchdogProperty $Config 'configPath' '')) { Split-Path ([string]$Config.configPath) -Parent } else { [string]$Config.stateDir }
@@ -2348,6 +2375,12 @@ function Stop-WatchdogManagedService([string]$Service, $Config) {
         $processes = @(Get-CimInstance Win32_Process -ErrorAction Stop)
         $layer = Get-WatchdogProcessLayer $Service $Config $processes
         if ($layer.identityConflict) { throw 'Configured port is owned by an unrecognized process; refusing to stop it.' }
+        if ([bool](Get-WatchdogProperty $RecoveryHealth "busyIndeterminate" $false)) {
+            $expected = Get-WatchdogTransportIdentity $RecoveryHealth
+            if (-not $expected -or -not $layer.listenerFound -or (Get-WatchdogTransportIdentity $layer) -cne $expected) {
+                throw 'Listener changed since the timeout checks; recovery cancelled.'
+            }
+        }
         $roots = @($processes | Where-Object { Test-WatchdogManagedProcess $_ $Service $Config })
         Stop-WatchdogProcessTree $roots $processes
         return [pscustomobject]@{ success=$true; stopped=@($roots | ForEach-Object { [int]$_.ProcessId }); error='' }
@@ -2374,7 +2407,7 @@ function Invoke-WatchdogServiceRecovery([string]$Service, [string]$ConfigPath, $
     # is the single gate: normal busy/indeterminate states return None, while a service
     # whose HTTP transport remains unreachable past busyTransportFailureThreshold may
     # return Recover. Once that decision is made, the executor must actually stop/start.
-    $stopped = Stop-WatchdogManagedService $Service $Config
+    $stopped = Stop-WatchdogManagedService $Service $Config -RecoveryHealth $Health
     if (-not $stopped.success) { return $stopped }
     return Start-WatchdogManagedService $Service $ConfigPath $Config
     } catch { return [pscustomobject]@{ success=$false; error=(Protect-WatchdogText $_.Exception.Message) } }

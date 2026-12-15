@@ -14,7 +14,7 @@ function Assert-Stop([bool]$Value, [string]$Message) { if (-not $Value) { throw 
     function Enter-StackOperation { return @{} }
     function Exit-StackOperation { }
     function Get-CimInstance { if ($fixture.inventoryFailure) { throw 'inventory unavailable' }; return $fixture.processes }
-    function Get-WatchdogProcessLayer { return @{identityConflict=$false} }
+    function Get-WatchdogProcessLayer { return @{identityConflict=$false;listenerFound=$true;pid=42001;processStartTicks="100"} }
     function Test-WatchdogManagedProcess($Process) { return $Process.ProcessId -eq 42001 }
     function Get-Process {
         param($Id)
@@ -79,6 +79,16 @@ function Assert-Stop([bool]$Value, [string]$Message) { if (-not $Value) { throw 
     $fixture.handles[42002].Born=$fixture.handles[42002].Born.AddSeconds(1)
     $result = Invoke-WatchdogServiceRecovery 'router' 'C:\unused\config.json' $config @{}
     Assert-Stop (-not $result.success -and $fixture.starts -eq 0) 'A changed identity must block automatic recovery.'
+    foreach ($birth in @("99", $null, "100")) {
+        Reset-StopFixture
+        $health = @{busyIndeterminate=$true;pid=42001;processStartTicks=$birth}
+        $result = Invoke-WatchdogServiceRecovery 'hermes' 'C:\unused\config.json' $config $health
+        if ($birth -eq "100") {
+            Assert-Stop ($result.success -and $fixture.starts -eq 1) 'The same listener can recover after confirmed timeouts.'
+        } else {
+            Assert-Stop (-not $result.success -and $fixture.starts -eq 0 -and $fixture.actions.Count -eq 0) 'A replaced or unverifiable listener cannot inherit a recovery decision.'
+        }
+    }
 }
 Write-Output 'PASS managed stop identity, complete preflight, tree order, exit proof and restart refusal.'
 
