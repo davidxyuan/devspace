@@ -3,6 +3,19 @@ param()
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'watchdog-install-transaction.ps1')
 function Assert-InstallTest([bool]$Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
+$inherited = 'D:(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;OW)'
+$replaced = $inherited.Replace('D:', 'D:AI')
+Assert-InstallTest (Test-InstallFileAccessMatch $inherited $replaced) 'An atomic write can set the auto-inherited marker.'
+Assert-InstallTest (Test-InstallFileAccessMatch $replaced $inherited) 'Recreation can omit the auto-inherited marker.'
+foreach ($different in @(
+    $replaced.Replace('D:AI', 'D:PAI'),
+    $replaced.Replace(';ID;', ';;'),
+    $replaced.Replace(';;;OW', ';;;WD'),
+    $replaced.Replace(';FA;', ';FR;'),
+    $replaced.Replace('(A;ID;FA;;;BA)(A;ID;FA;;;OW)', '(A;ID;FA;;;OW)(A;ID;FA;;;BA)')
+)) {
+    Assert-InstallTest (-not (Test-InstallFileAccessMatch $inherited $different)) 'A change to the access rules was ignored.'
+}
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('devspace-install-test-' + [guid]::NewGuid().ToString('N'))
 $originalLocalAppData = $env:LOCALAPPDATA
 $originalNgrokToken = $env:NGROK_AUTHTOKEN

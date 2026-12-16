@@ -453,6 +453,9 @@ and service paths before deciding how to recover.
 
 For a full installation or component activation, rollback compares the access
 rules on existing files and databases with the snapshot before restoring data.
+Windows may mark an unprotected access list as automatically inherited after an
+atomic write. Rollback accepts that marker change only when every rule, its
+position, its inheritance flags and the protection settings still match.
 If permissions changed, keep the backup and current files together for review.
 Preserve the later edits and check who should have access before retrying.
 Older snapshots without recorded rules require a private current-user file or

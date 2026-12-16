@@ -347,10 +347,16 @@ function Test-InstallTransactionFile([string]$Path) {
     return $true
 }
 
+function Test-InstallFileAccessMatch([string]$Actual, [string]$Expected) {
+    # File.Replace can set SE_DACL_AUTO_INHERITED on an unprotected DACL.
+    # Compare every ACE (including order and inheritance) and all other flags.
+    return ($Actual -creplace '^D:AI\(', 'D:(') -ceq ($Expected -creplace '^D:AI\(', 'D:(')
+}
+
 function Assert-InstallFileAccess([string]$Path, [string]$ExpectedSddl) {
     $access = Get-Acl -LiteralPath $Path -ErrorAction Stop
     if ($ExpectedSddl) {
-        if ($access.GetSecurityDescriptorSddlForm('Access') -ceq $ExpectedSddl) { return }
+        if (Test-InstallFileAccessMatch $access.GetSecurityDescriptorSddlForm('Access') $ExpectedSddl) { return }
     } else {
         # Without historical access rules, accept only a private current-user file.
         $rules = $access.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
@@ -513,8 +519,8 @@ function Restore-InstallDatabaseSnapshot($Files) {
             $access = New-InstallFileAccess $item.accessSddl
             # Keep the new file empty and exclusively open until its access rules are verified.
             $streams[$item.target] = [IO.File]::Open($item.target, 'CreateNew', 'Write', 'None')
-            if ($item.accessSddl -and (Get-Acl -LiteralPath $item.target -ErrorAction Stop).GetSecurityDescriptorSddlForm('Access') -ceq $item.accessSddl) {
-                # A file recreated in the original directory may already inherit the exact saved DACL.
+            if ($item.accessSddl -and (Test-InstallFileAccessMatch (Get-Acl -LiteralPath $item.target -ErrorAction Stop).GetSecurityDescriptorSddlForm('Access') $item.accessSddl)) {
+                # A file recreated in the original directory may already inherit the saved rules.
                 continue
             }
             Set-InstallFileAccess $item.target $access
