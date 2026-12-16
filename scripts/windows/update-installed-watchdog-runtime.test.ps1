@@ -55,6 +55,11 @@ Assert-Contains 'uses lifecycle stop' '-Mode Stop'
 Assert-Contains 'proves roles stopped' '-Mode CheckStopped'
 Assert-Contains 'waits for existing supervisor' 'Wait-InstallSupervisorTaskStopped'
 Assert-Contains 'restarts only changed backend router' "Restart-WatchdogManagedService 'router'"
+Assert-Contains 'leaves a disabled Router stopped' "(Test-WatchdogServiceEnabled 'router' "
+$guardIndex = $source.IndexOf('identity=Get-WatchdogIdleRouterIdentity')
+if ($guardIndex -lt $source.IndexOf('if (-not $Apply)') -or $guardIndex -gt $source.IndexOf('$backupSet = New-UpdateBackup')) {
+    throw 'Router activity must be checked after preview and before backup and downtime.'
+}
 Assert-Contains 'restores payload on update failure' 'payload was restored'
 Assert-Contains 'requires explicit apply' 'if (-not $Apply)'
 Assert-Contains 'detects Kaspersky before batch mutation' 'function Test-UpdateKasperskyEndpointSecurity'
@@ -169,13 +174,21 @@ Assert-NotContains 'does not stop ngrok service' "Stop-WatchdogManagedService 'n
     if (-not $definition) { throw 'Cannot verify the final service checks.' }
     . ([scriptblock]::Create($definition.Extent.Text))
     $backupDir = 'C:\fixture path\configuration-backups\runtime-update-one'
+    $configPath = 'C:\fixture path\devspace-watchdog.config.json'
+    $plan = @{identity='original';configPath=$configPath}
     function Read-WatchdogJson { @{} }
-    function Restart-WatchdogManagedService { @{success=$false;error='fixture router restart failed'} }
+    function Restart-WatchdogManagedService($Service,$Path,$Config,$RouterPlan) {
+        if ($RouterPlan -ne $plan) { throw 'Lost Router plan at restart.' }
+        @{success=$false;error='fixture router restart failed'}
+    }
     function Wait-UpdateServiceHealth { throw 'fixture service is unhealthy' }
+    $message = ''
+    try { Confirm-UpdatedServices -RouterChanged $true -BackupDirectory $backupDir } catch { $message=$_.Exception.Message }
+    if (-not $message.Contains('Missing Router restart plan')) { throw 'Router restart allowed without a plan.' }
     foreach ($changed in @($true,$false)) {
         $expected = if ($changed) { 'fixture router restart failed' } else { 'fixture service is unhealthy' }
         $message = ''
-        try { Confirm-UpdatedServices -RouterChanged $changed -BackupDirectory $backupDir } catch { $message=$_.Exception.Message }
+        try { Confirm-UpdatedServices -RouterChanged $changed -BackupDirectory $backupDir -RouterPlan $plan } catch { $message=$_.Exception.Message }
         if (-not $message.Contains($expected) -or -not $message.Contains($backupDir) -or -not $message.Contains('Runtime files were updated')) {
             throw "Final service check omitted the installed state, failure, or backup: $message"
         }

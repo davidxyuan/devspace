@@ -89,6 +89,38 @@ function Assert-Stop([bool]$Value, [string]$Message) { if (-not $Value) { throw 
             Assert-Stop (-not $result.success -and $fixture.starts -eq 0 -and $fixture.actions.Count -eq 0) 'A replaced or unverifiable listener cannot inherit a recovery decision.'
         }
     }
+
+    function Get-WatchdogServiceHealth { return $fixture.router }
+    function Get-WatchdogFileSha256 { return $fixture.hash }
+    $config.routerPath = 'C:\unused\router.cjs'
+    $plan = @{configPath='C:\unused\config.json';configHash='original';identity='transport/42001/100/8766'}
+    foreach ($scenario in @('active','missing','string','array','fraction','inconsistent','replaced','different-port','other-config','ambiguous','drift','unhealthy','idle')) {
+        Reset-StopFixture
+        $fixture.hash = 'original'
+        $fixture.processes[0] | Add-Member NoteProperty CommandLine 'node.exe C:\unused\router.cjs C:\unused\config.json'
+        $metrics = [pscustomobject]@{activeRequests=[long]0;openClientSockets=2;services=[pscustomobject]@{devspace=[pscustomobject]@{activeRequests=0}}}
+        $fixture.router = @{healthy=$true;enabled=$true;pid=42001;processStartTicks='100';port=8766;connections=$metrics}
+        switch ($scenario) {
+            'active' { $metrics.activeRequests=1 }
+            'missing' { $fixture.router.connections=$null }
+            'string' { $metrics.activeRequests='0' }
+            'array' { $metrics.activeRequests=@(0) }
+            'fraction' { $metrics.activeRequests=0.1 }
+            'inconsistent' { $metrics.services.devspace.activeRequests=1 }
+            'replaced' { $fixture.router.processStartTicks='101' }
+            'different-port' { $fixture.router.port=8767 }
+            'other-config' { $fixture.processes[0].CommandLine += '.other' }
+            'ambiguous' { $fixture.processes += $fixture.processes[0] }
+            'drift' { $fixture.hash='changed' }
+            'unhealthy' { $fixture.router.healthy=$false }
+        }
+        $result = Restart-WatchdogManagedService 'router' $plan.configPath $config -RouterPlan $plan
+        if ($scenario -eq 'idle') {
+            Assert-Stop ($result.success -and $fixture.starts -eq 1) "Idle sockets alone must not prevent update: $($result.error)"
+        } else {
+            Assert-Stop (-not $result.success -and $fixture.actions.Count -eq 0 -and $fixture.starts -eq 0) "Router update must defer before any stop or start: $scenario"
+        }
+    }
 }
 Write-Output 'PASS managed stop identity, complete preflight, tree order, exit proof and restart refusal.'
 

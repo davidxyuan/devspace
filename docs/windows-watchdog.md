@@ -445,6 +445,15 @@ that existed, install receipt, supervisor XML and manifest. A redirected
 `configuration-backups` directory or unverifiable permissions stop the update.
 Existing backups retain their original permissions.
 
+When the Router script changes and the Router is enabled, the runtime updater
+checks for a single matching listener with zero active requests before backup.
+It checks again under the service lock before stopping that Router. A new
+process, changed configuration, active stream or missing request count blocks
+the restart. Idle sockets alone are harmless. Schedule a quiet maintenance
+window because new requests can arrive after the last check. If the second
+check fails, the files have already changed. Keep the reported backup and
+verify the running version before resuming. A disabled Router stays stopped.
+
 Keep this directory with the machine. It covers the runtime transaction only.
 Preserve configuration, credentials, databases and Hermes data separately.
 If the updater reports an unknown file or a later service verification failure,

@@ -1380,7 +1380,10 @@ function Get-WatchdogServiceHealth([string]$Service, $Config, $Processes) {
                 $httpReachable = $routerProbe.httpReachable
                 $protocolHealthy = $routerProbe.semanticHealthy
                 $detail = "router_status=$($routerProbe.semanticHealthy)"
-                $connectionMetrics = if ($routerProbe.json) { Get-WatchdogProperty $routerProbe.json "connections" $null } else { $null }
+                # Preserve the JSON shape. A singleton array must not become an idle object.
+                if ($routerProbe.json -and $routerProbe.json.connections -is [System.Management.Automation.PSCustomObject]) {
+                    $connectionMetrics = $routerProbe.json.connections
+                }
                 $probeError = $routerProbe.error
             }
             "ngrok" {
@@ -2413,7 +2416,37 @@ function Stop-WatchdogProcessTree([object[]]$Roots, [object[]]$Processes) {
     }
 }
 
-function Stop-WatchdogManagedService([string]$Service, $Config, $RecoveryHealth = $null) {
+function Get-WatchdogIdleRouterIdentity($Config, [string]$ConfigPath, [object[]]$Processes) {
+    $roots = @($Processes | Where-Object { Test-WatchdogManagedProcess $_ 'router' $Config })
+    if ($roots.Count -ne 1 -or -not (Test-WatchdogCommandToken $roots[0].CommandLine $Config.routerPath) -or
+        -not (Test-WatchdogCommandToken $roots[0].CommandLine $ConfigPath)) {
+        throw 'Cannot identify a unique Router for this configuration. Update deferred.'
+    }
+    $health = Get-WatchdogServiceHealth 'router' $Config $Processes
+    $identity = Get-WatchdogTransportIdentity $health
+    if (-not $health.enabled -or -not $health.healthy -or -not $identity -or $health.pid -ne $roots[0].ProcessId) {
+        throw 'Cannot verify the running Router listener. Update deferred.'
+    }
+    $metrics = $health.connections
+    if ($metrics -isnot [System.Management.Automation.PSCustomObject] -or
+        $metrics.services -isnot [System.Management.Automation.PSCustomObject]) {
+        throw 'Router request counts unavailable. Update deferred.'
+    }
+    $counters = @($metrics)
+    foreach ($service in $metrics.services.PSObject.Properties) {
+        if ($service.Value -isnot [System.Management.Automation.PSCustomObject]) { throw 'Invalid Router service metrics. Update deferred.' }
+        $counters += $service.Value
+    }
+    foreach ($counter in $counters) {
+        $count = $counter.activeRequests
+        if (($count -isnot [int] -and $count -isnot [long]) -or $count -ne 0) {
+            throw 'Router has active requests or unverified request counts. Update deferred.'
+        }
+    }
+    return "$identity/$($health.port)"
+}
+
+function Stop-WatchdogManagedService([string]$Service, $Config, $RecoveryHealth = $null, $RouterPlan = $null) {
     $serviceLease = $null
     try {
         $serviceInstallDir = if ([string](Get-WatchdogProperty $Config 'configPath' '')) { Split-Path ([string]$Config.configPath) -Parent } else { [string]$Config.stateDir }
@@ -2428,6 +2461,13 @@ function Stop-WatchdogManagedService([string]$Service, $Config, $RecoveryHealth 
             }
         }
         $roots = @($processes | Where-Object { Test-WatchdogManagedProcess $_ $Service $Config })
+        if ($null -ne $RouterPlan) {
+            if ($Service -ne 'router' -or -not $RouterPlan.configHash -or
+                (Get-WatchdogFileSha256 $RouterPlan.configPath) -cne $RouterPlan.configHash -or
+                (Get-WatchdogIdleRouterIdentity $Config $RouterPlan.configPath $processes) -cne $RouterPlan.identity) {
+                throw 'Router or configuration changed during update. Restart cancelled.'
+            }
+        }
         Stop-WatchdogProcessTree $roots $processes
         return [pscustomobject]@{ success=$true; stopped=@($roots | ForEach-Object { [int]$_.ProcessId }); error='' }
     } catch {
@@ -2435,10 +2475,10 @@ function Stop-WatchdogManagedService([string]$Service, $Config, $RecoveryHealth 
     } finally { Exit-StackOperation $serviceLease }
 }
 
-function Restart-WatchdogManagedService([string]$Service, [string]$ConfigPath, $Config) {
+function Restart-WatchdogManagedService([string]$Service, [string]$ConfigPath, $Config, $RouterPlan = $null) {
     $restartLease = Enter-StackOperation -InstallDir (Split-Path $ConfigPath -Parent)
     try {
-    $stopped = Stop-WatchdogManagedService $Service $Config
+    $stopped = Stop-WatchdogManagedService $Service $Config -RouterPlan $RouterPlan
     if (-not $stopped.success) { return $stopped }
     return Start-WatchdogManagedService $Service $ConfigPath $Config
     } finally { Exit-StackOperation $restartLease }

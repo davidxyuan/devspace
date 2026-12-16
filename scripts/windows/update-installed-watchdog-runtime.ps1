@@ -224,11 +224,12 @@ function Wait-UpdateServiceHealth {
         Start-Sleep -Milliseconds 500
     } while ($true)
 }
-function Confirm-UpdatedServices([bool]$RouterChanged, [string]$BackupDirectory) {
+function Confirm-UpdatedServices([bool]$RouterChanged, [string]$BackupDirectory, $RouterPlan) {
     try {
         if ($RouterChanged) {
+            if (-not $RouterPlan.identity -or $RouterPlan.configPath -cne $configPath) { throw 'Missing Router restart plan.' }
             $liveConfig = Read-WatchdogJson $configPath
-            $restart = Restart-WatchdogManagedService 'router' $configPath $liveConfig
+            $restart = Restart-WatchdogManagedService 'router' $configPath $liveConfig -RouterPlan $RouterPlan
             if (-not $restart.success) { throw "Router restart failed: $($restart.error)" }
         }
         Wait-UpdateServiceHealth
@@ -281,6 +282,7 @@ foreach ($name in $allFiles) {
     if (-not [IO.File]::Exists($source)) { throw "Update source is missing: $source" }
     if ([IO.Path]::GetExtension($source) -eq '.ps1') { Assert-UpdatePowerShellSyntax $source }
 }
+$plannedConfigHash = Get-WatchdogFileSha256 $configPath
 $config = Read-WatchdogJson $configPath
 if ([IO.Path]::GetFullPath([string]$config.stateDir) -ne $InstallDir) { throw 'Watchdog stateDir does not match InstallDir.' }
 if ($ExpectedMachineSlug -and [string]$config.machineSlug -cne $ExpectedMachineSlug) { throw "Machine slug mismatch: expected $ExpectedMachineSlug, found $($config.machineSlug)." }
@@ -336,6 +338,18 @@ if (-not $Apply) {
     else { Write-Host 'Preview only. Re-run with -Apply to update this verified installation.' }
     return
 }
+$routerChanged = ($changes.name -contains 'mcp-router.cjs') -and (Test-WatchdogServiceEnabled 'router' $config)
+$routerPlan = $null
+if ($routerChanged) {
+    if ([IO.Path]::GetFullPath($config.routerPath) -ne (Join-Path $InstallDir 'mcp-router.cjs')) {
+        throw 'Configured Router is outside this runtime. Update deferred.'
+    }
+    $routerPlan = [pscustomobject]@{
+        configPath=$configPath; configHash=$plannedConfigHash
+        identity=Get-WatchdogIdleRouterIdentity $config $configPath @(Get-CimInstance Win32_Process -ErrorAction Stop)
+    }
+}
+if (-not $plannedConfigHash -or (Get-WatchdogFileSha256 $configPath) -cne $plannedConfigHash) { throw 'Configuration changed before backup.' }
 $backupSet = New-UpdateBackup -InstallDir $InstallDir -SourceDir $SourceDir -Changes $changes -MachineSlug $config.machineSlug `
     -PlannedRecordHash $plannedRecordHash -SupervisorName $supervisorSpec.name -SupervisorXml $previousSupervisorTaskXml
 $backupDir = $backupSet.directory
@@ -344,7 +358,6 @@ $recordBackup = $backupSet.recordPath
 $recordBackupHash = $backupSet.recordHash
 
 $rolesStopped = $false
-$routerChanged = [bool]($changes.name -contains 'mcp-router.cjs')
 try {
     $addedFiles = @{}
     $updatedRecordHash = $null
@@ -429,6 +442,6 @@ try {
     throw "Runtime update failed and payload was restored: $failure. Backup: $backupDir"
 }
 
-Confirm-UpdatedServices -RouterChanged $routerChanged -BackupDirectory $backupDir
+Confirm-UpdatedServices -RouterChanged $routerChanged -BackupDirectory $backupDir -RouterPlan $routerPlan
 Write-Host "Watchdog runtime update complete. Backup: $backupDir" -ForegroundColor Green
 } finally { Exit-StackOperation $lease }

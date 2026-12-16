@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "id": "tray-20261216-candidate.6",
+  "id": "tray-20261216-candidate.7",
   "channel": "candidate",
   "description": "Pinned candidate inputs, not a tested stable combination. Preserve existing installations; stage upgrades separately.",
   "components": {
