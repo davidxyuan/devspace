@@ -132,8 +132,11 @@ if ((Get-WatchdogFileSha256 $data) -ne $before -or (Get-Acl -LiteralPath $data).
 try { Undo-InstallTransaction $tx; throw 'unexpected replacement restore' }
 catch { if ($_.Exception.Message -notmatch 'permissions changed') { throw } }
 if ([IO.File]::ReadAllText($data) -cne 'replacement with different permissions') { throw 'Rollback modified the replacement file' }
-[IO.File]::Move($data, ($data + '.replacement'))
 $tx.files[0].PSObject.Properties.Remove('accessSddl')
+try { Undo-InstallTransaction $tx; throw 'Legacy database restore accepted unverified access' }
+catch { if ($_.Exception.Message -notmatch 'permissions changed') { throw } }
+if ([IO.File]::ReadAllText($data) -cne 'replacement with different permissions') { throw 'Legacy rollback modified the replacement file' }
+[IO.File]::Move($data, ($data + '.replacement'))
 Undo-InstallTransaction $tx
 $legacyAcl = Get-Acl -LiteralPath $data
 $rules = $legacyAcl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])

@@ -168,6 +168,39 @@ try {
     $legacyAccess = (Get-Acl -LiteralPath $legacyFile.target).GetSecurityDescriptorSddlForm('Access')
     Assert-InstallTest ($legacyAccess -ceq $snapshotAcl.GetSecurityDescriptorSddlForm('Access') -and [IO.File]::ReadAllText($legacyFile.target) -ceq $saved) 'Legacy recovery broadened file permissions or lost data.'
 
+    # File.Replace keeps the destination's access rules. A replacement must not
+    # receive the original settings if access changed since the snapshot.
+    $first = Join-Path $testRoot 'first-settings.txt'
+    $last = Join-Path $testRoot 'last-settings.txt'
+    [IO.File]::WriteAllText($first,'original first')
+    Copy-InstallPrivateFile $configPath $last
+    $guarded = Start-InstallTransaction $testRoot @($first,$last) @()
+    [IO.File]::WriteAllText($first,'later first')
+    [IO.File]::WriteAllText($last,'later last')
+    $item = $guarded.files[1]
+    Set-InstallFileAccess $last $configAcl
+    $laterAccess = (Get-Acl -LiteralPath $last).GetSecurityDescriptorSddlForm('Access')
+    Assert-InstallTest ($item.accessSddl -cne $laterAccess) 'Fixture did not change the access rules.'
+    try { Undo-InstallTransaction $guarded; throw 'Rollback accepted changed file permissions.' }
+    catch { if ($_.Exception.Message -notlike '*File permissions changed*last-settings.txt*') { throw } }
+    Assert-InstallTest ([IO.File]::ReadAllText($first) -ceq 'later first' -and [IO.File]::ReadAllText($last) -ceq 'later last') 'Rollback changed files before checking the entire set.'
+    Assert-InstallTest ((Get-Acl -LiteralPath $last).GetSecurityDescriptorSddlForm('Access') -ceq $laterAccess) 'Rollback overwrote the later access rules.'
+    $oldItem = $item.PSObject.Copy()
+    $oldItem.PSObject.Properties.Remove('accessSddl')
+    foreach ($record in @($item,$oldItem)) {
+        try { Restore-InstallTransactionFile $record; throw 'Single-file restore accepted changed access.' }
+        catch { if ($_.Exception.Message -notlike '*File permissions changed*') { throw } }
+    }
+    [IO.File]::WriteAllText($last,$saved)
+    try { Restore-InstallTransactionFile $item; throw 'Unchanged bytes masked a change in access.' }
+    catch { if ($_.Exception.Message -notlike '*File permissions changed*') { throw } }
+    [IO.File]::Move($last, "$last.edited")
+    Undo-InstallTransaction $guarded
+    Assert-InstallTest ((Get-Acl -LiteralPath $last).GetSecurityDescriptorSddlForm('Access') -ceq $item.accessSddl -and [IO.File]::ReadAllText($last) -ceq $saved) 'Recovery after resolving the access conflict failed.'
+    [IO.File]::WriteAllText($last,'legacy edit')
+    Restore-InstallTransactionFile $oldItem
+    Assert-InstallTest ([IO.File]::ReadAllText($last) -ceq $saved) 'Private legacy target was not restored.'
+
     $logicalQuiesceMarker = Join-Path $testRoot 'legacy-watchdog-poller.disabled'
     [IO.File]::WriteAllText((Join-Path $testRoot 'devspace-watchdog.ps1'), @'
 $legacyPollerDisableMarker = Join-Path $stateDir "legacy-watchdog-poller.disabled"

@@ -451,6 +451,13 @@ If the updater reports an unknown file or a later service verification failure,
 retain both versions and the diagnostic output. Check the actual running roles
 and service paths before deciding how to recover.
 
+For a full installation or component activation, rollback compares the access
+rules on existing files and databases with the snapshot before restoring data.
+If permissions changed, keep the backup and current files together for review.
+Preserve the later edits and check who should have access before retrying.
+Older snapshots without recorded rules require a private current-user file or
+an absent destination. These checks do not change permissions on existing files.
+
 ## Troubleshooting
 
 The installer prints `DevSpace watchdog install failed.` followed by a `Fix:`

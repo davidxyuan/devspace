@@ -347,14 +347,40 @@ function Test-InstallTransactionFile([string]$Path) {
     return $true
 }
 
-function Copy-InstallPrivateFile([string]$Source, [string]$Destination) {
-    $private = [Security.AccessControl.FileSecurity]::new()
-    $private.SetAccessRuleProtection($true, $false)
-    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
-    $private.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user, 'FullControl', 'Allow'))
+function Assert-InstallFileAccess([string]$Path, [string]$ExpectedSddl) {
+    $access = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    if ($ExpectedSddl) {
+        if ($access.GetSecurityDescriptorSddlForm('Access') -ceq $ExpectedSddl) { return }
+    } else {
+        # Without historical access rules, accept only a private current-user file.
+        $rules = $access.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+        if ($access.AreAccessRulesProtected -and $rules.Count -eq 1 -and
+            $rules[0].IdentityReference -eq [Security.Principal.WindowsIdentity]::GetCurrent().User -and
+            $rules[0].AccessControlType -eq 'Allow' -and $rules[0].FileSystemRights -eq 'FullControl') { return }
+    }
+    throw "File permissions changed; cannot confirm safe access: $Path"
+}
+
+function New-InstallFileAccess([string]$RestoreAccessSddl) {
+    $access = [Security.AccessControl.FileSecurity]::new()
+    if ($RestoreAccessSddl) {
+        $access.SetSecurityDescriptorSddlForm($RestoreAccessSddl, 'Access')
+    } else {
+        $access.SetAccessRuleProtection($true, $false)
+        $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $access.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user, 'FullControl', 'Allow'))
+    }
+    return $access
+}
+
+function Copy-InstallPrivateFile([string]$Source, [string]$Destination, [string]$RestoreAccessSddl = '') {
+    $access = New-InstallFileAccess $RestoreAccessSddl
     # Secure the empty file while exclusively open, before copying any credentials.
     $empty = [IO.File]::Open($Destination, 'CreateNew', 'Write', 'None')
-    try { Set-Acl -LiteralPath $Destination -AclObject $private -ErrorAction Stop }
+    try {
+        Set-InstallFileAccess $Destination $access
+        Assert-InstallFileAccess $Destination $RestoreAccessSddl
+    }
     finally { $empty.Dispose() }
     [IO.File]::Copy($Source, $Destination, $true)
 }
@@ -478,23 +504,13 @@ function Restore-InstallDatabaseSnapshot($Files) {
         foreach ($item in $Files) {
             if (Test-InstallTransactionFile $item.target) {
                 $streams[$item.target] = [IO.File]::Open($item.target, 'Open', 'Write', 'None')
-                if ($item.existed -and $item.accessSddl -and (Get-Acl -LiteralPath $item.target -ErrorAction Stop).GetSecurityDescriptorSddlForm('Access') -cne $item.accessSddl) {
-                    throw "Database permissions changed; preserving the current file: $($item.target)"
-                }
+                if ($item.existed) { Assert-InstallFileAccess $item.target $item.accessSddl }
             } elseif ($item.existed) {
                 $missing += $item
             }
         }
         foreach ($item in $missing) {
-            $access = [Security.AccessControl.FileSecurity]::new()
-            if ($item.accessSddl) {
-                $access.SetSecurityDescriptorSddlForm($item.accessSddl, 'Access')
-            } else {
-                # Older snapshots did not record database permissions.
-                $access.SetAccessRuleProtection($true, $false)
-                $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
-                $access.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user, 'FullControl', 'Allow'))
-            }
+            $access = New-InstallFileAccess $item.accessSddl
             # Keep the new file empty and exclusively open until its access rules are verified.
             $streams[$item.target] = [IO.File]::Open($item.target, 'CreateNew', 'Write', 'None')
             if ($item.accessSddl -and (Get-Acl -LiteralPath $item.target -ErrorAction Stop).GetSecurityDescriptorSddlForm('Access') -ceq $item.accessSddl) {
@@ -502,9 +518,7 @@ function Restore-InstallDatabaseSnapshot($Files) {
                 continue
             }
             Set-InstallFileAccess $item.target $access
-            if ($item.accessSddl -and (Get-Acl -LiteralPath $item.target -ErrorAction Stop).GetSecurityDescriptorSddlForm('Access') -cne $item.accessSddl) {
-                throw "Cannot recreate the saved database permissions: $($item.target)"
-            }
+            Assert-InstallFileAccess $item.target $item.accessSddl
         }
         foreach ($item in $Files) {
             if (-not $streams.ContainsKey($item.target)) { continue }
@@ -526,25 +540,28 @@ function Restore-InstallTransactionFile($Item) {
     $target = [string]$Item.target
     $exists = Test-InstallTransactionFile $target
     if (-not $exists -and -not $Item.existed) { return }
-    if ($exists -and $Item.existed -and (Get-WatchdogFileSha256 $target) -eq $Item.sha256) { return }
+    if ($exists -and $Item.existed) {
+        Assert-InstallFileAccess $target $Item.accessSddl
+        if ((Get-WatchdogFileSha256 $target) -eq $Item.sha256) { return }
+    }
 
     # The transaction knows the original bytes but cannot identify the last writer.
     # Displace the actual file on its own volume, including external policy files.
     $recovery = "$target.devspace-recovery-$([guid]::NewGuid().ToString('N')).bak"
     if ($Item.existed) {
         $stage = "$recovery.tmp"
-        Copy-InstallPrivateFile $Item.backup $stage
+        $stageAccess = if (-not $exists) { $Item.accessSddl } else { '' }
+        Copy-InstallPrivateFile $Item.backup $stage -RestoreAccessSddl $stageAccess
         try {
             if ((Get-WatchdogFileSha256 $stage) -ne $Item.sha256) { throw "Rollback backup changed: $($Item.backup)" }
             if (-not $exists) {
-                if ($Item.accessSddl) {
-                    $access = [Security.AccessControl.FileSecurity]::new()
-                    $access.SetSecurityDescriptorSddlForm($Item.accessSddl, 'Access')
-                    Set-InstallFileAccess $stage $access
-                }
+                Assert-InstallFileAccess $stage $Item.accessSddl
                 [IO.File]::Move($stage, $target)
                 return
             }
+            # Replace preserves the destination DACL, not the one on our staged copy.
+            if (-not (Test-InstallTransactionFile $target)) { throw "File disappeared during rollback: $target" }
+            Assert-InstallFileAccess $target $Item.accessSddl
             [IO.File]::Replace($stage, $target, $recovery)
         } catch {
             if ([IO.File]::Exists($recovery)) { Write-Warning "Rollback retained $recovery after a restore failure." }
@@ -557,10 +574,13 @@ function Restore-InstallTransactionFile($Item) {
 }
 
 function Undo-InstallTransaction($Transaction) {
-    # Verify every backup before restoring any byte.
+    # Reject access conflicts before changing tasks, databases or earlier files.
     foreach ($item in $Transaction.files) {
-        if ($item.existed -and (-not [IO.File]::Exists($item.backup) -or (Get-WatchdogFileSha256 $item.backup) -ne $item.sha256)) {
+        if ($item.existed -and (-not (Test-InstallTransactionFile $item.backup) -or (Get-WatchdogFileSha256 $item.backup) -ne $item.sha256)) {
             throw "Installation rollback backup is missing or corrupt: $($item.backup)"
+        }
+        if ((Test-InstallTransactionFile $item.target) -and $item.existed) {
+            Assert-InstallFileAccess $item.target $item.accessSddl
         }
     }
     foreach ($created in @($Transaction.createdTasks)) {
