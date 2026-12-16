@@ -337,7 +337,11 @@ async function collectInventory(options = {}) {
     const previousMatches = previous && previous.source?.head === entry.source.head && previous.installedVersion === entry.installedVersion && sameRepository(previous.latest?.repository, source.repository) && previous.latest?.branch === source.branch;
     const cached = remoteCache[key] || (previousMatches && previous.latest.checkedAt ? previous.latest : null);
     entry.latest = cached ? { ...cached } : emptyLatest();
-    if (!options.checkLatest || latestIsCurrent(cached, now, options.cacheTtlMs ?? TTL)) return;
+    if (latestIsCurrent(cached, now, options.cacheTtlMs ?? TTL)) return;
+    if (!options.checkLatest) {
+      if (entry.latest.state === "current") entry.latest.state = "stale";
+      return;
+    }
     try {
       entry.latest = { state: "current", ...(await latestSource(source, entry, fetcher)), repository: source.repository, branch: source.branch, checkedAt, reason: null };
       remoteCache[key] = { ...entry.latest };

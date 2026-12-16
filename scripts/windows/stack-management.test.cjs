@@ -116,6 +116,11 @@ function hermesStagingPlan(inventory, id, actionId) {
   await collect({ checkLatest: true }); assert.equal(networkCalls, calls, "TTL avoids repeated remote checks");
   const persisted = JSON.parse(JSON.stringify(i));
   await collect({ checkLatest: true, cache: persisted }); assert.equal(networkCalls, calls, "TTL survives a worker restart using persisted inventory");
+  const aged = await collect({ checkLatest: false, cache: persisted, now: () => clock + 900000 });
+  assert.equal(component(aged, "hermes-agent").latest.state, "stale", "local discovery cannot renew an expired remote check");
+  assert.equal(component(aged, "hermes-agent").latest.version, "0.21.0");
+  assert.equal(component(persisted, "hermes-agent").latest.state, "current", "keep the original record intact");
+  assert.equal(networkCalls, calls);
 
   // A detached historical DevSpace checkout must expose migration explicitly and preserve its bytes.
   const historicalPackageRoot = path.join(temp, "historical-package");

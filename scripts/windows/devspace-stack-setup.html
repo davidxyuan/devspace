@@ -113,7 +113,7 @@ const refreshManagementStatus=()=>refresh();
 
     // Shared component contract: keep every product visible even when discovery is unavailable.
     const componentCatalog = [["node","Node.js"],["npm","npm"],["git","Git"],["python","Python"],["devspace-official","DevSpace Official"],["devspace-tray-fork","DevSpace Tray fork"],["hermes-gpt","Hermes GPT"],["hermes-agent","Hermes Agent"],["router","MCP Router"],["ngrok","ngrok"],["legacy-watchdog","Legacy Watchdog"],["tray","Watchdog Tray"]];
-    const management = { inventory:null, jobId:null, submitting:false, polling:false, timer:null, terminalJobId:null, inventoryLoading:false };
+    const management = { inventory:null, inventoryConflict:false, jobId:null, submitting:false, polling:false, timer:null, terminalJobId:null, inventoryLoading:false };
     const componentNode = (tag, text) => { const n=document.createElement(tag); if(text!==undefined)n.textContent=String(text); return n; };
     function managementBusy() { return management.submitting || Boolean(management.jobId); }
     function setManagementBusy() {
@@ -121,11 +121,33 @@ const refreshManagementStatus=()=>refresh();
       const applyButton=$("#apply"); if(applyButton)applyButton.disabled=managementBusy();
       renderComponents();
     }
+    // A legacy Host can still return "current" for a cached upstream check.
+    function expiredCheck(latest) {
+      if(latest?.state!=="current")return latest?.state==="stale";
+      const age=Date.now()-Date.parse(latest.checkedAt);
+      return !(age>=0 && age<15*60*1000);
+    }
+    function unavailableReason(component,action) {
+      if(action.enabled!==true)return action.reason||"Unavailable";
+      const bundled=component.id==="devspace-tray-fork" && action.id==="install";
+      return !bundled && expiredCheck(component.latest) ? "Version check expired. Check latest versions again." : "";
+    }
     function renderComponents(inventory) {
-      if(inventory)management.inventory=inventory;
+      if(inventory) {
+        // Status polls and component requests can arrive in either order.
+        const previous=management.inventory;
+        const last=Date.parse(previous?.checkedAt), next=Date.parse(inventory.checkedAt);
+        if(last<=Date.now() && (!Number.isFinite(next) || next<last)) {
+          management.inventoryConflict=inventory.revision!==previous.revision;
+        } else {
+          management.inventory=inventory;
+          management.inventoryConflict=false;
+        }
+      }
       const snapshot=management.inventory, root=$("#component-rows"); root.replaceChildren();
       $("#components-state").textContent=snapshot ? `Local checked: ${snapshot.checkedAt||"unknown"} · Remote checked: ${snapshot.remoteCheckedAt||"not checked"}${snapshot.refreshing?" · Refreshing":""}` : "Discovery unavailable. Installation and latest versions are unknown.";
       $("#components-blockers").textContent=(snapshot?.blockers||[]).map(x=>typeof x==="string"?x:x.reason||x.message||JSON.stringify(x)).join("\n");
+      if(management.inventoryConflict)$("#components-state").textContent+=" · Conflicting inventory. Showing the newer scan. Refresh before changing components.";
       const found=new Map((snapshot?.components||[]).map(c=>[c.id,c]));
       for(const [id,label] of componentCatalog) {
         const c=found.get(id)||{id,label,installState:"unknown",runtimeState:"unknown",actions:[]};
@@ -133,7 +155,7 @@ const refreshManagementStatus=()=>refresh();
         const cell=(text)=>{const n=componentNode("td",text);row.append(n);return n;};
         cell(c.label||label); cell(`${c.installState||"unknown"} / ${c.runtimeState||"unknown"}`);
         cell(c.installedVersion||"Unknown");
-        const latest=c.latest;
+        const latest=expiredCheck(c.latest)?{...c.latest,state:"stale"}:c.latest;
         cell(latest ? [latest.state||"unknown",latest.version&&`Version: ${latest.version}`,latest.tag&&`Tag: ${latest.tag}`,latest.commit&&`Commit: ${latest.commit}`,latest.reason,latest.checkedAt&&`Checked: ${latest.checkedAt}`].filter(Boolean).join("\n") : "Unknown / not checked");
         cell(c.tested ? (typeof c.tested==="string"?c.tested:JSON.stringify(c.tested)) : "No historical test record");
         const source=c.source||{};
@@ -141,9 +163,10 @@ const refreshManagementStatus=()=>refresh();
         const actions=cell();
         for(const action of c.actions||[]) {
           const button=componentNode("button",action.label||action.id);button.type="button";
-          button.disabled=action.enabled!==true||managementBusy()||!snapshot?.revision;
-          button.title=action.reason||"";button.addEventListener("click",()=>requestComponentAction(c,action));actions.append(button);
-          if(action.reason)actions.append(componentNode("div",action.reason));
+          const reason=unavailableReason(c,action);
+          button.disabled=Boolean(reason)||management.inventoryConflict||managementBusy()||!snapshot?.revision;
+          button.title=reason;button.addEventListener("click",()=>requestComponentAction(c,action));actions.append(button);
+          if(reason)actions.append(componentNode("div",reason));
         }
         if(!(c.actions||[]).length)actions.textContent="No available action";
         root.append(row);
@@ -198,8 +221,10 @@ const refreshManagementStatus=()=>refresh();
       finally { management.inventoryLoading=false; }
     }
     async function requestComponentAction(component,action) {
-      if(managementBusy()||action.enabled!==true)return;
+      if(managementBusy()||management.inventoryConflict||!management.inventory?.revision)return;
+      if(!management.inventory.components.includes(component)||unavailableReason(component,action)){renderComponents();return;}
       if(!confirm(`${action.label||action.id}: ${component.label||component.id}?`))return;
+      if(unavailableReason(component,action)){renderComponents();return;}
       management.submitting=true;setManagementBusy();
       try {
         const requestId=globalThis.crypto?.randomUUID?.()||`${Date.now()}-${Math.random().toString(16).slice(2)}`;

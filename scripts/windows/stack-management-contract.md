@@ -8,6 +8,8 @@ The Setup Node process owns asynchronous operations independently of the Watchdo
 - `GET /api/job?id=...`: `{id,type,componentId,action,phase,step,startedAt,updatedAt,finishedAt,exitCode,result,error,lines:[{timestamp,source,text}]}`. Phases: queued, running, completed, failed, rollback_failed.
 - `/api/status` adds `inventory`, `activeJob`, `activeJobId`, `configurationFingerprint` to its existing shape. Configuration apply sends the fingerprint; existing unselected components stay enabled. An omitted or unchanged field preserves existing settings.
 
+Setup and Control Center order local scans by `checkedAt`. When a delayed response carries an older scan with a different revision, the page keeps the newer scan and disables component changes until the scans agree or a fresh scan arrives. Job tracking continues independently. The upstream timestamp for each component expires after 15 minutes. Local discovery preserves the last upstream version for reference and cannot renew that timestamp. Installing the bundled Tray requires no upstream check.
+
 Component IDs: `node`, `npm`, `git`, `python`, `devspace-official`, `devspace-tray-fork`, `hermes-gpt`, `hermes-agent`, `router`, `ngrok`, `legacy-watchdog`, `tray`.
 
 Each component contains `id,label,installState` (installed/missing/partial/unknown), `runtimeState` (running/stopped/unknown/n/a), `installedVersion`, `path`, `source:{kind,repository,branch,head,trackingRef,dirty}`, `latest:{state,version,tag,commit,url,checkedAt,reason}`, `tested` (historical manifest entry or null), `actions:[{id,label,enabled,reason}]`, `detail`. Version tag and product version are separate. Unknown remote data never means missing installation. A dirty source is never replaced or implicitly switched to another channel.

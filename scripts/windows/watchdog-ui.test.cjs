@@ -35,7 +35,61 @@ function harness(name) {
   vm.runInContext(source,sandbox,{filename:name});
   return {sandbox,query,requests,saved,run:script=>vm.runInContext(script,sandbox)};
 }
+async function inventoryOrder(name) {
+  const {run,query,sandbox,requests}=harness(name);
+  const now=Date.now(), stamp=offset=>new Date(now+offset).toISOString();
+  const fresh={revision:"new",checkedAt:stamp(-1000),components:[
+    {id:"hermes-agent",installState:"unknown",detail:"Two installations",actions:[{id:"update",enabled:false}]}
+  ]};
+  const old={revision:"old",checkedAt:stamp(-60000),components:[
+    {id:"hermes-agent",installState:"installed",installedVersion:"cli-only",
+     latest:{state:"current",version:"upstream",checkedAt:stamp(-900000)},actions:[{id:"update",enabled:true}]}
+  ]};
+  sandbox.fresh=fresh;
+  sandbox.old=old;
+  const row=()=>query("#component-rows").children.find(r=>r.dataset.componentId==="hermes-agent").children;
+  let delayed;
+  const slowResponse=new Promise(resolve=>{delayed=resolve;});
+  sandbox.response=()=>slowResponse;
+  const pending=run("refreshComponents()");
+  run("renderComponents(fresh); attachManagementStatus({inventory:old})");
+  assert.equal(run("management.inventory.revision"),"new","old Host poll replaced newer discovery");
+  assert.match(row()[5].textContent,/Two installations/);
+  assert.equal(row()[6].children[0].disabled,true);
+  delayed(old);await pending;
+  assert.equal(run("management.inventory.revision"),"new","late components response replaced newer status");
+  assert.match(query("#components-state").textContent,/Conflicting inventory/);
+  assert.equal(row()[6].children[0].disabled,true);
+  old.checkedAt=stamp(-500);
+  run("attachManagementStatus({inventory:old})");
+  assert.equal(run("management.inventory.revision"),"old","a newer scan can report a different revision");
+  assert.match(row()[3].textContent,/stale/);
+  assert.match(row()[3].textContent,/upstream/);
+  assert.equal(row()[6].children[0].disabled,true);
+  await run("requestComponentAction(old.components[0],old.components[0].actions[0])");
+  assert.equal(requests.length,1,"expired upstream data must not issue a request");
+  old.components[0].latest.checkedAt=stamp(-5000);
+  run("attachManagementStatus({inventory:old})");
+  assert.equal(row()[6].children[0].disabled,false);
+  run("attachManagementStatus({inventory:fresh})");
+  assert.equal(row()[6].children[0].disabled,true,"disagreeing revisions suspend even a fresh enabled update");
+  await run("requestComponentAction(old.components[0],old.components[0].actions[0])");
+  assert.equal(requests.length,1);
+  run("attachManagementStatus({inventory:old})");
+  assert.equal(row()[6].children[0].disabled,false);
+  sandbox.confirm=()=>{old.components[0].latest.checkedAt=stamp(-901000);return true;};
+  await run("requestComponentAction(old.components[0],old.components[0].actions[0])");
+  assert.equal(requests.length,1,"recheck expiry after confirmation");
+  old.components[0].latest.checkedAt=stamp(60000);
+  run("attachManagementStatus({inventory:old})");
+  assert.equal(row()[6].children[0].disabled,true);
+  old.components[0].id="devspace-tray-fork";
+  old.components[0].actions[0].id="install";
+  run("renderComponents(old)");
+  assert.equal(query("#component-rows").children.find(r=>r.dataset.componentId==="devspace-tray-fork").children[6].children[0].disabled,false);
+}
 async function exercise(name) {
+  await inventoryOrder(name);
   const h=harness(name), {run,query,sandbox,requests}=h;
   run("renderComponents()");
   assert.equal(query("#component-rows").children.length,12,"all component rows exist without discovery");
