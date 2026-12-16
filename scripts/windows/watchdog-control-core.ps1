@@ -1000,7 +1000,11 @@ function Invoke-WatchdogHttpRequest(
         return [pscustomobject]@{ reachable=$true; status=[int]$response.StatusCode; body=$responseBody; headers=$headers; error="" }
     } catch {
         $failure = $_.Exception
-        while ($failure.InnerException) { $failure = $failure.InnerException }
+        # .NET can wrap an aborted socket inside a timeout. Keep the timeout
+        # before falling back to the innermost error for non-timeout failures.
+        while ($failure.InnerException -and $failure -isnot [TimeoutException] -and $failure -isnot [OperationCanceledException]) {
+            $failure = $failure.InnerException
+        }
         $probeMessage = if ($failure -is [OperationCanceledException] -or $failure -is [TimeoutException]) {
             "HTTP probe timed out after $TimeoutSeconds seconds; service exit is not established."
         } else { Protect-WatchdogText $failure.Message }

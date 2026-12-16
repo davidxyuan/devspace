@@ -49,6 +49,16 @@ function New-TestConfig([string]$Root) {
 
 function Copy-Editable($Config) { return Copy-WatchdogObject (Get-WatchdogEditableConfig $Config) }
 
+# A connection can succeed without ever receiving response headers.
+$stalled = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+try {
+    $stalled.Start()
+    $response = Invoke-WatchdogHttpRequest "http://127.0.0.1:$($stalled.LocalEndpoint.Port)/" -TimeoutSeconds 2 -Local
+    Assert-True "probe connected to the stalled listener" ($stalled.Pending())
+    Assert-Equal "no HTTP response received" $response.reachable $false
+    Assert-Contains "socket cancellation preserves the HTTP timeout" $response.error "HTTP probe timed out after 2 seconds"
+} finally { $stalled.Stop() }
+
 # Completed reads must still honor the total body deadline.
 $chunkedStream = [pscustomobject]@{ remaining = 4096 }
 $chunkedStream | Add-Member ScriptMethod ReadAsync {
