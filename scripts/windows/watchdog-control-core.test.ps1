@@ -77,6 +77,15 @@ function Copy-Editable($Config) { return Copy-WatchdogObject (Get-WatchdogEditab
     Assert-LocalProbe devspace '{"ok":true,"name":["devspace"]}' $false
     Assert-LocalProbe router '{"ok":true,"machine":"alpha","routes":"missing"}' $false
     Assert-LocalProbe router '{"ok":true,"machine":["alpha"],"routes":{}}' $false
+    foreach ($optional in @('', ',"connections":null', ',"connections":[{"activeRequests":0,"services":{}}]')) {
+        $probeBody = '{"ok":true,"machine":"alpha","routes":{}' + $optional + '}'
+        $result = Get-WatchdogServiceHealth 'router' (New-TestConfig 'C:\unused') @()
+        Assert-True 'Router health is independent of optional traffic metrics' $result.healthy
+        Assert-True 'Missing or malformed metrics cannot authorize an idle restart' ($null -eq $result.connections)
+    }
+    $probeBody = '{"ok":true,"machine":"alpha","routes":{},"connections":{"activeRequests":1,"services":{}}}'
+    $result = Get-WatchdogServiceHealth 'router' (New-TestConfig 'C:\unused') @()
+    Assert-Equal 'Retain active Router count even when healthy' $result.connections.activeRequests 1
     Assert-LocalProbe hermes ' {"status":"ok","server":"hermes-gpt","mcp_path":"/mcp"}' $true
     Assert-LocalProbe hermes '{"status":["ok"],"server":"hermes-gpt","mcp_path":"/mcp"}' $false
     Assert-LocalProbe hermes '{"status":"ok","server":"hermes-gpt","mcp_path":["/mcp"]}' $false

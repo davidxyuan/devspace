@@ -1381,8 +1381,11 @@ function Get-WatchdogServiceHealth([string]$Service, $Config, $Processes) {
                 $protocolHealthy = $routerProbe.semanticHealthy
                 $detail = "router_status=$($routerProbe.semanticHealthy)"
                 # Preserve the JSON shape. A singleton array must not become an idle object.
-                if ($routerProbe.json -and $routerProbe.json.connections -is [System.Management.Automation.PSCustomObject]) {
-                    $connectionMetrics = $routerProbe.json.connections
+                if ($routerProbe.json) {
+                    $field = $routerProbe.json.PSObject.Properties['connections']
+                    if ($field -and $field.Value -is [System.Management.Automation.PSCustomObject]) {
+                        $connectionMetrics = $field.Value
+                    }
                 }
                 $probeError = $routerProbe.error
             }
@@ -2428,7 +2431,7 @@ function Get-WatchdogIdleRouterIdentity($Config, [string]$ConfigPath, [object[]]
         throw 'Cannot verify the running Router listener. Update deferred.'
     }
     $metrics = $health.connections
-    if ($metrics -isnot [System.Management.Automation.PSCustomObject] -or
+    if ($metrics -isnot [System.Management.Automation.PSCustomObject] -or -not $metrics.PSObject.Properties['services'] -or
         $metrics.services -isnot [System.Management.Automation.PSCustomObject]) {
         throw 'Router request counts unavailable. Update deferred.'
     }
@@ -2438,8 +2441,8 @@ function Get-WatchdogIdleRouterIdentity($Config, [string]$ConfigPath, [object[]]
         $counters += $service.Value
     }
     foreach ($counter in $counters) {
-        $count = $counter.activeRequests
-        if (($count -isnot [int] -and $count -isnot [long]) -or $count -ne 0) {
+        $field = $counter.PSObject.Properties['activeRequests']
+        if (-not $field -or ($field.Value -isnot [int] -and $field.Value -isnot [long]) -or $field.Value -ne 0) {
             throw 'Router has active requests or unverified request counts. Update deferred.'
         }
     }
