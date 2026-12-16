@@ -430,6 +430,27 @@ user can access. It is intended for corporate machines where administrator right
 are unavailable. Install Git, Node.js, npm, and ngrok through approved company
 channels first, then run the installer with `-UserMode`.
 
+## Existing Tray runtime updates
+
+Run `scripts/windows/update-installed-watchdog-runtime.ps1` without `-Apply`
+to check the machine, installed receipt, supervisor, and proposed file changes.
+Preview leaves the running installation in place and creates no backup. Both
+updaters disable batch changes when they detect Kaspersky Endpoint Security.
+Keep the current installation if the preview reports this restriction.
+
+On an eligible installation, the updater creates a private directory under
+`configuration-backups/runtime-update-*` for the current Windows user. Before
+asking the Tray, Host or supervisor to stop it reads back the changed files
+that existed, install receipt, supervisor XML and manifest. A redirected
+`configuration-backups` directory or unverifiable permissions stop the update.
+Existing backups retain their original permissions.
+
+Keep this directory with the machine. It covers the runtime transaction only.
+Preserve configuration, credentials, databases and Hermes data separately.
+If the updater reports an unknown file or a later service verification failure,
+retain both versions and the diagnostic output. Check the actual running roles
+and service paths before deciding how to recover.
+
 ## Troubleshooting
 
 The installer prints `DevSpace watchdog install failed.` followed by a `Fix:`
@@ -444,7 +465,7 @@ line for common setup problems. The most common cases are:
 | `does not support the required --url and --binding flags` or `unknown flag: --url` | The selected ngrok binary is outdated. Rerun with `-InstallTools` so the installer downloads the official latest stable agent, or pass `-NgrokPath` pointing to a current ngrok v3 binary. |
 | `schtasks.exe failed to register DevSpaceNgrokWatchdogUserPoller` | Open PowerShell as Administrator, delete the stale task with `schtasks.exe /Delete /TN DevSpaceNgrokWatchdogUserPoller /F`, then rerun. |
 | A cmd or PowerShell window flashes every minute | Use `-TaskLauncher Vbs` when Windows Script Host is permitted. |
-| Kaspersky reports that VBScript attempted to start PowerShell, or VBS returns `Permission denied` | Rerun the installer with `-TaskLauncher PowerShell`. |
+| Endpoint protection flags the launcher or denies execution | Stop the installation, preserve the event details and use your organization's security review process. |
 | Public URL returns `502` | Check `http://127.0.0.1:8765/__router/status`, then check `%USERPROFILE%\.devspace\devspace-watchdog.log` and `ngrok-watchdog.err.log`. |
 | ngrok reports `ERR_NGROK_18021` | The ngrok account has too many concurrent endpoints. Stop another endpoint in the ngrok dashboard or use a plan with more endpoint capacity. |
 | Cloud Endpoint URL does not reach this computer | Merge the generated `.rule.yml` into the Cloud Endpoint Traffic Policy, then wait one minute or run `%USERPROFILE%\.devspace\devspace-watchdog.ps1 -Once`. |

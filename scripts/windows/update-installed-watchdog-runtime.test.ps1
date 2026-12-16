@@ -288,6 +288,48 @@ Assert-NotContains 'does not stop ngrok service' "Stop-WatchdogManagedService 'n
     }
 }
 
+# Exercise backup creation on NTFS without invoking a service or registering a task.
+& {
+    . (Join-Path $PSScriptRoot 'watchdog-install-transaction.ps1')
+    $definition = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'New-UpdateBackup'}, $true)
+    if (-not $definition) { throw 'Missing runtime backup preflight.' }
+    . ([scriptblock]::Create($definition.Extent.Text))
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('watchdog-update-backup-' + [guid]::NewGuid().ToString('N'))
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $writeJson = (Get-Command Write-WatchdogAtomicJson -CommandType Function).ScriptBlock
+    function Write-WatchdogAtomicJson($Path,$Value,[switch]$PassThruHash) {
+        & $writeJson $Path $Value -PassThruHash:$PassThruHash
+        if ($damage) { [IO.File]::WriteAllText((Join-Path (Split-Path $Path -Parent) $damage),'changed') }
+    }
+    try {
+        [void][IO.Directory]::CreateDirectory($root)
+        $payload = Join-Path $root 'payload.txt'
+        $receipt = Join-Path $root 'watchdog-tray-install.json'
+        [IO.File]::WriteAllText($payload,'installed')
+        [IO.File]::WriteAllText($receipt,'{}')
+        $change = @{name='payload.txt';targetExisted=$true;targetHash=(Get-WatchdogFileSha256 $payload);sourceHash=('a' * 64)}
+        $inputArgs = @{InstallDir=$root; SourceDir=$root; Changes=@($change); MachineSlug='fixture'
+            PlannedRecordHash=(Get-WatchdogFileSha256 $receipt); SupervisorName='fixture'; SupervisorXml='<Task />'}
+        $artifacts = @('payload.txt','watchdog-tray-install.json','previous-supervisor-task.xml','runtime-update-manifest.json')
+        $damage = ''
+        $verified = New-UpdateBackup @inputArgs
+        if (-not (Get-Acl -LiteralPath $verified.directory).AreAccessRulesProtected) { throw 'Runtime backup inherited parent access.' }
+        foreach ($path in @($verified.directory) + @($artifacts | ForEach-Object { Join-Path $verified.directory $_ })) {
+            $rules = (Get-Acl -LiteralPath $path).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+            if ($rules.Count -ne 1 -or $rules[0].IdentityReference -ne $user -or $rules[0].AccessControlType -ne 'Allow' -or
+                $rules[0].FileSystemRights -ne 'FullControl') { throw "Unexpected runtime backup access: $path" }
+        }
+        foreach ($damage in $artifacts) {
+            try { New-UpdateBackup @inputArgs; throw "Accepted damaged backup: $damage" }
+            catch { if ($_.Exception.Message -notlike "*Backup verification failed: $damage*") { throw } }
+        }
+    } finally {
+        if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($root)) -ne [IO.Path]::GetTempPath().TrimEnd('\') -or
+            [IO.Path]::GetFileName($root) -notmatch '^watchdog-update-backup-[a-f0-9]{32}$') { throw 'Unexpected fixture path.' }
+        if ([IO.Directory]::Exists($root)) { Remove-Item -LiteralPath $root -Recurse -Force }
+    }
+}
+
 # Run the real transaction block with isolated files and lifecycle doubles.
 $transaction = $ast.FindAll({param($node) $node -is [Management.Automation.Language.TryStatementAst] -and $node.Body.Extent.Text.Contains('$sourceBootstrap = Join-Path $SourceDir') -and -not $node.Body.Extent.Text.Contains('$lease = Enter-StackOperation $InstallDir')}, $true) | Select-Object -First 1
 if (-not $transaction) { throw 'Runtime update transaction was not found.' }

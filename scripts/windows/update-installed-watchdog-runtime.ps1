@@ -119,6 +119,53 @@ function Copy-UpdateFile([string]$Source, [string]$Destination, [string]$Expecte
         if ((Get-WatchdogFileSha256 $Destination) -ne $ExpectedHash) { throw "Installed file hash mismatch after copy: $Destination" }
     } finally { $sha.Dispose() }
 }
+function New-UpdateBackup([string]$InstallDir, [string]$SourceDir, [object[]]$Changes, [string]$MachineSlug,
+    [string]$PlannedRecordHash, [string]$SupervisorName, [string]$SupervisorXml) {
+    if ([string]::IsNullOrWhiteSpace($SupervisorXml)) { throw 'Cannot back up an empty supervisor task definition.' }
+    $backupDir = New-InstallBackupDirectory $InstallDir 'runtime-update'
+    $recordPath = Join-Path $InstallDir 'watchdog-tray-install.json'
+    $backupFiles = @()
+    foreach ($change in $Changes) {
+        $target = Join-Path $InstallDir $change.name
+        $backup = Join-Path $backupDir $change.name
+        if ($change.targetExisted) {
+            [IO.File]::Copy($target, $backup, $false)
+            $hash = Get-WatchdogFileSha256 $backup
+            if ($hash -ne $change.targetHash) { throw "Backup hash mismatch for $($change.name)" }
+            $backupFiles += [pscustomobject]@{name=$change.name;path=$backup;sha256=$hash;existed=$true;sourceSha256=$change.sourceHash}
+        } else {
+            $backupFiles += [pscustomobject]@{name=$change.name;path='';sha256='';existed=$false;sourceSha256=$change.sourceHash}
+        }
+    }
+    $recordBackup = Join-Path $backupDir 'watchdog-tray-install.json'
+    [IO.File]::Copy($recordPath, $recordBackup, $false)
+    $recordBackupHash = Get-WatchdogFileSha256 $recordBackup
+    if ($recordBackupHash -ne $PlannedRecordHash) { throw 'Install record changed before backup.' }
+    $taskBackup = Join-Path $backupDir 'previous-supervisor-task.xml'
+    [IO.File]::WriteAllText($taskBackup, $SupervisorXml, [Text.Encoding]::Unicode)
+    $taskHash = Get-WatchdogFileSha256 $taskBackup
+    $manifestPath = Join-Path $backupDir 'runtime-update-manifest.json'
+    $manifestHash = Write-WatchdogAtomicJson $manifestPath ([pscustomobject]@{
+        schemaVersion=1; createdAt=[DateTimeOffset]::UtcNow.ToString('o'); machineSlug=$MachineSlug
+        sourceDir=$SourceDir; installDir=$InstallDir; files=$backupFiles; installRecordSha256=$recordBackupHash
+        supervisorTaskName=$SupervisorName; supervisorTaskXmlSha256=$taskHash
+    }) -PassThruHash
+
+    # Read the entire set back after publishing the manifest, before asking any role to stop.
+    $expected = @{'runtime-update-manifest.json'=$manifestHash; 'previous-supervisor-task.xml'=$taskHash; 'watchdog-tray-install.json'=$PlannedRecordHash}
+    foreach ($item in $backupFiles) { if ($item.existed) { $expected[$item.name] = $item.sha256 } }
+    foreach ($name in $expected.Keys) {
+        $path = Join-Path $backupDir $name
+        if (-not (Test-InstallTransactionFile $path) -or (Get-WatchdogFileSha256 $path) -ne $expected[$name]) {
+            throw "Backup verification failed: $name in $backupDir"
+        }
+    }
+    if (-not [string]::Equals([IO.File]::ReadAllText($taskBackup), $SupervisorXml, [StringComparison]::Ordinal)) {
+        throw 'Supervisor task backup differs from the exported definition.'
+    }
+    return [pscustomobject]@{directory=$backupDir;files=$backupFiles;recordPath=$recordBackup;recordHash=$recordBackupHash}
+}
+
 function Read-UpdateHeartbeat([string]$Name) {
     $path = Join-Path $InstallDir $Name
     if (-not [IO.File]::Exists($path)) { return $null }
@@ -289,34 +336,12 @@ if (-not $Apply) {
     else { Write-Host 'Preview only. Re-run with -Apply to update this verified installation.' }
     return
 }
-$backupDir = Join-Path $InstallDir ('configuration-backups\runtime-update-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0,8))
-[void][IO.Directory]::CreateDirectory($backupDir)
-$backupFiles = @()
-foreach ($change in $changes) {
-    $target = Join-Path $InstallDir $change.name
-    $backup = Join-Path $backupDir $change.name
-    if ($change.targetExisted) {
-        [IO.File]::Copy($target, $backup, $false)
-        $hash = Get-WatchdogFileSha256 $backup
-        if ($hash -ne $change.targetHash) { throw "Backup hash mismatch for $($change.name)" }
-        $backupFiles += [pscustomobject]@{name=$change.name;path=$backup;sha256=$hash;existed=$true;sourceSha256=$change.sourceHash}
-    } else {
-        $backupFiles += [pscustomobject]@{name=$change.name;path='';sha256='';existed=$false;sourceSha256=$change.sourceHash}
-    }
-}
-$recordBackup = Join-Path $backupDir 'watchdog-tray-install.json'
-[IO.File]::Copy($recordPath, $recordBackup, $false)
-$recordBackupHash = Get-WatchdogFileSha256 $recordBackup
-if ($recordBackupHash -ne $plannedRecordHash) { throw 'Install record changed before backup.' }
-$taskBackup = Join-Path $backupDir 'previous-supervisor-task.xml'
-if ([string]::IsNullOrWhiteSpace($previousSupervisorTaskXml)) { throw 'Cannot back up an empty supervisor task definition.' }
-[IO.File]::WriteAllText($taskBackup, $previousSupervisorTaskXml, [Text.Encoding]::Unicode)
-if ([IO.File]::ReadAllText($taskBackup) -cne $previousSupervisorTaskXml) { throw 'Supervisor task backup differs from the exported definition.' }
-Write-WatchdogAtomicJson (Join-Path $backupDir 'runtime-update-manifest.json') ([pscustomobject]@{
-    schemaVersion=1; createdAt=[DateTimeOffset]::UtcNow.ToString('o'); machineSlug=[string]$config.machineSlug
-    sourceDir=$SourceDir; installDir=$InstallDir; files=$backupFiles; installRecordSha256=$recordBackupHash
-    supervisorTaskName=$supervisorSpec.name; supervisorTaskXmlSha256=(Get-WatchdogFileSha256 $taskBackup)
-})
+$backupSet = New-UpdateBackup -InstallDir $InstallDir -SourceDir $SourceDir -Changes $changes -MachineSlug $config.machineSlug `
+    -PlannedRecordHash $plannedRecordHash -SupervisorName $supervisorSpec.name -SupervisorXml $previousSupervisorTaskXml
+$backupDir = $backupSet.directory
+$backupFiles = $backupSet.files
+$recordBackup = $backupSet.recordPath
+$recordBackupHash = $backupSet.recordHash
 
 $rolesStopped = $false
 $routerChanged = [bool]($changes.name -contains 'mcp-router.cjs')

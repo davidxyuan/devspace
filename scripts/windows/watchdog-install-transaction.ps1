@@ -359,10 +359,12 @@ function Copy-InstallPrivateFile([string]$Source, [string]$Destination) {
     [IO.File]::Copy($Source, $Destination, $true)
 }
 
-function Start-InstallTransaction([string]$InstallDir, [string[]]$Paths, [object[]]$Tasks, [object[]]$LegacyProcesses = @()) {
+function New-InstallBackupDirectory([string]$InstallDir, [ValidateSet('stack-install','runtime-update')][string]$Kind) {
     $parent = [IO.Directory]::CreateDirectory((Join-Path $InstallDir 'configuration-backups'))
-    $backup = Join-Path $parent.FullName ('stack-install-' + [Guid]::NewGuid().ToString('N'))
-    # SQLite snapshots and their journals inherit this ACL at creation.
+    if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing a redirected backup directory.' }
+    $prefix = if ($Kind -eq 'runtime-update') { $Kind + '-' + (Get-Date -Format 'yyyyMMdd-HHmmss') } else { $Kind }
+    $backup = Join-Path $parent.FullName ($prefix + '-' + [Guid]::NewGuid().ToString('N'))
+    # Protect the directory at creation, before any receipt, task or database file is written.
     $private = [Security.AccessControl.DirectorySecurity]::new()
     $private.SetAccessRuleProtection($true, $false)
     $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
@@ -370,6 +372,17 @@ function Start-InstallTransaction([string]$InstallDir, [string[]]$Paths, [object
     $directory = [IO.DirectoryInfo]::new($backup)
     if ($PSVersionTable.PSEdition -eq 'Desktop') { $directory.Create($private) }
     else { [IO.FileSystemAclExtensions]::Create($directory, $private) }
+    $acl = Get-Acl -LiteralPath $backup -ErrorAction Stop
+    $rules = $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+    if (($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $acl.AreAccessRulesProtected -or
+        $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $user -or $rules[0].AccessControlType -ne 'Allow' -or
+        $rules[0].FileSystemRights -ne 'FullControl' -or $rules[0].InheritanceFlags -ne 'ContainerInherit, ObjectInherit' -or
+        $rules[0].PropagationFlags -ne 'None') { throw "Cannot verify private backup directory: $backup" }
+    return $backup
+}
+
+function Start-InstallTransaction([string]$InstallDir, [string[]]$Paths, [object[]]$Tasks, [object[]]$LegacyProcesses = @()) {
+    $backup = New-InstallBackupDirectory $InstallDir 'stack-install'
     $files = @()
     foreach ($target in @($Paths | Select-Object -Unique)) {
         $target = [IO.Path]::GetFullPath($target)
