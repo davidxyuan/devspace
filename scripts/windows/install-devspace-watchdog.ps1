@@ -319,6 +319,15 @@ function Invoke-Checked([scriptblock]$command, [string]$message) {
     }
 }
 
+function Complete-HermesWheelInstall($python, $source, $pin, $wheel, $pending, $checkBuild) {
+    $buildArgs = @('-I', '-B', '-X', 'utf8', $checkBuild, $source, $pin.version, $pin.wheelSha256)
+    Invoke-Checked { & $python @buildArgs --before-install } 'Hermes GPT build conflict. Preserve the unfinished directory and select a clean location.'
+    Invoke-Checked { & $python -I -m pip install --disable-pip-version-check $wheel } 'Pinned Hermes GPT wheel installation failed.'
+    Invoke-Checked { & $python @buildArgs } 'Installed Hermes GPT build could not be verified. Installation remains pending.'
+    if ([IO.File]::ReadAllText($pending) -cne $pin.revision) { Fail 'Hermes installation marker changed. Preserving the current state.' }
+    [IO.File]::Delete($pending)
+}
+
 function Find-HermesAgentExe {
     $savedExe = [string]$existingWatchdogConfig.hermesAgentExe
     if ($savedExe -or $HermesAgentExe) {
@@ -769,7 +778,9 @@ if ($needsNode) {
     if (-not [IO.File]::Exists($NodePath)) { Fail "Configured Node.js was not found: $NodePath" }
     $nodeVersion = [version](& $NodePath -p 'process.versions.node')
     if ($LASTEXITCODE -ne 0 -or $nodeVersion -lt [version]'22.19' -or $nodeVersion -ge [version]'27.0') { Fail 'Node.js must be >=22.19 and <27.' 'Select a compatible Node installation; the existing runtime was not replaced.' }
-    $releaseOutput = & $NodePath (Join-Path $PSScriptRoot 'stack-release-policy.cjs')
+    $policyArgs = @((Join-Path $PSScriptRoot 'stack-release-policy.cjs'))
+    if ($installHermes -and -not $SkipHermesInstall) { $policyArgs += '--check-hermes-bundle' }
+    $releaseOutput = & $NodePath @policyArgs
     if ($LASTEXITCODE -ne 0) { Fail 'Release component policy is missing or invalid.' }
     $releasePolicy = $releaseOutput | ConvertFrom-Json
     Write-Host "Release channel: $($releasePolicy.channel); component set: $($releasePolicy.id)"
@@ -988,8 +999,8 @@ if ($installHermes) {
 
         $requirementsPath = Join-Path $HermesDir "requirements.txt"
         if ($wheel) {
-            Invoke-Checked { & $venvPython -m pip install --disable-pip-version-check $wheel } "Pinned Hermes GPT wheel installation failed."
-            [IO.File]::Delete($pendingHermesWheel)
+            $checkBuild = Join-Path $PSScriptRoot 'stack_hermes_wheel.py'
+            Complete-HermesWheelInstall $venvPython $HermesDir $pin $wheel $pendingHermesWheel $checkBuild
         } elseif (Test-Path -LiteralPath $requirementsPath) {
             Write-Host "Installing hermes-gpt Python dependencies..."
             Invoke-Checked { & $venvPython -m pip install -r $requirementsPath } "pip install hermes-gpt requirements failed."

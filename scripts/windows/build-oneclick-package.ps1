@@ -19,6 +19,8 @@ try {
     & $tarPath -xf $archive -C $stage
     if($LASTEXITCODE -ne 0){throw 'Package extraction failed.'}
     $payload=Join-Path $stage 'package'
+    & node.exe (Join-Path $payload 'scripts\windows\stack-release-policy.cjs') --check-hermes-bundle | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Packaged Hermes GPT build verification failed.' }
     if (-not [IO.File]::Exists((Join-Path $payload 'node_modules\jsonc-parser\lib\umd\main.js'))) {
         throw 'The Setup JSONC reader is missing from the package. Install the locked dependencies before building.'
     }

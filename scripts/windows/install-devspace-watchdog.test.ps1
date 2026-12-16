@@ -100,6 +100,44 @@ public static class NativePythonProbeFixture {
         try { $metadata = $reader.ReadToEnd() } finally { $reader.Dispose() }
     } finally { $archive.Dispose() }
     if (($metadata -split '\r?\n') -cnotcontains "Requires-Python: >=$($pin.minimumPythonVersion)") { throw 'Interpreter floor differs from wheel metadata.' }
+    # Exercise the pending-install boundary offline, using only the packaged wheel.
+    $complete = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Complete-HermesWheelInstall' }, $true)
+    . ([scriptblock]::Create($complete.Extent.Text))
+    $check = Join-Path $PSScriptRoot 'stack_hermes_wheel.py'
+    $venv = Join-Path $tempRoot 'clean venv'
+    $interpreter = Join-Path $venv 'Scripts\python.exe'
+    $options = @('PIP_NO_DEPS','PIP_NO_INDEX','PIP_CONFIG_FILE','PIP_NO_CACHE_DIR','PIP_TARGET','PIP_PREFIX','PIP_ROOT','PIP_USER','PIP_DRY_RUN')
+    $saved = @{}
+    foreach ($key in $options) { $saved[$key] = [Environment]::GetEnvironmentVariable($key) }
+    try {
+        foreach ($key in $options) { [Environment]::SetEnvironmentVariable($key, $null, 'Process') }
+        $env:PIP_NO_DEPS = '1'
+        $env:PIP_NO_INDEX = '1'
+        $env:PIP_NO_CACHE_DIR = '1'
+        $env:PIP_CONFIG_FILE = 'nul'
+        Invoke-Checked { & python.exe -I -B -m venv $venv } 'Could not create test environment.'
+        $archive = [IO.Compression.ZipFile]::OpenRead($wheel)
+        try {
+            foreach ($module in $archive.Entries | Where-Object { $_.FullName -match '^[\w]+\.py$' }) {
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($module, (Join-Path $partial $module.Name))
+            }
+        } finally { $archive.Dispose() }
+        [IO.File]::WriteAllText($pending, $pin.revision)
+        Complete-HermesWheelInstall $interpreter $partial $pin $wheel $pending $check
+        if ([IO.File]::Exists($pending)) { throw 'Verified build remained pending.' }
+        [IO.File]::WriteAllText($pending, $pin.revision)
+        $index = Join-Path $venv 'share\hermes-gpt\web\index.html'
+        [IO.File]::WriteAllText($index, 'incomplete')
+        try {
+            Complete-HermesWheelInstall $interpreter $partial $pin $wheel $pending $check 2>$null
+            throw 'An altered UI was accepted.'
+        } catch { if ($_.Exception.Message -notlike 'Hermes GPT build conflict.*') { throw } }
+        if ([IO.File]::ReadAllText($pending) -cne $pin.revision -or [IO.File]::ReadAllText($index) -cne 'incomplete') {
+            throw 'Conflicting build or pending marker was overwritten.'
+        }
+    } finally {
+        foreach ($key in $options) { [Environment]::SetEnvironmentVariable($key, $saved[$key], 'Process') }
+    }
     $legacyPython = Join-Path $tempRoot 'python-310.cmd'
     [IO.File]::WriteAllLines($legacyPython, @('@echo off','echo 3.10.19','exit /b 0'))
     if (-not (Test-PythonForHermesGpt $legacyPython)) { throw 'Existing Python 3.10 installations must remain usable.' }

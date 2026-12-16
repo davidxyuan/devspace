@@ -1,6 +1,7 @@
 "use strict";
 const fs = require("node:fs");
 const path = require("node:path");
+const { createHash } = require("node:crypto");
 
 function readReleasePolicy(directory = __dirname) {
   const policy = JSON.parse(fs.readFileSync(path.join(directory, "stack-release-manifest.json"), "utf8").replace(/^\uFEFF/, ""));
@@ -19,6 +20,19 @@ function readReleasePolicy(directory = __dirname) {
   return policy;
 }
 
+function checkHermesBundle(directory = __dirname) {
+  const policy = readReleasePolicy(directory);
+  const pin = policy.components["hermes-gpt"];
+  for (const file of ["stack_hermes_wheel.py", "stack-hermes-ui-smoke.py", "stack-hermes-mcp-smoke.py"]) {
+    const info = fs.statSync(path.join(directory, file), { throwIfNoEntry: false });
+    if (!info?.isFile() || !info.size) throw new Error(`Missing Hermes GPT verifier: ${file}`);
+  }
+  const wheel = path.join(directory, "wheels", `hermes_gpt-${pin.version}-py3-none-any.whl`);
+  if (createHash("sha256").update(fs.readFileSync(wheel)).digest("hex") !== pin.wheelSha256)
+    throw new Error("Bundled Hermes GPT wheel digest mismatch.");
+  return policy;
+}
+
 function installationTarget(id) {
   const pin = readReleasePolicy().components[id];
   if (!pin) throw new Error("Component has no release pin.");
@@ -26,7 +40,10 @@ function installationTarget(id) {
 }
 
 if (require.main === module) {
-  try { process.stdout.write(JSON.stringify(readReleasePolicy())); }
+  try {
+    const policy = process.argv[2] === "--check-hermes-bundle" ? checkHermesBundle() : readReleasePolicy();
+    process.stdout.write(JSON.stringify(policy));
+  }
   catch (error) { console.error(error.message); process.exitCode = 1; }
 }
-module.exports = { readReleasePolicy, installationTarget };
+module.exports = { readReleasePolicy, installationTarget, checkHermesBundle };
