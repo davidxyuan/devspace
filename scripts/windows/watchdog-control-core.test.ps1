@@ -49,6 +49,39 @@ function New-TestConfig([string]$Root) {
 
 function Copy-Editable($Config) { return Copy-WatchdogObject (Get-WatchdogEditableConfig $Config) }
 
+# Feed the production JSON decoders and service decisions without touching any installed service.
+& {
+    function Get-WatchdogProcessLayer {
+        [pscustomobject]@{processFound=$true; listenerFound=$true; identityConflict=$false; pid=123; uptimeSeconds=90}
+    }
+    function Invoke-WatchdogMcpProbe {
+        [pscustomobject]@{httpReachable=$true; protocolHealthy=$true; behavior="oauth_challenge"; error=""}
+    }
+    function Invoke-WatchdogHttpRequest {
+        [pscustomobject]@{reachable=$true; status=200; body=$probeBody; error=""}
+    }
+    function Assert-LocalProbe([string]$serviceName, [string]$probeBody, [bool]$expected) {
+        $observation = Get-WatchdogServiceHealth $serviceName (New-TestConfig 'C:\unused') @()
+        Assert-True "$serviceName transport remains reachable" $observation.httpReachable
+        Assert-Equal "$serviceName health for $probeBody" $observation.healthy $expected
+        Assert-Equal "$serviceName protocol for $probeBody" $observation.protocolHealthy $expected
+        if ($serviceName -in @('devspace','hermes')) {
+            Assert-Equal "$serviceName reachable failure stays indeterminate" $observation.busyIndeterminate (-not $expected)
+        }
+    }
+    foreach ($flag in 'true','false','"false"','"true"','1','[true]','{"status":"bad"}','null') {
+        Assert-LocalProbe devspace ('{"ok":' + $flag + ',"name":"devspace"}') ($flag -eq 'true')
+        Assert-LocalProbe router ('{"ok":' + $flag + ',"machine":"alpha","routes":{}}') ($flag -eq 'true')
+    }
+    Assert-LocalProbe devspace ' [{"ok":true,"name":"devspace"}]' $false
+    Assert-LocalProbe devspace '{"ok":true,"name":["devspace"]}' $false
+    Assert-LocalProbe router '{"ok":true,"machine":"alpha","routes":"missing"}' $false
+    Assert-LocalProbe router '{"ok":true,"machine":["alpha"],"routes":{}}' $false
+    Assert-LocalProbe hermes ' {"status":"ok","server":"hermes-gpt","mcp_path":"/mcp"}' $true
+    Assert-LocalProbe hermes '{"status":["ok"],"server":"hermes-gpt","mcp_path":"/mcp"}' $false
+    Assert-LocalProbe hermes '{"status":"ok","server":"hermes-gpt","mcp_path":["/mcp"]}' $false
+}
+
 # A connection can succeed without ever receiving response headers.
 $stalled = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
 try {

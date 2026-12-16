@@ -82,6 +82,11 @@ Icon states:
 | Red | Recovery failed or a configured port has an unrecognized owner. |
 | Gray | Every enabled service is persistently stopped by the user. |
 
+Local JSON health checks require a single object. DevSpace and Router must return
+the JSON boolean `true` for `ok`. A string such as `"false"` or an array containing
+one value cannot turn the indicator green. A reachable but malformed DevSpace
+or Hermes response still counts as reachable for the restart safeguards.
+
 The context menu provides:
 
 - Open Dashboard

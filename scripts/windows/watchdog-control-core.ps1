@@ -1080,7 +1080,9 @@ function Invoke-WatchdogJsonProbe([string]$Url, [scriptblock]$Validator) {
     $response = Invoke-WatchdogHttpRequest $Url "GET" "" 4 -Local
     $semantic = $false
     $json = $null
-    if ($response.reachable -and $response.status -eq 200) {
+    # ConvertFrom-Json can unwrap a one-element array on the pipeline.
+    # These endpoints all require an object, including on Windows PowerShell 5.1.
+    if ($response.reachable -and $response.status -eq 200 -and $response.body -match '^\s*\{') {
         try { $json = $response.body | ConvertFrom-Json; $semantic = [bool](& $Validator $json) } catch { $semantic = $false }
     }
     return [pscustomobject]@{
@@ -1337,7 +1339,10 @@ function Get-WatchdogServiceHealth([string]$Service, $Config, $Processes) {
     if ($layer.listenerFound -and -not $layer.identityConflict) {
         switch ($Service) {
             "devspace" {
-                $healthProbe = Invoke-WatchdogJsonProbe "http://127.0.0.1:$port/healthz" { param($json) [bool](Get-WatchdogProperty $json "ok" $false) -and [string](Get-WatchdogProperty $json "name" "") -eq "devspace" }
+                $healthProbe = Invoke-WatchdogJsonProbe "http://127.0.0.1:$port/healthz" { param($json)
+                    $json.ok -is [bool] -and $json.ok -and
+                    $json.name -is [string] -and $json.name -eq "devspace"
+                }
                 $mcpProbe = Invoke-WatchdogMcpProbe "http://127.0.0.1:$port/mcp" -Local
                 $httpReachable = $healthProbe.httpReachable -or $mcpProbe.httpReachable
                 $protocolHealthy = $healthProbe.semanticHealthy -and $mcpProbe.protocolHealthy
@@ -1350,9 +1355,9 @@ function Get-WatchdogServiceHealth([string]$Service, $Config, $Processes) {
                 # Only that explicit 404 enables the compatibility probe; timeouts and other root
                 # failures remain indeterminate so active-request protection and recovery gates apply.
                 $healthProbe = Invoke-WatchdogJsonProbe "http://127.0.0.1:$port/" { param($json)
-                    [string](Get-WatchdogProperty $json "status" "") -eq "ok" -and
-                    [string](Get-WatchdogProperty $json "server" "") -eq "hermes-gpt" -and
-                    [string](Get-WatchdogProperty $json "mcp_path" "") -eq "/mcp"
+                    $json.status -is [string] -and $json.status -eq "ok" -and
+                    $json.server -is [string] -and $json.server -eq "hermes-gpt" -and
+                    $json.mcp_path -is [string] -and $json.mcp_path -eq "/mcp"
                 }
                 $legacyProbe = $null
                 $legacyHealthy = $false
@@ -1367,7 +1372,11 @@ function Get-WatchdogServiceHealth([string]$Service, $Config, $Processes) {
             }
             "router" {
                 $machineSlug = [string](Get-WatchdogProperty $Config "machineSlug" "")
-                $routerProbe = Invoke-WatchdogJsonProbe "http://127.0.0.1:$port/__router/status" { param($json) [bool](Get-WatchdogProperty $json "ok" $false) -and [string](Get-WatchdogProperty $json "machine" "") -eq $machineSlug -and $null -ne (Get-WatchdogProperty $json "routes" $null) }
+                $routerProbe = Invoke-WatchdogJsonProbe "http://127.0.0.1:$port/__router/status" { param($json)
+                    $json.ok -is [bool] -and $json.ok -and
+                    $machineSlug -and $json.machine -is [string] -and $json.machine -eq $machineSlug -and
+                    $json.routes -is [System.Management.Automation.PSCustomObject]
+                }
                 $httpReachable = $routerProbe.httpReachable
                 $protocolHealthy = $routerProbe.semanticHealthy
                 $detail = "router_status=$($routerProbe.semanticHealthy)"
@@ -1456,7 +1465,10 @@ function Get-WatchdogOptionalToolStatus($Config, $Processes) {
             } catch { }
         }
         if ($openCodexProxyRunning) {
-            $probe = Invoke-WatchdogJsonProbe "http://127.0.0.1:$openCodexPort/healthz" { param($json) [string](Get-WatchdogProperty $json 'status' '') -eq 'ok' -and [string](Get-WatchdogProperty $json 'service' '') -eq 'opencodex' }
+            $probe = Invoke-WatchdogJsonProbe "http://127.0.0.1:$openCodexPort/healthz" { param($json)
+                $json.status -is [string] -and $json.status -eq 'ok' -and
+                $json.service -is [string] -and $json.service -eq 'opencodex'
+            }
             $openCodexProxyHealthy = [bool]$probe.semanticHealthy
         }
     }
