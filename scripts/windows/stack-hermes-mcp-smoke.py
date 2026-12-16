@@ -87,7 +87,9 @@ async def main():
                 record.update(scope='Readonly loopback HTTP MCP against an already running test server; not a deployed connector or ChatGPT web',
                               url=args.url, home=str(args.home.resolve(strict=True)))
                 async with asyncio.timeout(90):
-                    async with streamable_http_client(args.url) as (read, write):
+                    # SDK 1 also yields a session-id getter. SDK 2 yields just
+                    # the streams. ClientSession needs the same pair in both.
+                    async with streamable_http_client(args.url) as (read, write, *_):
                         async with ClientSession(read, write) as session:
                             await verify(session, fixture, args.home.resolve(strict=True))
                 record['passed'] = True

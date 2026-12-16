@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "id": "tray-20261216-candidate.10",
+  "id": "tray-20261216-candidate.11",
   "channel": "candidate",
   "description": "Pinned candidate inputs, not a tested stable combination. Preserve existing installations; stage upgrades separately.",
   "components": {
@@ -13,10 +13,10 @@
     "hermes-gpt": {
       "repository": "davidxyuan/hermes-gpt",
       "version": "0.18.0",
-      "revision": "e2d3dd0ea1ed7bce9f43a503c03a700f4c5b5c93",
+      "revision": "a5a2f73011463ea3154c16b780370eb0e6495a96",
       "ref": "codex/tray-stateless-read-20261216",
       "updateBranch": "codex/tray-stateless-read-20261216",
-      "wheelSha256": "eedf34337804a67f7f8ac08710f4cfbca946ee8b9de9499da7d68ec61c8af023",
+      "wheelSha256": "61455ae7769cfe18d65d1e26d3d38b6d2afaac6dc553c2ff0c4c40cc1111459c",
       "minimumPythonVersion": "3.11"
     },
     "hermes-agent": {
