@@ -1,4 +1,14 @@
+param([switch]$LeaseOnly)
 $ErrorActionPreference = 'Stop'
+if ($LeaseOnly) {
+    # Exercise the shared lock independently on machines that prohibit batch updates.
+    $root = (Get-Location).Path
+    if ([IO.Path]::GetDirectoryName($root) -ne [IO.Path]::GetTempPath().TrimEnd('\') -or
+        [IO.Path]::GetFileName($root) -notmatch '^watchdog-update-lease-[a-f0-9]{32}$') { throw 'Expected a disposable lease fixture.' }
+    . (Join-Path $PSScriptRoot 'stack-operation.ps1')
+    $lease = Enter-StackOperation (Join-Path $root "installed-'fixture")
+    try { throw 'fixture failure after acquiring lease' } finally { Exit-StackOperation $lease }
+}
 $path = Join-Path $PSScriptRoot 'update-installed-watchdog-runtime.ps1'
 $missingInstall = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
 foreach ($blankSlug in @('', " `t ")) {
@@ -173,17 +183,72 @@ Assert-NotContains 'does not stop ngrok service' "Stop-WatchdogManagedService 'n
 }
 
 & {
-    $readyFunction = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Wait-UpdateRolesReady'}, $true)
-    . ([scriptblock]::Create($readyFunction.Extent.Text))
+    . (Join-Path $PSScriptRoot 'watchdog-control-core.ps1')
+    foreach ($name in @('Wait-UpdateRolesReady','Test-UpdateHeartbeat')) {
+        $fn = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name}, $true)
+        . ([scriptblock]::Create($fn.Extent.Text))
+    }
     $StartupTimeoutSeconds = 0
+    $configPath = 'C:\fixture\devspace-watchdog.config.json'
+    $fixture = @{ owner=42; requests=0; port=18777; replace=$false; worker=$true; response=@{} }
     function Start-Sleep { param($Milliseconds) }
-    function Invoke-WebRequest { param([switch]$UseBasicParsing,$Uri,$TimeoutSec) @{StatusCode=200} }
-    function Test-UpdateHeartbeat { param($Name,$Role,$MaxAgeSeconds) $Role -ne $missingRole }
+    function Read-UpdateHeartbeat($Name) {
+        $role = switch ($Name) {
+            'watchdog-host-heartbeat.json' { 'host' }
+            'watchdog-tray-heartbeat.json' { 'tray-ui' }
+            'watchdog-supervisor-heartbeat.json' { 'supervisor' }
+        }
+        if ($role -eq $missingRole) { return $null }
+        return [pscustomobject]@{role=$role;pid=42;timestamp=[DateTimeOffset]::UtcNow.ToString('o');status='Healthy';dashboard="http://127.0.0.1:$($fixture.port)/"}
+    }
+    function Test-WatchdogHeartbeatProcess { $fixture.worker }
+    function Get-NetTCPConnection {
+        [CmdletBinding()]param($LocalAddress,$LocalPort,$State)
+        if ($LocalAddress -ne '127.0.0.1' -or $LocalPort -ne 18777 -or $State -ne 'Listen') { throw 'Unexpected owner query.' }
+        foreach ($owner in $fixture.owner) { [pscustomobject]@{OwningProcess=$owner} }
+    }
+    function Invoke-WatchdogHttpRequest {
+        param($Url,$Method,$Body,$TimeoutSeconds,[switch]$Local)
+        if ($Url -cne 'http://127.0.0.1:18777/api/status' -or -not $Local) { throw 'Unexpected dashboard request.' }
+        $fixture.requests++
+        if ($fixture.replace) { $fixture.owner = 43 }
+        if ($fixture.exit) { $fixture.worker = $false }
+        return $fixture.response
+    }
+    $status = @{overall=@{label='Degraded'};timestamp=[DateTimeOffset]::UtcNow.ToString('o');services=@{};stopping=$false}
+    foreach ($service in @('devspace','hermes','router','ngrok')) { $status.services[$service]=@{enabled=$true;healthy=$false} }
+    $valid = @{reachable=$true;status=200;body=($status | ConvertTo-Json -Depth 5 -Compress)}
+    $fixture.response = $valid
     foreach ($missingRole in @('host','tray-ui','supervisor')) {
         if (Wait-UpdateRolesReady 18777) { throw "Missing $missingRole was accepted as ready." }
     }
     $missingRole = ''
-    if (-not (Wait-UpdateRolesReady 18777)) { throw 'All ready roles were rejected.' }
+    $fixture.port = 18778
+    if (Wait-UpdateRolesReady 18777) { throw 'Dashboard URL mismatch was accepted.' }
+    $fixture.port = 18777
+    foreach ($other in @($null,43,@(42,43))) {
+        $fixture.owner = $other
+        if (Wait-UpdateRolesReady 18777) { throw 'Missing, foreign or ambiguous listener was accepted.' }
+    }
+    if ($fixture.requests) { throw 'Unverified listener received a status probe.' }
+    $fixture.owner = 42
+    if (-not (Wait-UpdateRolesReady 18777)) { throw 'Valid dashboard rejected. Service health is verified separately.' }
+    $fixture.replace = $true
+    if (Wait-UpdateRolesReady 18777) { throw 'Listener changed during dashboard probe.' }
+    $fixture.replace = $false
+    $fixture.owner = 42
+    $fixture.exit = $true
+    if (Wait-UpdateRolesReady 18777) { throw 'Host process changed during dashboard probe.' }
+    $fixture.exit = $false
+    $fixture.worker = $true
+    foreach ($body in @('<html>OK</html>', '{}', "[$($valid.body)]", '{"overall":{"label":"Healthy"},"services":{}}',
+        $valid.body.Replace('"stopping":false','"stopping":true'), $valid.body.Replace($status.timestamp,'2000-01-01T00:00:00Z'),
+        $valid.body.Replace('"healthy":false','"healthy":"false"'))) {
+        $fixture.response = @{reachable=$true;status=200;body=$body}
+        if (Wait-UpdateRolesReady 18777) { throw 'Invalid, stale or stopping dashboard was accepted.' }
+    }
+    $fixture.response = @{reachable=$true;status=302;body=$valid.body}
+    if (Wait-UpdateRolesReady 18777) { throw 'Dashboard redirect was accepted.' }
 }
 
 # A failed task query is not proof that the supervisor exited.
@@ -439,14 +504,18 @@ try {
     $env:DEVSPACE_STACK_JOB_ID = $null
     $gateInstall = Join-Path $gateRoot "installed-'fixture"
     [void][IO.Directory]::CreateDirectory($gateInstall)
-    $gateScript = Join-Path $gateRoot 'update.ps1'
     $securityPredicate = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-UpdateKasperskyEndpointSecurity'}, $true)
-    # The fixture changes only detection, never the host security software or a real installation.
-    [IO.File]::WriteAllText($gateScript, $source.Replace($securityPredicate.Extent.Text, 'function Test-UpdateKasperskyEndpointSecurity { return $false }'))
+    . ([scriptblock]::Create($securityPredicate.Extent.Text))
+    $restricted = Test-UpdateKasperskyEndpointSecurity
     function Invoke-GateFixture {
         $psi = New-Object Diagnostics.ProcessStartInfo
         $psi.FileName = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        $psi.Arguments = "-NoProfile -File `"$gateScript`" -InstallDir `"$gateInstall`" -SourceDir `"$PSScriptRoot`" -Apply"
+        $psi.WorkingDirectory = $gateRoot
+        $psi.Arguments = if ($restricted) {
+            "-NoProfile -File `"$PSCommandPath`" -LeaseOnly"
+        } else {
+            "-NoProfile -File `"$path`" -InstallDir `"$gateInstall`" -SourceDir `"$PSScriptRoot`" -Apply"
+        }
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
         $psi.WindowStyle = 'Hidden'
@@ -467,12 +536,16 @@ try {
     Exit-StackOperation $heldLease
     $heldLease = $null
     $directory = Join-Path $gateInstall 'stack-management'
-    $legacyLock = Join-Path $directory 'node-runtime-update.lock'
-    [IO.File]::WriteAllText($legacyLock, 'old updater fixture')
-    $result = Invoke-GateFixture
-    if ($result.code -eq 0 -or $result.text -notlike '*older Node runtime update*') { throw "Older updater lock was bypassed: $($result.text)" }
-    if ([IO.File]::ReadAllText($legacyLock) -ne 'old updater fixture') { throw 'Older updater lock was modified.' }
-    [IO.File]::Delete($legacyLock)
+    if ($restricted) {
+        Write-Host 'SKIP: batch updates restricted. Testing the shared lease only, without updater Apply or its legacy Node lock check.'
+    } else {
+        $legacyLock = Join-Path $directory 'node-runtime-update.lock'
+        [IO.File]::WriteAllText($legacyLock, 'old updater fixture')
+        $result = Invoke-GateFixture
+        if ($result.code -eq 0 -or $result.text -notlike '*older Node runtime update*') { throw "Older updater lock was bypassed: $($result.text)" }
+        if ([IO.File]::ReadAllText($legacyLock) -ne 'old updater fixture') { throw 'Older updater lock was modified.' }
+        [IO.File]::Delete($legacyLock)
+    }
     [void][IO.Directory]::CreateDirectory((Join-Path $directory 'jobs'))
     $job = 'a' * 24
     [IO.File]::WriteAllText((Join-Path $directory 'active.json'), (@{id=$job} | ConvertTo-Json))
@@ -481,11 +554,12 @@ try {
     if ($result.code -eq 0 -or $result.text -notlike '*job is still running or requires recovery*') { throw "Durable recovery reservation was bypassed: $($result.text)" }
     [IO.File]::Delete((Join-Path $directory 'active.json'))
     $result = Invoke-GateFixture
-    if ($result.code -eq 0 -or $result.text -notlike '*requires an existing verified Watchdog Tray installation*') { throw "Expected isolated preflight failure: $($result.text)" }
+    $expectedFailure = if ($restricted) { 'fixture failure after acquiring lease' } else { 'requires an existing verified Watchdog Tray installation' }
+    if ($result.code -eq 0 -or $result.text -notlike "*$expectedFailure*") { throw "Expected isolated preflight failure: $($result.text)" }
     if (Test-StackOperationBusy $gateInstall) { throw 'Failed preflight leaked the shared lease.' }
     if ([IO.File]::ReadAllText((Get-StackOperationPath $gateInstall))) { throw 'Failed preflight did not clear its lease record.' }
     if ([IO.Directory]::Exists((Join-Path $gateInstall 'configuration-backups'))) { throw 'Preflight failure created a backup.' }
-    Write-Host 'PASS: live cross-process lease, durable failed-job reservation, and preflight lease release.'
+    Write-Host 'PASS: live cross-process lease, durable failed-job reservation, and lease release after failure.'
 } finally {
     Exit-StackOperation $heldLease
     $env:DEVSPACE_STACK_OPERATION_TOKEN = $previousToken

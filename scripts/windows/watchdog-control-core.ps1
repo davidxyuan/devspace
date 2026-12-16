@@ -1150,6 +1150,36 @@ function Test-WatchdogTrayStatusReady($Status) {
         $Status.Trim() -notin @('Checking', 'Host unavailable')
 }
 
+function Test-WatchdogDashboardOwner([int]$Port, [int]$HostPid) {
+    $listeners = @(Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $Port -State Listen -ErrorAction Stop)
+    return $listeners.Count -eq 1 -and $listeners[0].OwningProcess -eq $HostPid
+}
+
+# The caller supplies the same Host heartbeat it checked for freshness and process identity.
+function Test-WatchdogDashboardReady($Heartbeat, [int]$Port, [string]$ConfigPath) {
+    try {
+        $url = "http://127.0.0.1:$Port/"
+        if ($Heartbeat.role -ne 'host' -or $Heartbeat.dashboard -cne $url -or
+            -not (Test-WatchdogDashboardOwner $Port $Heartbeat.pid)) { return $false }
+        $response = Invoke-WatchdogHttpRequest ($url + 'api/status') -TimeoutSeconds 2 -Local
+        # ConvertFrom-Json otherwise unwraps a one-element array into an apparent status object.
+        if (-not $response.reachable -or $response.status -ne 200 -or $response.body -notmatch '^\s*\{') { return $false }
+        $status = $response.body | ConvertFrom-Json @script:WatchdogJsonReadOptions -ErrorAction Stop
+        if ($status -isnot [pscustomobject] -or $status.stopping -or $status.overall.label -isnot [string] -or
+            [string]::IsNullOrWhiteSpace($status.overall.label)) { return $false }
+        $age = ([DateTimeOffset]::UtcNow - ([DateTimeOffset]$status.timestamp).ToUniversalTime()).TotalSeconds
+        if ($age -lt -5 -or $age -gt 15) { return $false }
+        # A degraded service still has a working dashboard. Health is checked separately.
+        foreach ($name in $script:WatchdogServiceNames) {
+            $service = $status.services.$name
+            if ($service.enabled -isnot [bool] -or $service.healthy -isnot [bool]) { return $false }
+        }
+        # The socket or the process may have been replaced during the request.
+        return (Test-WatchdogDashboardOwner $Port $Heartbeat.pid) -and
+            (Test-WatchdogHeartbeatProcess $Heartbeat 'host' $ConfigPath)
+    } catch { return $false }
+}
+
 function Test-WatchdogHeartbeatProcess($Heartbeat, [string]$Role, [string]$ConfigPath) {
     try {
         $rolePid = [int]$Heartbeat.pid

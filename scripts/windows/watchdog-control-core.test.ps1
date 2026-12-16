@@ -733,7 +733,7 @@ try {
     Assert-Contains "Tray-only mode uses disable marker" $stackInstallerSource 'legacy-watchdog-poller.disabled'
     Assert-Contains "parent installer suppresses interactive Tray confirmation" $stackInstallerSource '-Confirm:$false'
     Assert-True "Tray-only migration does not unconditionally restart user-stopped services" (-not $stackInstallerSource.Contains('& (Join-Path $InstallDir "devspace-watchdog.ps1") -Once'))
-    Assert-Contains "installer verifies Host owns dashboard port" $installerSource 'hostOwnsDashboard'
+    Assert-Contains "installer verifies Host owns dashboard port and returns status" $installerSource 'Test-WatchdogDashboardReady $hostHeartbeat'
     Assert-Contains "installer verifies Tray is in active console session" $installerSource 'traySessionReady'
     & {
         $installerAst = [Management.Automation.Language.Parser]::ParseInput($installerSource, [ref]$null, [ref]$null)

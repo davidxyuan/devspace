@@ -195,33 +195,6 @@ function Test-InstalledHostProcess {
     return Test-InstallerHeartbeatFresh $heartbeat "host"
 }
 
-function Test-InstallerDashboardStatus([int]$Port) {
-    $client = New-Object System.Net.Sockets.TcpClient
-    $stream = $null
-    $reader = $null
-    try {
-        $connect = $client.ConnectAsync("127.0.0.1", $Port)
-        if (-not $connect.Wait(1000) -or -not $client.Connected) { return $false }
-        $client.ReceiveTimeout = 1500
-        $client.SendTimeout = 1500
-        $stream = $client.GetStream()
-        $request = [System.Text.Encoding]::ASCII.GetBytes("GET /api/status HTTP/1.1`r`nHost: 127.0.0.1:$Port`r`nConnection: close`r`n`r`n")
-        $stream.Write($request, 0, $request.Length)
-        $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8, $false, 1024, $true)
-        $response = $reader.ReadToEnd()
-        if ($response -notmatch '^HTTP/1\.1 200 OK\r?\n') { return $false }
-        $separator = $response.IndexOf("`r`n`r`n")
-        if ($separator -lt 0) { return $false }
-        $payload = $response.Substring($separator + 4) | ConvertFrom-Json
-        return [bool]$payload.overall -and [bool]$payload.services
-    } catch { return $false }
-    finally {
-        if ($reader) { $reader.Dispose() }
-        if ($stream) { $stream.Dispose() }
-        $client.Dispose()
-    }
-}
-
 if (-not [System.IO.File]::Exists($configPath)) { throw "Missing watchdog configuration: $configPath" }
 if ($StartupTimeoutSeconds -lt 10 -or $StartupTimeoutSeconds -gt 60) { throw "StartupTimeoutSeconds must be from 10 through 60." }
 if ($SkipStart) { throw "Tray migration cannot use -SkipStart because the legacy watchdog may be disabled only after live Tray readiness is proven." }
@@ -448,9 +421,7 @@ try {
                 $trayReady = (Test-InstallerHeartbeatFresh $trayHeartbeat "tray-ui") -and $traySessionReady -and
                     (Test-WatchdogTrayStatusReady $trayHeartbeat.status)
                 $hostReady = Test-InstallerHeartbeatFresh $hostHeartbeat "host"
-                $dashboardOwnersNow = @(Get-NetTCPConnection -LocalPort $settings.dashboardPort -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique)
-                $hostOwnsDashboard = $hostReady -and [int]$hostHeartbeat.pid -in $dashboardOwnersNow
-                $dashboardReady = $hostOwnsDashboard -and (Test-InstallerDashboardStatus ([int]$settings.dashboardPort))
+                $dashboardReady = $hostReady -and (Test-WatchdogDashboardReady $hostHeartbeat ([int]$settings.dashboardPort) $configPath)
                 $state = [System.IO.File]::ReadAllText((Join-Path $InstallDir "watchdog-tray-state.json"), [System.Text.Encoding]::UTF8) | ConvertFrom-Json
                 $managementReady = @("devspace", "hermes", "router", "ngrok" | Where-Object { [string](Get-WatchdogProperty $state.desired $_ "") -notin @("running", "stopped_by_user") }).Count -eq 0
                 if ($trayReady -and $hostReady -and $dashboardReady -and $managementReady) { $ready = $true; break }

@@ -124,8 +124,7 @@ function Read-UpdateHeartbeat([string]$Name) {
     if (-not [IO.File]::Exists($path)) { return $null }
     try { return Read-WatchdogJson $path } catch { return $null }
 }
-function Test-UpdateHeartbeat([string]$Name, [string]$Role, [int]$MaxAgeSeconds = 15) {
-    $heartbeat = Read-UpdateHeartbeat $Name
+function Test-UpdateHeartbeat([string]$Name, [string]$Role, [int]$MaxAgeSeconds = 15, $Heartbeat = (Read-UpdateHeartbeat $Name)) {
     if (-not $heartbeat -or [string]$heartbeat.role -ne $Role) { return $false }
     if ($Role -eq 'tray-ui' -and -not (Test-WatchdogTrayStatusReady $heartbeat.status)) { return $false }
     $stamp = [DateTimeOffset]::MinValue
@@ -137,17 +136,12 @@ function Test-UpdateHeartbeat([string]$Name, [string]$Role, [int]$MaxAgeSeconds 
 function Wait-UpdateRolesReady([int]$DashboardPort) {
     $deadline = [DateTimeOffset]::UtcNow.AddSeconds($StartupTimeoutSeconds)
     do {
-        $hostReady = Test-UpdateHeartbeat 'watchdog-host-heartbeat.json' 'host'
+        $hostHeartbeat = Read-UpdateHeartbeat 'watchdog-host-heartbeat.json'
+        $hostReady = Test-UpdateHeartbeat 'watchdog-host-heartbeat.json' 'host' -Heartbeat $hostHeartbeat
         $trayReady = Test-UpdateHeartbeat 'watchdog-tray-heartbeat.json' 'tray-ui'
         $supervisorReady = Test-UpdateHeartbeat 'watchdog-supervisor-heartbeat.json' 'supervisor' 30
-        $dashboardReady = $false
-        if ($hostReady) {
-            try {
-                $response = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$DashboardPort/api/status" -TimeoutSec 2
-                $dashboardReady = [int]$response.StatusCode -eq 200
-            } catch { }
-        }
-        if ($hostReady -and $trayReady -and $supervisorReady -and $dashboardReady) { return $true }
+        if ($hostReady -and $trayReady -and $supervisorReady -and
+            (Test-WatchdogDashboardReady $hostHeartbeat $DashboardPort $configPath)) { return $true }
         Start-Sleep -Milliseconds 300
     } while ([DateTimeOffset]::UtcNow -lt $deadline)
     return $false
