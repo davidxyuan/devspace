@@ -77,6 +77,7 @@ if ($applyUninstall -or $WhatIfPreference) {
     try {
     $runPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
     Assert-InstallTrayAutostart $record $runPath
+    $supervisorPlan = Get-InstallSupervisorRemovalPlan $record $InstallDir
     if (-not $KeepLegacyTaskDisabled) {
         $taskPlan = @(Get-InstallLegacyTaskRestorePlan $record.legacyTasks $backupPath $InstallDir)
         if (-not $taskPlan.Count -and $record.legacyTaskWasEnabled -and $record.legacyTaskName) {
@@ -97,10 +98,8 @@ if ($applyUninstall -or $WhatIfPreference) {
     do { $trayStillRunning = Test-TrayProcessRunning $InstallDir; if ($trayStillRunning) { Start-Sleep -Milliseconds 250 } } while ($trayStillRunning -and [DateTimeOffset]::Now -lt $deadline)
     if ($trayStillRunning) { throw "Tray did not stop within 10 seconds; refusing to remove files from a running process." }
 
-    if (Get-WatchdogProperty $record 'supervisorTask' '') {
-        $spec = Get-InstallSupervisorTaskSpec $InstallDir
-        if ($record.supervisorTask -ne $spec.name) { throw 'Supervisor task record mismatch.' }
-        Remove-InstallSupervisorTask $InstallDir
+    if ($supervisorPlan) {
+        Remove-InstallSupervisorTask $InstallDir -ExpectedXml $supervisorPlan.expectedXml
     }
 
     [void](Set-InstallTrayAutostart $runPath $record.runName $record.runValue $record.previousRunValue)

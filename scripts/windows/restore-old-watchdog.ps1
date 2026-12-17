@@ -88,6 +88,7 @@ if ($applyRestore -or $WhatIfPreference) {
     try {
     $runPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
     Assert-InstallTrayAutostart $manifest $runPath
+    $supervisorPlan = Get-InstallSupervisorRemovalPlan $manifest $InstallDir
     $taskPlan = @(Get-InstallLegacyTaskRestorePlan $taskSnapshots $BackupPath $InstallDir)
     if (-not $applyRestore) { return }
     $bootstrap = Join-Path $InstallDir "devspace-watchdog-bootstrap.ps1"
@@ -111,10 +112,8 @@ if ($applyRestore -or $WhatIfPreference) {
         } else { [System.IO.File]::Copy($source, $target, $false) }
     }
 
-    if (Get-WatchdogProperty $manifest 'supervisorTask' '') {
-        $spec = Get-InstallSupervisorTaskSpec $InstallDir
-        if ($manifest.supervisorTask -ne $spec.name) { throw 'Supervisor task record mismatch.' }
-        Remove-InstallSupervisorTask $InstallDir
+    if ($supervisorPlan) {
+        Remove-InstallSupervisorTask $InstallDir -ExpectedXml $supervisorPlan.expectedXml
     }
 
     [void](Set-InstallTrayAutostart $runPath $manifest.runName $manifest.runValue $manifest.previousRunValue)

@@ -191,15 +191,34 @@ function Ensure-InstallSupervisorRecoveryPolicy([string]$InstallDir, [hashtable]
     return [pscustomobject]@{ task=$updated; changed=$true }
 }
 
+function Get-InstallOwnedSupervisorTask($Spec) {
+    # A scheduler error must not be interpreted as a missing task.
+    $task = Get-ScheduledTask -TaskPath '\' -ErrorAction Stop | Where-Object { $_.TaskName -eq $Spec.name }
+    if ($task) {
+        Assert-InstallSupervisorTask $task $Spec -AllowLegacyAction
+        return $task
+    }
+}
+
+function Get-InstallSupervisorRemovalPlan($Record, [string]$InstallDir) {
+    $name = Get-WatchdogProperty $Record 'supervisorTask' ''
+    if (-not $name) { return }
+    $spec = Get-InstallSupervisorTaskSpec $InstallDir
+    if ($name -isnot [string] -or $name -ne $spec.name) { throw 'Supervisor task record mismatch.' }
+    # Inspect a running task without waiting for it to stop. Keep an empty
+    # expectation when the task is absent so later cleanup cannot adopt it.
+    $task = Get-InstallOwnedSupervisorTask $spec
+    $expectedXml = @(if ($task) { Get-InstallSupervisorTaskXml $spec.name })
+    return [pscustomobject]@{expectedXml=$expectedXml}
+}
+
 function Wait-InstallSupervisorTaskStopped([string]$InstallDir) {
     $spec = Get-InstallSupervisorTaskSpec $InstallDir
     # Already-running legacy supervisors observe generation changes only after their 15-second sleep.
     $deadline = [DateTimeOffset]::UtcNow.AddSeconds(20)
     do {
-        # Distinguish an absent task from a failed scheduler query before replacing runtime files.
-        $task = Get-ScheduledTask -TaskPath '\' -ErrorAction Stop | Where-Object { $_.TaskName -eq $spec.name }
+        $task = Get-InstallOwnedSupervisorTask $spec
         if (-not $task) { return }
-        Assert-InstallSupervisorTask $task $spec -AllowLegacyAction
         if ([string]$task.State -notin @('Running','Queued')) { return }
         Start-Sleep -Milliseconds 250
     } while ([DateTimeOffset]::UtcNow -lt $deadline)
@@ -209,10 +228,13 @@ function Wait-InstallSupervisorTaskStopped([string]$InstallDir) {
 function Remove-InstallSupervisorTask([string]$InstallDir, [string[]]$ExpectedXml) {
     Wait-InstallSupervisorTaskStopped $InstallDir
     $spec = Get-InstallSupervisorTaskSpec $InstallDir
-    $task = Get-ScheduledTask -TaskName $spec.name -TaskPath '\' -ErrorAction SilentlyContinue
+    $task = Get-InstallOwnedSupervisorTask $spec
     if (-not $task) { return }
-    Assert-InstallSupervisorTask $task $spec -AllowLegacyAction
-    if ($PSBoundParameters.ContainsKey('ExpectedXml')) { [void](Get-InstallSupervisorTaskXml $spec.name $ExpectedXml) }
+    if ([string]$task.State -in @('Running','Queued')) { throw 'Supervisor task restarted; preserving the current task.' }
+    if ($PSBoundParameters.ContainsKey('ExpectedXml')) {
+        if (-not $ExpectedXml.Count) { throw 'Supervisor task appeared after the initial check; preserving the current task.' }
+        [void](Get-InstallSupervisorTaskXml $spec.name $ExpectedXml)
+    }
     Unregister-ScheduledTask -TaskName $spec.name -TaskPath '\' -Confirm:$false -ErrorAction Stop
 }
 

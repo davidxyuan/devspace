@@ -524,7 +524,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
 
 Before stopping the Tray, the recovery command checks the recorded login command and verifies the hashes and ownership of all legacy task definitions it will restore. A changed login command or invalid task backup requires investigation. Normal uninstall performs the same checks for the tasks it will restore.
 
-Run either command with `-WhatIf` to check the current login entry and the legacy tasks selected for recovery while the Tray is running. Repeat the preview after resolving any reported conflict. Testing whether the restored services start requires an actual recovery.
+Run either command with `-WhatIf` while the Tray is running. Both previews check the login entry, the recorded supervisor task and the legacy tasks selected for recovery. A supervisor recorded for another installation, an unexpected action or account, or a failed scheduler query stops recovery before the Tray is asked to exit. Review any conflict and repeat the preview. Keep a changed login command and the original receipt for comparison. A command matching a newer installer can still differ from the original receipt.
+
+The actual operation repeats these checks. It records the supervisor definition in memory before stopping the Tray and checks it again before removal. If the task appears after being absent, changes definition or resumes running, cleanup leaves it in place. A late conflict can leave the Tray stopped. Check the task and Tray status before resuming recovery. Testing whether restored services start requires an actual recovery.
 
 Recovery saves the current settings, restores the backed-up configuration and login command, and reapplies the recorded legacy task states. Use `-DoNotStartLegacyWatchdog` to restore without starting a legacy watchdog cycle. For a whole-stack rollback, the DevSpace database and Hermes profile data need their own verified backups.
 

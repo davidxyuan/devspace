@@ -47,6 +47,71 @@ function Export-ScheduledTask {
 }
 function Register-ScheduledTask { param($TaskName,$TaskPath,$Xml,[switch]$Force) $script:migrationXml=$Xml; $script:task.Settings.RestartCount=3; $script:task.Settings.RestartInterval='PT1M'; $script:task.Triggers=@([pscustomobject]@{Enabled=$true;DaysInterval=1;StartBoundary='2026-09-10T00:00:00';CimClass=[pscustomobject]@{CimClassName='MSFT_TaskDailyTrigger'};Repetition=[pscustomobject]@{Interval='PT1M';Duration='P1D';StopAtDurationEnd=$false}}); return $script:task }
 $originalXml=Export-ScheduledTask
+& {
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('watchdog-preview-' + [guid]::NewGuid().ToString('N'))
+    $backup = Join-Path $root 'configuration-backups\original'
+    [void][IO.Directory]::CreateDirectory($backup)
+    $record = @{installDir=$root; backupPath=$backup; runName='DevSpaceWatchdogTray-' + [guid]::NewGuid().ToString('N').Substring(0,12)
+        runValue='fixture'; previousRunValue=$null; installedFiles=@(); overwrittenFiles=@(); configBackups=@(); supervisorTask=$spec.name}
+    try {
+        $json = $record | ConvertTo-Json
+        [IO.File]::WriteAllText((Join-Path $root 'watchdog-tray-install.json'), $json)
+        [IO.File]::WriteAllText((Join-Path $backup 'manifest.json'), $json)
+        foreach ($tool in 'uninstall-devspace-watchdog-tray.ps1','restore-old-watchdog.ps1') {
+            try {
+                & (Join-Path $PSScriptRoot $tool) -InstallDir $root -WhatIf
+                throw "$tool preview accepted another installation's supervisor."
+            } catch { if ($_.Exception.Message -ne 'Supervisor task record mismatch.') { throw } }
+        }
+        if ([IO.Directory]::Exists((Join-Path $root 'stack-management'))) { throw 'Preview acquired a lease.' }
+    } finally {
+        if ([IO.Path]::GetDirectoryName($root) -eq ([IO.Path]::GetTempPath()).TrimEnd('\') -and [IO.Path]::GetFileName($root) -match '^watchdog-preview-[0-9a-f]{32}$') {
+            [IO.Directory]::Delete($root,$true)
+        }
+    }
+}
+& {
+    $dir = Join-Path $env:TEMP 'devspace task test'
+    $record = [pscustomobject]@{supervisorTask=$spec.name}
+    $savedTask = $script:task
+    $before = $script:removed
+    try {
+        $script:task | Add-Member -NotePropertyName State -NotePropertyValue 'Running' -Force
+        $plan = Get-InstallSupervisorRemovalPlan $record $dir
+        if ($plan.expectedXml -cne $originalXml) { throw 'Running supervisor definition not captured.' }
+        $script:task.State = 'Ready'
+        $script:migrationXml = $originalXml.Replace('>original<','>user edit<')
+        try {
+            Remove-InstallSupervisorTask $dir -ExpectedXml $plan.expectedXml
+            throw 'Supervisor edited after preview was removed.'
+        } catch { if ($_.Exception.Message -notlike 'Supervisor task definition changed*') { throw } }
+        $script:migrationXml = ''
+        $script:task = $null
+        $absent = Get-InstallSupervisorRemovalPlan $record $dir
+        Remove-InstallSupervisorTask $dir -ExpectedXml $absent.expectedXml
+        $script:task = $savedTask
+        try {
+            Remove-InstallSupervisorTask $dir -ExpectedXml $absent.expectedXml
+            throw 'Supervisor added after preview was removed.'
+        } catch { if ($_.Exception.Message -notlike 'Supervisor task appeared*') { throw } }
+        $script:task.Actions[0].Arguments += ' changed'
+        try {
+            [void](Get-InstallSupervisorRemovalPlan $record $dir)
+            throw 'Changed action accepted for recovery.'
+        } catch { if ($_.Exception.Message -notlike 'Supervisor scheduled task identity*') { throw } }
+        if ($script:removed -ne $before) { throw 'Unexpected supervisor removal.' }
+        function Get-ScheduledTask { throw 'Scheduler unavailable.' }
+        try {
+            [void](Get-InstallSupervisorRemovalPlan $record $dir)
+            throw 'Scheduler error interpreted as absent.'
+        } catch { if ($_.Exception.Message -ne 'Scheduler unavailable.') { throw } }
+    } finally {
+        $script:task = $savedTask
+        $script:task.Actions[0].Arguments = $spec.arguments
+        $script:migrationXml = ''
+    }
+}
+Write-Host 'Supervisor recovery previews, failed query, edited and newly appeared tasks passed.'
 $change=@{expectedXml=$originalXml;changed=$false}
 $migrated=Ensure-InstallSupervisorRecoveryPolicy (Join-Path $env:TEMP 'devspace task test') $change
 if (-not $migrated.changed -or -not (Test-InstallSupervisorRecoveryPolicy $migrated.task) -or $script:migrationXml -notmatch '<RestartOnFailure>' -or $script:migrationXml -notmatch '<CalendarTrigger>') { throw 'Legacy supervisor recovery policy migration failed.' }
