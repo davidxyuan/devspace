@@ -116,6 +116,62 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(db.execute("pragma integrity_check").fetchone(), ("ok",))
         self.assertTrue((self.control / record["id"] / "failed" / "candidate-only").exists())
 
+    def test_failed_gateway_keeps_trial_open_for_rollback(self):
+        self.switch()
+        path = self.home / ".devspace-gateway.json"
+        for failure in ("fatal_configuration", "retry_exhausted"):
+            with self.subTest(failure=failure):
+                manager.write(path, dict(manager.read(path), phase=failure))
+                with self.assertRaisesRegex(RuntimeError, "failed gateway"):
+                    self.call("accept")
+                self.assertEqual(manager.read(self.control / "update.json")["phase"], "trial")
+        self.call("rollback")
+        self.assertEqual(manager.profile_inventory(self.home), self.before)
+
+    @contextlib.contextmanager
+    def open_with_sharing(self, path, share):
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        create = kernel.CreateFileW
+        create.argtypes = [ctypes.c_wchar_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p,
+                           ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
+        create.restype = ctypes.c_void_p
+        kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = create(str(path), 0x80000000, share, None, 3, 0, None)
+        self.assertNotEqual(handle, ctypes.c_void_p(-1).value)
+        try:
+            yield
+        finally:
+            kernel.CloseHandle(handle)
+
+    def test_unreadable_trial_data_does_not_close_rollback(self):
+        self.switch()
+        path = self.home / "job-supervisor" / "active.lock"
+        path.parent.mkdir()
+        path.write_bytes(b"x")
+        with self.open_with_sharing(path, 0), self.assertRaises(PermissionError):
+            self.call("accept")
+        self.assertEqual(manager.read(self.control / "update.json")["phase"], "trial")
+        self.call("rollback")
+        self.assertEqual(manager.profile_inventory(self.home), self.before)
+
+    def test_invalidated_runtime_keeps_rollback_open(self):
+        self.switch()
+        self.validate_runtime.side_effect = ValueError("Prepared dependency inputs changed")
+        with self.assertRaisesRegex(ValueError, "dependency inputs"):
+            self.call("accept")
+        self.call("rollback")
+        self.assertEqual(manager.profile_inventory(self.home), self.before)
+
+    def test_invalidated_pair_keeps_bound_rollback_open(self):
+        self.configuration()
+        self.call("switch", "--prepared", str(self.new), "--config", str(self.config))
+        manager.prepared_pair.side_effect = ValueError("Prepared runtime changed since verification")
+        with self.assertRaisesRegex(ValueError, "runtime changed"):
+            self.call("accept")
+        self.call("rollback")
+        self.assertEqual(self.config.read_bytes(), self.original_config)
+        self.assertEqual(manager.profile_inventory(self.home), self.before)
+
     def test_accept_retains_backup_and_allows_a_later_switch(self):
         record = self.switch()
         self.call("accept")
@@ -518,21 +574,11 @@ with m.ownership(pathlib.Path(sys.argv[2])): pass
         self.assertEqual(manager.profile_inventory(self.home), self.before)
 
     def test_open_nonsharing_file_blocks_exchange_and_preserves_original(self):
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        create = kernel.CreateFileW
-        create.argtypes = [ctypes.c_wchar_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p,
-                           ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
-        create.restype = ctypes.c_void_p
-        kernel.CloseHandle.argtypes = [ctypes.c_void_p]
         # Share reads/writes but not delete, so copying can finish and rename must fail.
-        handle = create(str(self.home / "config.yaml"), 0x80000000, 3, None, 3, 0, None)
-        self.assertNotEqual(handle, ctypes.c_void_p(-1).value)
-        try:
+        with self.open_with_sharing(self.home / "config.yaml", 3):
             with self.assertRaises(OSError):
                 self.switch()
             self.assertEqual(manager.profile_inventory(self.home), self.before)
-        finally:
-            kernel.CloseHandle(handle)
         self.call("rollback")
 
 

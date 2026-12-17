@@ -138,8 +138,15 @@ external data and hard-linked files are rejected, not silently omitted.
 
 Rollback restores the original directory rather than merging files. Candidate
 changes, including new files and SQLite schema changes, remain separately in
-`failed`; they do not enter the original profile. `accept` retains the backup too
-and does not assert that health or release validation passed. No action deletes
+`failed`, separate from the original profile. Only a stopped trial can be
+accepted. A fatal configuration error or an exhausted retry budget leaves the
+trial open for recovery or rollback. Before closing the journal, `accept`
+rechecks the selected preparation, the configured pair when bound, and whether
+all trial files can still be inventoried. Changes to trial data are expected.
+If a job file is inaccessible, preserve both directories and the journal.
+Restore read access through the normal owner or administrator first, then retry
+validation or rollback. Acceptance retains the backup. It does not prove
+runtime health or release readiness. No action deletes
 the stored directories. Backups contain the profile's data and credentials and
 must remain subject to its access permissions.
 

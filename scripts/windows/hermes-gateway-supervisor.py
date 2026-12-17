@@ -503,10 +503,22 @@ def profile_update(home, action, prepared, config=None):
             if record["phase"] != "trial":
                 raise RuntimeError("Incomplete exchange cannot be accepted")
             state = stopped_profile(home, owner)
+            if state["phase"] != "stopped":
+                raise RuntimeError("Cannot accept a failed gateway trial; recover or roll back first")
             if state["prepared"] != record["prepared"] or profile_inventory(backup) != before:
                 raise ValueError("Selected candidate or backup changed")
-            if configuration and configuration[0].read_bytes() != configuration[1]["candidate"]:
-                raise ValueError("Configuration does not select the trial pair")
+            trial = plain_path(Path(state["prepared"]))
+            if configuration:
+                if configuration[0].read_bytes() != configuration[1]["candidate"]:
+                    raise ValueError("Configuration does not select the trial pair")
+                selected = json.loads(configuration[1]["candidate"])
+                if any(selected.get(k) != v for k, v in prepared_pair(trial).items()):
+                    raise ValueError("Configuration does not select the trial pair")
+            else:
+                prepared_runtime(trial, require_interpreter=False)
+            # Trial writes are expected. Recheck readability and link safety before
+            # settling the journal, while an explicit rollback is still possible.
+            profile_inventory(home)
             record["phase"] = "accepted"
         else:
             if record["phase"] == "copying" and "copyExitCode" not in record:
