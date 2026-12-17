@@ -563,6 +563,27 @@ function Find-UsablePythonForHermesGpt([version]$minimumVersion = '3.10') {
     return $null
 }
 
+function Get-ReusableHermesRuntime([string]$Directory, [string]$RequestedPython, $Installed, [bool]$RequireExisting) {
+    # Only inherit paths for the same checkout. A managed pair can keep its
+    # interpreter outside the source tree, even when a local .venv also exists.
+    $installedRoot = [string]$Installed.hermesWorkingDirectory
+    if (-not $installedRoot -and $Installed.hermesServer) {
+        $installedRoot = [IO.Path]::GetDirectoryName([string]$Installed.hermesServer)
+    }
+    $sameRoot = $installedRoot -and [IO.Path]::GetFullPath($installedRoot).TrimEnd('\') -ieq [IO.Path]::GetFullPath($Directory).TrimEnd('\')
+    $server = if ($sameRoot -and $Installed.hermesServer) { [string]$Installed.hermesServer } else { Join-Path $Directory 'server.py' }
+    $python = if ($RequestedPython) { $RequestedPython }
+              elseif ($sameRoot -and $Installed.hermesPython) { [string]$Installed.hermesPython }
+              else { Join-Path $Directory '.venv\Scripts\python.exe' }
+    if ([IO.File]::Exists($server) -and [IO.File]::Exists($python)) {
+        return [pscustomobject]@{ server=[IO.Path]::GetFullPath($server); python=[IO.Path]::GetFullPath($python) }
+    }
+    if ($RequireExisting -or ($sameRoot -and $Installed.hermesEnabled) -or ($RequestedPython -and [IO.File]::Exists($server))) {
+        Fail 'The selected Hermes GPT server or Python runtime is missing.' 'Check the existing paths or explicitly supply the matching -HermesDir and -PythonPath.'
+    }
+    return $null
+}
+
 function Find-PythonForHermesGpt([version]$minimumVersion) {
     if ($PythonPath) {
         $explicit = [System.IO.Path]::GetFullPath($PythonPath)
@@ -682,7 +703,7 @@ $installHermes = Test-Component 'Hermes'
 $useRouter = $installDevSpace -or $installHermes
 $installedParameters = @{
     Port='port'; HermesPort='hermesPort'; RouterPort='routerPort'; NodePath='nodePath'; CliPath='cliPath';
-    HermesDir='hermesWorkingDirectory'; PythonPath='hermesPython'; NgrokPath='ngrokPath';
+    HermesDir='hermesWorkingDirectory'; NgrokPath='ngrokPath';
     MachineName='machineSlug'; McpNameSuffix='mcpNameSuffix'; RouteAliasMachineNames='routeAliasMachineNames';
     NgrokEndpointMode='ngrokEndpointMode'; NgrokAgentBaseUrl='ngrokAgentBaseUrl'; NgrokBinding='ngrokBinding';
     CloudEndpointPolicyPath='cloudEndpointPolicyPath'; FullAccess='fullAccess'
@@ -692,6 +713,9 @@ foreach ($entry in $installedParameters.GetEnumerator()) {
     if (-not $PSBoundParameters.ContainsKey($entry.Key) -and $property -and $null -ne $property.Value -and [string]$property.Value -ne '') {
         Set-Variable -Name $entry.Key -Value $property.Value
     }
+}
+if (-not $PSBoundParameters.ContainsKey('HermesDir') -and -not $existingWatchdogConfig.hermesWorkingDirectory -and $existingWatchdogConfig.hermesServer) {
+    $HermesDir = [IO.Path]::GetDirectoryName([string]$existingWatchdogConfig.hermesServer)
 }
 if ($usesJsonc) {
     if (-not $NodePath) { $NodePath = (Get-Command node.exe -ErrorAction Stop).Source }
@@ -707,11 +731,8 @@ if ($installHermes) {
     if ([IO.File]::Exists($pendingHermesWheel)) {
         if ($SkipHermesInstall) { Fail 'Cannot skip an unfinished Hermes GPT installation.' 'Rerun without -SkipHermesInstall to verify and finish the pinned installation.' }
     } else {
-        $reuseConfiguredHermes = $existingWatchdogConfig.hermesEnabled -and -not $PSBoundParameters.ContainsKey('HermesDir') -and
-            [IO.File]::Exists([string]$existingWatchdogConfig.hermesServer) -and [IO.File]::Exists([string]$existingWatchdogConfig.hermesPython)
-        $reuseLocalHermes = [IO.File]::Exists((Join-Path $HermesDir 'server.py')) -and
-            ([IO.File]::Exists((Join-Path $HermesDir '.venv\Scripts\python.exe')) -or [IO.File]::Exists([string]$PythonPath))
-        if ($reuseConfiguredHermes -or $reuseLocalHermes) { $SkipHermesInstall = $true }
+        $reusedHermes = Get-ReusableHermesRuntime $HermesDir $PythonPath $existingWatchdogConfig ([bool]$SkipHermesInstall)
+        if ($reusedHermes) { $SkipHermesInstall = $true }
     }
 }
 $MachineName = if ($MachineName) { $MachineName } else { [System.Net.Dns]::GetHostName() }
@@ -1007,15 +1028,11 @@ if ($installHermes) {
         }
     }
 
-    $hermesPython = Join-Path $HermesDir ".venv\Scripts\python.exe"
-    if (-not (Test-Path -LiteralPath $hermesPython)) {
-        if (-not $PythonPath) { Fail 'No compatible existing Hermes-GPT Python runtime was found.' }
-        $hermesPython = [System.IO.Path]::GetFullPath($PythonPath)
-    }
+    $hermesPython = if ($SkipHermesInstall) { $reusedHermes.python } else { $venvPython }
     if (-not [IO.File]::Exists($hermesPython)) { Fail "Hermes-GPT Python was not found: $hermesPython" }
     if (-not (Test-PythonForHermesGpt $hermesPython $minimumHermesPython)) { Fail "Hermes-GPT requires Python $minimumHermesPython or newer." }
-    $hermesServer = Join-Path $HermesDir "server.py"
-    if (-not (Test-Path -LiteralPath $hermesServer)) {
+    $hermesServer = if ($SkipHermesInstall) { $reusedHermes.server } else { Join-Path $HermesDir 'server.py' }
+    if (-not [IO.File]::Exists($hermesServer)) {
         Fail "hermes-gpt server.py was not found: $hermesServer" "Remove -SkipHermesInstall so the installer can clone hermes-gpt, or pass -HermesDir to the correct repo folder."
     }
 

@@ -73,6 +73,20 @@ function Get-HermesRepoVersion([string]$path) {
     if ($text -notmatch '(?m)^version\s*=\s*"([^"]+)"') { Fail "Hermes-GPT project version cannot be read." }
     return [version]$Matches[1]
 }
+function Resolve-UpgradeHermesPython([string]$Directory, $Settings) {
+    # This upgrader backs up and restores only the checkout's own .venv.
+    # Bind that boundary before probing Python or changing the running stack.
+    $root = [IO.Path]::GetFullPath($Directory).TrimEnd('\')
+    $server = Join-Path $root 'server.py'
+    $python = Join-Path $root '.venv\Scripts\python.exe'
+    if (($Settings.hermesWorkingDirectory -and [IO.Path]::GetFullPath([string]$Settings.hermesWorkingDirectory).TrimEnd('\') -ine $root) -or
+        -not $Settings.hermesServer -or [IO.Path]::GetFullPath([string]$Settings.hermesServer) -ine $server -or
+        -not $Settings.hermesPython -or [IO.Path]::GetFullPath([string]$Settings.hermesPython) -ine $python) {
+        Fail 'Configured Hermes GPT paths differ from the legacy rollback scope. Preserve the configured server and Python environment separately. No services were stopped.'
+    }
+    if (-not [IO.File]::Exists($server) -or -not [IO.File]::Exists($python)) { Fail 'Existing Hermes GPT server or virtual environment is missing.' }
+    return $python
+}
 function Get-HermesInstalledVersion([string]$python) {
     try {
         $value = (& $python -c "from importlib.metadata import version; print(version('hermes-gpt'))" 2>$null).Trim()
@@ -397,13 +411,12 @@ if (-not $HermesDir) { $HermesDir = [string]$watchdog.hermesWorkingDirectory }
 if (-not $DevSpaceDir -or -not $HermesDir) { Fail "DevSpace or Hermes checkout cannot be identified." }
 $DevSpaceDir = [IO.Path]::GetFullPath($DevSpaceDir)
 $HermesDir = [IO.Path]::GetFullPath($HermesDir)
+$hermesPython = Resolve-UpgradeHermesPython $HermesDir $watchdog
 $devRemote = Resolve-RepoRemote $DevSpaceDir $DevSpaceRepo
 $hermesRemote = Resolve-RepoRemote $HermesDir $HermesRepo
 $taskSnapshot = Get-TaskSnapshot
 $CurrentDevSpaceVersion = [version]((Get-Content (Join-Path $DevSpaceDir "package.json") -Raw | ConvertFrom-Json).version)
 $CurrentDevSpaceHead = (& git -C $DevSpaceDir rev-parse HEAD).Trim()
-$hermesPython = Join-Path $HermesDir ".venv\Scripts\python.exe"
-if (-not (Test-Path $hermesPython)) { Fail "Existing Hermes virtual environment is missing." }
 $CurrentHermesVersion = Get-HermesRepoVersion $HermesDir
 $CurrentHermesInstalledVersion = Get-HermesInstalledVersion $hermesPython
 $CurrentHermesHead = (& git -C $HermesDir rev-parse HEAD).Trim()

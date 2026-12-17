@@ -250,6 +250,20 @@ https://your-cloud-endpoint.ngrok-free.dev/<machine>/hermes_chatgpt/mcp
 
 ### Switching modes after install
 
+When reusing Hermes GPT, Setup selects an explicit `-PythonPath` first, then
+the interpreter configured for that checkout. It looks for an adjacent
+`.venv` only when neither path is specified. Selecting a different checkout
+does not inherit the earlier interpreter. A fresh install still creates
+its own virtual environment using a compatible base Python.
+
+Before upgrading, check `hermesWorkingDirectory`, `hermesServer` and
+`hermesPython` in the installed watchdog configuration. Preserve any separate
+Python environment with its source, settings and profile data. The legacy
+tested-stack upgrader restores only the selected checkout's local `.venv`
+and expects its `server.py`. It rejects a different pairing before probing
+Python or stopping services. Keep the existing paths intact until you have
+verified the replacement and its rollback in isolation.
+
 To switch back to a direct public Agent Endpoint:
 
 ```powershell

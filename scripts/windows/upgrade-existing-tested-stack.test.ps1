@@ -145,7 +145,7 @@ if (-not $rollback) { throw 'Rollback function missing.' }
     Invoke-Rollback $manifest $backup $task
     if (($boundary.actions -join ',') -ne 'stopped,restore,start,verify') { throw 'Successful rollback ordering changed.' }
 
-    foreach ($name in @('Fail','Run','Set-UpgradeRevision','Copy-UpgradeDirectory','Restore-UpgradeDirectory')) {
+    foreach ($name in @('Fail','Run','Set-UpgradeRevision','Copy-UpgradeDirectory','Restore-UpgradeDirectory','Resolve-UpgradeHermesPython')) {
         $definition = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name}, $true)
         Invoke-Expression $definition.Extent.Text
     }
@@ -176,6 +176,26 @@ if (-not $rollback) { throw 'Rollback function missing.' }
             if ($boundary.actions.Count -or $failure -notlike '*Cannot read backup input*auth.json*') { throw 'Locked credentials must block rollback before shutdown.' }
         } finally { $lock.Dispose() }
         [void][IO.Directory]::CreateDirectory((Join-Path $repo '.venv'))
+        $checkout = Join-Path $repo 'runtime [check]'
+        $server = Join-Path $checkout 'server.py'
+        $python = Join-Path $checkout '.venv\Scripts\python.exe'
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($python))
+        [IO.File]::WriteAllText($server, 'server')
+        [IO.File]::WriteAllText($python, 'local')
+        $settings = @{hermesWorkingDirectory="$checkout\";hermesServer=$server;hermesPython=$python}
+        if ((Resolve-UpgradeHermesPython $checkout $settings) -ne $python) { throw 'Matching rollback environment was rejected.' }
+        foreach ($field in $settings.Keys) {
+            $mismatch = $settings.Clone()
+            $mismatch[$field] = $live
+            try {
+                Resolve-UpgradeHermesPython $checkout $mismatch
+                throw "Unprotected $field accepted."
+            } catch { if ($_.Exception.Message -notlike '*legacy rollback scope*') { throw } }
+        }
+        $guard = $source.IndexOf('Resolve-UpgradeHermesPython $HermesDir $watchdog')
+        if ($guard -lt 0 -or $guard -gt $source.IndexOf('Get-HermesInstalledVersion $hermesPython') -or $guard -gt $source.IndexOf('Stop-ScheduledTask')) {
+            throw 'The legacy runtime must match the backup before probing Python or stopping services.'
+        }
         Assert-UpgradeInputsReadable $settingsRoot $live $true $repo
         $jobRoot = Join-Path $repo 'hermes\job-supervisor'
         [void][IO.Directory]::CreateDirectory($jobRoot)

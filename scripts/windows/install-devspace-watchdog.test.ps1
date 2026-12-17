@@ -60,6 +60,42 @@ try {
     $future = Join-Path $tempRoot 'python-future.cmd'
     $nativeGood = Join-Path $tempRoot 'python-native-good.exe'
 
+    $resolver = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-ReusableHermesRuntime' }, $true)
+    . ([scriptblock]::Create($resolver.Extent.Text))
+    $checkout = Join-Path $tempRoot 'checkout [one]'
+    $other = Join-Path $tempRoot 'checkout two'
+    $local = Join-Path $checkout '.venv\Scripts\python.exe'
+    $external = Join-Path $tempRoot 'separate\Scripts\python.exe'
+    $override = Join-Path $tempRoot 'selected\Scripts\python.exe'
+    $server = Join-Path $checkout 'server.py'
+    foreach ($item in @($local,$external,$override,$server,(Join-Path $other 'server.py'))) {
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($item))
+        [IO.File]::WriteAllText($item, 'path fixture')
+    }
+    $prior = @{hermesEnabled=$true;hermesWorkingDirectory="$checkout\";hermesServer=$server;hermesPython=$external}
+    $selected = Get-ReusableHermesRuntime $checkout '' $prior $false
+    if ($selected.python -ne $external -or $selected.server -ne $server) { throw 'An adjacent .venv displaced the configured runtime.' }
+    if ((Get-ReusableHermesRuntime $checkout $override $prior $true).python -ne $override) { throw 'Explicit Python was ignored.' }
+    if ((Get-ReusableHermesRuntime $checkout '' $null $true).python -ne $local) { throw 'Existing local environment was not discovered.' }
+    if ($null -ne (Get-ReusableHermesRuntime $other '' $prior $false)) { throw 'An unrelated checkout inherited the old Python environment.' }
+    if ($null -ne (Get-ReusableHermesRuntime (Join-Path $tempRoot 'fresh') $override $null $false)) { throw 'Fresh install skipped virtual environment creation.' }
+    $missing = Join-Path $tempRoot 'gone.exe'
+    $missingPython = $prior.Clone()
+    $missingPython.hermesPython = $missing
+    $missingServer = $prior.Clone()
+    $missingServer.hermesServer = Join-Path $checkout 'gone.py'
+    foreach ($case in @(
+        @($checkout,$missing,$prior,$false),
+        @($checkout,'',$missingPython,$false),
+        @($checkout,'',$missingServer,$false),
+        @($other,'',$prior,$true)
+    )) {
+        try {
+            Get-ReusableHermesRuntime @case
+            throw 'Missing selected runtime was silently replaced.'
+        } catch { if ($_.Exception.Message -notlike 'The selected Hermes GPT server or Python runtime is missing.*') { throw } }
+    }
+
     [IO.File]::WriteAllText($good, @'
 @echo off
 echo 3.12.9
