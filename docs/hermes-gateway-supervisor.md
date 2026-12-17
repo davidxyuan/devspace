@@ -114,8 +114,17 @@ pairs, saves the exact original configuration bytes, changes only their five pat
 fields, and publishes the configuration before entering `trial`. Subsequent
 switches retain the binding. Rollback uses the recorded path and restores both the
 complete profile and the original configuration before releasing the launch
-barrier. An unknown configuration edit or damaged backup blocks rollback rather
-than overwriting it; a failed configuration restore leaves launch blocked.
+barrier. An unknown configuration edit or damaged backup blocks rollback.
+The manager rechecks the configuration after the profile scans. It allows
+readers but excludes writers and renames during directory moves and journal
+commits. It checks the expected bytes again just before publishing a staged
+configuration. The file check and its replacement are separate operations.
+Keep other configuration editors and service launchers closed throughout.
+
+If the configuration changes during a scan, preserve the edit and both
+profiles. Compare it with the original and candidate snapshots in the
+transaction folder. Resolve the conflict before retrying. A failed restore
+after the profile moves leaves launch blocked until rollback completes.
 After accept/rollback completes, unrelated configuration settings may change;
 the selected Agent/GPT paths, installation and profile identity must still agree.
 

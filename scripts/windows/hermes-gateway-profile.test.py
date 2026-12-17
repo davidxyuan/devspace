@@ -272,7 +272,7 @@ class ProfileTests(unittest.TestCase):
         before = manager.profile_inventory(self.config)
         with patch.object(manager.subprocess, "run", return_value=SimpleNamespace(returncode=8)):
             with self.assertRaisesRegex(RuntimeError, "Configuration copy failed"):
-                manager.replace_configuration(self.config, b"candidate")
+                manager.replace_configuration(self.config, b"candidate", self.original_config)
         self.assertEqual(manager.profile_inventory(self.config), before)
 
     def test_configuration_rename_failure_retains_original_and_backup(self):
@@ -280,7 +280,7 @@ class ProfileTests(unittest.TestCase):
         before = manager.profile_inventory(self.config)
         with patch.object(manager.os, "replace", side_effect=OSError("configuration occupied")):
             with self.assertRaisesRegex(OSError, "configuration occupied"):
-                manager.replace_configuration(self.config, b"candidate")
+                manager.replace_configuration(self.config, b"candidate", self.original_config)
         self.assertEqual(manager.profile_inventory(self.config), before)
         retained = list(self.config.parent.glob("*.previous/" + self.config.name))
         self.assertEqual(len(retained), 1)
@@ -312,8 +312,8 @@ class ProfileTests(unittest.TestCase):
     def test_exit_after_configuration_publish_stays_blocked_until_rollback(self):
         self.configuration()
         original = manager.replace_configuration
-        def interrupt(path, content):
-            original(path, content)
+        def interrupt(path, content, expected_current):
+            original(path, content, expected_current)
             raise SystemExit("after configuration publish")
         with patch.object(manager, "replace_configuration", side_effect=interrupt):
             with self.assertRaises(SystemExit):
@@ -365,6 +365,61 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(self.config.read_text(), '{"unknown":"preserve"}')
         self.assertEqual(manager.profile_inventory(self.home), before)
 
+    def test_user_edit_during_profile_scan_stops_both_decisions_before_moving_data(self):
+        self.configuration()
+        self.call("switch", "--prepared", str(self.new), "--config", str(self.config))
+        candidate = self.config.read_bytes()
+        inventory = manager.profile_inventory
+        snapshot = inventory(self.home)
+        def edit_during_scan(path):
+            result = inventory(path)
+            if path == self.home:
+                self.config.write_bytes(b'{"user":"editing"}')
+            return result
+        for action in ("rollback", "accept"):
+            with self.subTest(action=action), patch.object(manager, "profile_inventory", side_effect=edit_during_scan):
+                self.config.write_bytes(candidate)
+                with self.assertRaisesRegex(ValueError, "Configuration changed"):
+                    self.call(action)
+                self.assertEqual(self.config.read_bytes(), b'{"user":"editing"}')
+                self.assertEqual(manager.read(self.control / "update.json")["phase"], "trial")
+                self.assertEqual(inventory(self.home), snapshot)
+        self.config.write_bytes(candidate)
+        self.call("rollback")
+        self.assertEqual(self.config.read_bytes(), self.original_config)
+
+    def test_late_edit_after_profile_move_is_not_overwritten_by_rollback(self):
+        self.configuration()
+        self.call("switch", "--prepared", str(self.new), "--config", str(self.config))
+        candidate = self.config.read_bytes()
+        publish = manager.replace_configuration
+        def edit_then_publish(*args):
+            self.config.write_bytes(b'{"user":"late"}')
+            publish(*args)
+        with patch.object(manager, "replace_configuration", side_effect=edit_then_publish):
+            with self.assertRaisesRegex(ValueError, "Configuration changed"):
+                self.call("rollback")
+        self.assertEqual(self.config.read_bytes(), b'{"user":"late"}')
+        self.assertEqual(manager.read(self.control / "update.json")["phase"], "restoring")
+        with self.assertRaisesRegex(RuntimeError, "Incomplete profile exchange"):
+            self.call("run")
+        self.config.write_bytes(candidate)
+        self.call("rollback")
+        self.assertEqual(self.config.read_bytes(), self.original_config)
+
+    def test_edit_during_staging_cannot_be_replaced(self):
+        self.configuration()
+        inventory = manager.profile_inventory
+        def edit_after_staging(path):
+            result = inventory(path)
+            if path.name == self.config.name and path.parent.suffix == ".tmp" and path.read_bytes() == b"candidate":
+                self.config.write_bytes(b'{"user":"save"}')
+            return result
+        with patch.object(manager, "profile_inventory", side_effect=edit_after_staging):
+            with self.assertRaisesRegex(RuntimeError, "Configuration changed"):
+                manager.replace_configuration(self.config, b"candidate", self.original_config)
+        self.assertEqual(self.config.read_bytes(), b'{"user":"save"}')
+
     def test_configuration_backup_corruption_blocks_profile_restore(self):
         self.configuration()
         self.call("switch", "--prepared", str(self.new), "--config", str(self.config))
@@ -374,6 +429,31 @@ class ProfileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "backup changed"):
             self.call("rollback")
         self.assertEqual(manager.profile_inventory(self.home), before)
+
+    def test_configuration_writers_excluded_only_during_commits(self):
+        self.configuration()
+        publish = manager.write
+        seen = []
+        def verify_lock(path, record):
+            if path == self.control / "update.json" and record["phase"] != "copying":
+                seen.append(record["phase"])
+                with self.assertRaises(PermissionError):
+                    with self.config.open("r+b"):
+                        pass
+                with self.assertRaises(PermissionError) as blocked:
+                    self.config.rename(self.config.with_suffix(".moved"))
+                self.assertEqual(blocked.exception.winerror, 32)
+                self.assertEqual(manager.read(self.config)["hermesHome"], str(self.home))
+            publish(path, record)
+        with patch.object(manager, "write", side_effect=verify_lock):
+            self.call("switch", "--prepared", str(self.new), "--config", str(self.config))
+            self.call("rollback")
+            self.switch()
+            self.call("accept")
+        self.assertEqual(seen, ["exchanging", "trial", "restoring", "rolled_back",
+                                "exchanging", "trial", "accepted"])
+        with self.config.open("r+b"):
+            pass
 
     def test_trial_configuration_must_match_before_accept_or_start(self):
         self.configuration()

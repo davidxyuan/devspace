@@ -346,7 +346,7 @@ def stopped_profile(home, owner):
     return state
 
 
-def replace_configuration(path, content):
+def replace_configuration(path, content, expected_current):
     """Copy metadata before a same-volume rename; retain the original backup."""
     path = plain_path(path)
     if not path.is_file() or path.stat().st_nlink != 1:
@@ -354,6 +354,8 @@ def replace_configuration(path, content):
     temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
     backup = temporary.with_suffix(".previous")
     before = profile_inventory(path)
+    if path.read_bytes() != expected_current:
+        raise ValueError("Configuration changed outside this update; preserved")
     for directory in (backup, temporary):
         directory.mkdir()
         with (directory / "copy.log").open("wb") as log:
@@ -365,8 +367,6 @@ def replace_configuration(path, content):
             raise RuntimeError(f"Configuration copy failed ({result.returncode}); original retained")
         if profile_inventory(directory / path.name) != before:
             raise RuntimeError("Configuration copy metadata changed; original retained")
-    if profile_inventory(path) != before:
-        raise RuntimeError("Configuration changed during copy; original retained")
     replacement = temporary / path.name
     with replacement.open("r+b") as output:
         output.write(content)
@@ -374,6 +374,8 @@ def replace_configuration(path, content):
         output.flush()
         os.fsync(output.fileno())
     expected = profile_inventory(replacement)
+    if profile_inventory(path) != before or path.read_bytes() != expected_current:
+        raise RuntimeError("Configuration changed during copy; original retained")
     # ReplaceFileW merges inherited ACEs; a same-volume rename preserves the copied descriptor.
     os.replace(replacement, path)
     if profile_inventory(path) != expected:
@@ -429,6 +431,32 @@ def checked_configuration(record, folder):
     elif current not in saved.values():
         raise ValueError("Configuration changed outside this update; preserved")
     return path, saved
+
+
+@contextmanager
+def configuration_commit(record, folder, selected=None):
+    """Recheck after slow scans. Keep writers and renames out of the short commit."""
+    if not record.get("configuration"):
+        yield
+        return
+    path = plain_path(Path(record["configuration"]["path"]))
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    # GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING. Release before our own rename.
+    handle = create(str(path), 0x80000000, 1, None, 3, 0, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        _, saved = checked_configuration(record, folder)
+        if selected and path.read_bytes() != saved[selected]:
+            raise ValueError("Configuration changed before committing the selected profile")
+        yield
+    finally:
+        kernel.CloseHandle(handle)
 
 
 def profile_update(home, action, prepared, config=None):
@@ -488,15 +516,16 @@ def profile_update(home, action, prepared, config=None):
                 raise RuntimeError("Profile copy or original metadata changed; original retained")
             next_state = dict(state, prepared=str(prepared))
             write(next_home / ".devspace-gateway.json", next_state)
-            record["phase"] = "exchanging"
-            write(path, record)
-            home.rename(folder / "previous")
-            next_home.rename(home)
+            with configuration_commit(record, folder, "original"):
+                record["phase"] = "exchanging"
+                write(path, record)
+                home.rename(folder / "previous")
+                next_home.rename(home)
             if configuration:
-                config_path, saved = checked_configuration(record, folder)
-                replace_configuration(config_path, saved["candidate"])
-            record["phase"] = "trial"
-            write(path, record)
+                replace_configuration(Path(record["configuration"]["path"]), candidate_config, original_config)
+            with configuration_commit(record, folder, "candidate"):
+                record["phase"] = "trial"
+                write(path, record)
             return record
         if not previous or previous["phase"] in SETTLED_UPDATES:
             raise RuntimeError("No pending profile update")
@@ -529,28 +558,33 @@ def profile_update(home, action, prepared, config=None):
             # Trial writes are expected. Recheck readability and link safety before
             # settling the journal, while an explicit rollback is still possible.
             profile_inventory(home)
-            record["phase"] = "accepted"
+            settled = "accepted"
         else:
             if record["phase"] == "copying" and "copyExitCode" not in record:
                 raise RuntimeError("Interrupted copy has no exit proof; preserve for inspection")
             if backup.exists():
                 if profile_inventory(backup) != before:
                     raise ValueError("Original profile changed; rollback blocked")
-                if home.exists():
+                move_trial = home.exists()
+                if move_trial:
                     state = stopped_profile(home, owner)
                     if state["prepared"] != record["prepared"]:
                         raise ValueError("Candidate profile changed; rollback blocked")
                     profile_inventory(home)  # Validate links before moving the failed candidate.
-                    record["phase"] = "restoring"
-                    write(path, record)
-                    home.rename(folder / "failed")
-                backup.rename(home)
+                with configuration_commit(record, folder):
+                    if move_trial:
+                        record["phase"] = "restoring"
+                        write(path, record)
+                        home.rename(folder / "failed")
+                    backup.rename(home)
             elif not home.exists() or profile_inventory(home) != before:
                 raise ValueError("Original profile cannot be identified; rollback blocked")
             if configuration and configuration[0].read_bytes() != configuration[1]["original"]:
-                replace_configuration(configuration[0], configuration[1]["original"])
-            record["phase"] = "rolled_back"
-        write(path, record)
+                replace_configuration(configuration[0], configuration[1]["original"], configuration[1]["candidate"])
+            settled = "rolled_back"
+        with configuration_commit(record, folder, "candidate" if action == "accept" else "original"):
+            record["phase"] = settled
+            write(path, record)
         return record
 
 
