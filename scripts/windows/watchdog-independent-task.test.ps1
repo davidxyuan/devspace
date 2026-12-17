@@ -2,7 +2,7 @@
 . (Join-Path $PSScriptRoot 'watchdog-install-transaction.ps1')
 $spec = Get-InstallSupervisorTaskSpec (Join-Path $env:TEMP 'devspace task test')
 if ([IO.Path]::GetFileName([string]$spec.executable) -ne 'conhost.exe' -or [string]$spec.arguments -notmatch '^--headless ' -or [string]$spec.arguments -notmatch 'ScheduledSupervisor') { throw 'Supervisor task is not using headless conhost.' }
-$script:task = [pscustomobject]@{TaskName=$spec.name;TaskPath='\';Actions=@([pscustomobject]@{Execute=$spec.executable;Arguments=$spec.arguments});Principal=[pscustomobject]@{UserId=$spec.user;LogonType='Interactive';RunLevel='Limited'};Triggers=@();Settings=[pscustomobject]@{Enabled=$true;MultipleInstances='IgnoreNew';ExecutionTimeLimit='PT0S'}}
+$script:task = [pscustomobject]@{TaskName=$spec.name;TaskPath='\';Actions=@([pscustomobject]@{Execute=$spec.executable;Arguments=$spec.arguments});Principal=[pscustomobject]@{UserId=$spec.user;LogonType='Interactive';RunLevel='Limited'};Triggers=@();Settings=[pscustomobject]@{Enabled=$true;AllowDemandStart=$true;MultipleInstances='IgnoreNew';ExecutionTimeLimit='PT0S'}}
 $script:removed = 0
 function Get-ScheduledTask { param($TaskName,$TaskPath) return $script:task }
 function Stop-ScheduledTask { param($TaskName,$TaskPath) if ($TaskName -ne $spec.name) { throw 'Wrong task stopped' } }
@@ -15,7 +15,24 @@ Assert-InstallSupervisorTask $script:task $spec -AllowLegacyAction
 $script:task.Actions[0].Execute=$spec.executable; $script:task.Actions[0].Arguments=$spec.arguments
 $script:task.Settings | Add-Member -NotePropertyName RestartCount -NotePropertyValue 3
 $script:task.Settings | Add-Member -NotePropertyName RestartInterval -NotePropertyValue 'PT1M'
-$script:task.Triggers=@([pscustomobject]@{Enabled=$true;DaysInterval=1;StartBoundary='2026-09-10T00:00:00';CimClass=[pscustomobject]@{CimClassName='MSFT_TaskDailyTrigger'};Repetition=[pscustomobject]@{Interval='PT1M';Duration='P1D';StopAtDurationEnd=$false}})
+$script:task.Triggers=@([pscustomobject]@{Enabled=$true;DaysInterval=1;StartBoundary='2020-01-01T00:00:00';CimClass=[pscustomobject]@{CimClassName='MSFT_TaskDailyTrigger'};Repetition=[pscustomobject]@{Interval='PT1M';Duration='P1D';StopAtDurationEnd=$false}})
+function Assert-RejectedSupervisorChange($Target, $Field, $Value) {
+    $oldValue = $Target.$Field
+    $Target | Add-Member -NotePropertyName $Field -NotePropertyValue $Value -Force
+    try {
+        try { Assert-InstallSupervisorTask $script:task $spec -AllowLegacyAction }
+        catch { if ($_.Exception.Message -like 'Supervisor scheduled task identity/settings changed*') { return }; throw }
+        throw "Unexpected supervisor $Field accepted"
+    } finally { $Target.$Field = $oldValue }
+}
+Assert-RejectedSupervisorChange $script:task.Triggers[0] EndBoundary ([datetime]::Today.AddDays(-1).ToString('s'))
+Assert-RejectedSupervisorChange $script:task.Triggers[0] EndBoundary ([datetime]::Today.AddDays(1).ToString('s'))
+Assert-RejectedSupervisorChange $script:task.Triggers[0] StartBoundary ([datetime]::Today.AddDays(1).ToString('s'))
+Assert-RejectedSupervisorChange $script:task.Triggers[0] StartBoundary 'invalid'
+Assert-RejectedSupervisorChange $script:task.Triggers[0] RandomDelay 'PT15M'
+Assert-RejectedSupervisorChange $script:task.Settings AllowDemandStart $false
+Assert-RejectedSupervisorChange $script:task.Actions[0] WorkingDirectory $env:TEMP
+$script:task.Triggers[0].RandomDelay = 'PT0S'
 if (-not (Test-InstallSupervisorRecoveryPolicy $script:task)) { throw 'Minute recovery trigger was not recognized.' }
 Assert-InstallSupervisorTask $script:task $spec
 $script:task.Triggers[0].Repetition.Interval='PT2M'
@@ -38,14 +55,14 @@ Remove-InstallSupervisorTask (Join-Path $env:TEMP 'devspace task test')
 if ($script:removed -ne 1) { throw 'Absent task was removed' }
 Write-Host 'Independent supervisor task: exact identity, cleanup, changed action/user rejection and absent task passed.'
 # Exercise legacy supervisor recovery-policy migration without registering a real task.
-$script:task = [pscustomobject]@{TaskName=$spec.name;TaskPath='\';Actions=@([pscustomobject]@{Execute=$spec.executable;Arguments=$spec.arguments});Principal=[pscustomobject]@{UserId=$spec.user;LogonType='Interactive';RunLevel='Limited'};Triggers=@();Settings=[pscustomobject]@{Enabled=$true;MultipleInstances='IgnoreNew';ExecutionTimeLimit='PT0S';RestartCount=0;RestartInterval=$null}}
+$script:task = [pscustomobject]@{TaskName=$spec.name;TaskPath='\';Actions=@([pscustomobject]@{Execute=$spec.executable;Arguments=$spec.arguments});Principal=[pscustomobject]@{UserId=$spec.user;LogonType='Interactive';RunLevel='Limited'};Triggers=@();Settings=[pscustomobject]@{Enabled=$true;AllowDemandStart=$true;MultipleInstances='IgnoreNew';ExecutionTimeLimit='PT0S';RestartCount=0;RestartInterval=$null}}
 $script:migrationXml=''
 function Export-ScheduledTask {
     param($TaskName,$TaskPath)
     if ($script:migrationXml) { return $script:migrationXml }
     return '<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><RegistrationInfo><Description>original</Description></RegistrationInfo><Triggers /><Settings><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy></Settings><Actions><Exec><Command>fixture.exe</Command></Exec></Actions></Task>'
 }
-function Register-ScheduledTask { param($TaskName,$TaskPath,$Xml,[switch]$Force) $script:migrationXml=$Xml; $script:task.Settings.RestartCount=3; $script:task.Settings.RestartInterval='PT1M'; $script:task.Triggers=@([pscustomobject]@{Enabled=$true;DaysInterval=1;StartBoundary='2026-09-10T00:00:00';CimClass=[pscustomobject]@{CimClassName='MSFT_TaskDailyTrigger'};Repetition=[pscustomobject]@{Interval='PT1M';Duration='P1D';StopAtDurationEnd=$false}}); return $script:task }
+function Register-ScheduledTask { param($TaskName,$TaskPath,$Xml,[switch]$Force) $script:migrationXml=$Xml; $script:task.Settings.RestartCount=3; $script:task.Settings.RestartInterval='PT1M'; $script:task.Triggers=@([pscustomobject]@{Enabled=$true;DaysInterval=1;StartBoundary='2020-01-01T00:00:00';CimClass=[pscustomobject]@{CimClassName='MSFT_TaskDailyTrigger'};Repetition=[pscustomobject]@{Interval='PT1M';Duration='P1D';StopAtDurationEnd=$false}}); return $script:task }
 $originalXml=Export-ScheduledTask
 & {
     $root = Join-Path ([IO.Path]::GetTempPath()) ('watchdog-preview-' + [guid]::NewGuid().ToString('N'))
@@ -210,13 +227,20 @@ $dispatch=$dispatchAst.Find({param($n) $n -is [Management.Automation.Language.If
 $stateDir=[IO.Path]::GetFullPath((Join-Path $env:TEMP ('devspace-dispatch-test-'+[guid]::NewGuid().ToString('N'))))
 [void][IO.Directory]::CreateDirectory($stateDir)
 $spec=Get-InstallSupervisorTaskSpec $stateDir
-$script:task=[pscustomobject]@{TaskName=$spec.name;TaskPath='\';Actions=@([pscustomobject]@{Execute=$spec.executable;Arguments=$spec.arguments});Principal=[pscustomobject]@{UserId=$spec.user;LogonType='Interactive';RunLevel='Limited'};Triggers=@();Settings=[pscustomobject]@{Enabled=$true;MultipleInstances='IgnoreNew';ExecutionTimeLimit='PT0S'}}
+$script:task=[pscustomobject]@{TaskName=$spec.name;TaskPath='\';Actions=@([pscustomobject]@{Execute=$spec.executable;Arguments=$spec.arguments});Principal=[pscustomobject]@{UserId=$spec.user;LogonType='Interactive';RunLevel='Limited'};Triggers=@();Settings=[pscustomobject]@{Enabled=$true;AllowDemandStart=$true;MultipleInstances='IgnoreNew';ExecutionTimeLimit='PT0S'}}
 $script:starts=0
 function Start-ScheduledTask { param($TaskName,$TaskPath) if ($TaskName -ne $spec.name -or $TaskPath -ne '\') { throw 'Wrong task started' }; $script:starts++ }
 $Mode='Watch'; $ScheduledSupervisor=$false
 try {
     [IO.File]::WriteAllText((Join-Path $stateDir 'watchdog-tray-install.json'), (@{installDir=$stateDir;supervisorTask=$spec.name} | ConvertTo-Json))
     [IO.File]::WriteAllText((Join-Path $stateDir 'watchdog-manual-stop.flag'),'pause')
+    $script:task.Settings.AllowDemandStart=$false
+    try {
+        Invoke-Expression ($dispatch.Extent.Text.Replace('$PSScriptRoot', ("'" + $PSScriptRoot.Replace("'", "''") + "'")))
+        throw 'Watch accepted a task that cannot start on demand'
+    } catch { if ($_.Exception.Message -notlike 'Supervisor scheduled task identity/settings changed*') { throw } }
+    if ($script:starts -or -not [IO.File]::Exists((Join-Path $stateDir 'watchdog-manual-stop.flag'))) { throw 'Rejected resume changed pause state' }
+    $script:task.Settings.AllowDemandStart=$true
     Invoke-Expression ($dispatch.Extent.Text.Replace('$PSScriptRoot', ("'" + $PSScriptRoot.Replace("'", "''") + "'")))
     if ($script:starts -ne 1 -or [IO.File]::Exists((Join-Path $stateDir 'watchdog-manual-stop.flag'))) { throw 'Watch did not resume independent task' }
     $ScheduledSupervisor=$true
@@ -261,7 +285,7 @@ Write-Host 'Watch dispatch, manual resume and recursion guard passed.'
     $script:roleTask=$null; $script:deletes=0; $script:failure=''; $script:probeSession=-2
     function New-ScheduledTaskAction { param($Execute,$Argument) return [pscustomobject]@{Execute=$Execute;Arguments=$Argument} }
     function New-ScheduledTaskPrincipal { param($UserId,$LogonType,$RunLevel) return [pscustomobject]@{UserId=$UserId;LogonType=$LogonType;RunLevel=$RunLevel} }
-    function New-ScheduledTaskSettingsSet { param($ExecutionTimeLimit,$MultipleInstances,[switch]$AllowStartIfOnBatteries,[switch]$DontStopIfGoingOnBatteries) return [pscustomobject]@{Enabled=$true;ExecutionTimeLimit='PT0S';MultipleInstances=$MultipleInstances;RestartCount=0;RestartInterval=''} }
+    function New-ScheduledTaskSettingsSet { param($ExecutionTimeLimit,$MultipleInstances,[switch]$AllowStartIfOnBatteries,[switch]$DontStopIfGoingOnBatteries) return [pscustomobject]@{Enabled=$true;AllowDemandStart=$true;ExecutionTimeLimit='PT0S';MultipleInstances=$MultipleInstances;RestartCount=0;RestartInterval=''} }
     function Register-ScheduledTask {
         param($TaskName,$TaskPath,$Action,$Principal,$Settings,[switch]$Force)
         if ($Force) { throw 'A launch must never overwrite an existing task.' }

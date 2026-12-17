@@ -59,10 +59,14 @@ function Test-InstallSupervisorMinuteTrigger($Task) {
     $triggers = @($Task.Triggers | Where-Object { $null -ne $_ })
     if ($triggers.Count -ne 1) { return $false }
     $trigger = $triggers[0]
-    $midnight = $false
-    try { $midnight = ([datetime]$trigger.StartBoundary).TimeOfDay -eq [TimeSpan]::Zero } catch { }
+    # A one-minute repetition alone does not mean the trigger is active.
+    try {
+        $start = [Xml.XmlConvert]::ToDateTime([string]$trigger.StartBoundary, [Xml.XmlDateTimeSerializationMode]::Local)
+    } catch { return $false }
     return [string]$trigger.CimClass.CimClassName -eq 'MSFT_TaskDailyTrigger' -and
-        [bool]$trigger.Enabled -and [int]$trigger.DaysInterval -eq 1 -and $midnight -and
+        [bool]$trigger.Enabled -and [int]$trigger.DaysInterval -eq 1 -and
+        $start.TimeOfDay -eq [TimeSpan]::Zero -and $start -le [DateTime]::Today -and
+        [string]::IsNullOrEmpty($trigger.EndBoundary) -and [string]$trigger.RandomDelay -cin @('', 'PT0S') -and
         [string]$trigger.Repetition.Interval -eq 'PT1M' -and [string]$trigger.Repetition.Duration -eq 'P1D' -and
         -not [bool]$trigger.Repetition.StopAtDurationEnd
 }
@@ -88,6 +92,7 @@ function Test-InstallSupervisorTaskAction($Task, $Spec, [switch]$AllowLegacyActi
     $actions = @($Task.Actions)
     if ($actions.Count -ne 1) { return $false }
     $action = $actions[0]
+    if (-not [string]::IsNullOrEmpty($action.WorkingDirectory)) { return $false }
     if ([string]$action.Execute -eq [string]$Spec.executable -and [string]$action.Arguments -ceq [string]$Spec.arguments) { return $true }
     if ($AllowLegacyAction) {
         if ([string]$action.Execute -eq [string]$Spec.legacyExecutable -and [string]$action.Arguments -ceq [string]$Spec.legacyArguments) { return $true }
@@ -105,7 +110,8 @@ function Assert-InstallSupervisorTask($Task, $Spec, [switch]$AllowLegacyAction) 
     if (-not $Task -or $Task.TaskPath -ne '\' -or $Task.TaskName -ne $Spec.name -or
         -not (Test-InstallSupervisorTaskAction $Task $Spec -AllowLegacyAction:$AllowLegacyAction) -or $taskUser -ne $Spec.user -or
         [string]$Task.Principal.LogonType -ne 'Interactive' -or [string]$Task.Principal.RunLevel -ne 'Limited' -or
-        -not $Task.Settings.Enabled -or [string]$Task.Settings.MultipleInstances -ne 'IgnoreNew' -or
+        -not $Task.Settings.Enabled -or -not $Task.Settings.AllowDemandStart -or
+        [string]$Task.Settings.MultipleInstances -ne 'IgnoreNew' -or
         [string]$Task.Settings.ExecutionTimeLimit -ne 'PT0S' -or -not (Test-InstallSupervisorKnownRecoveryPolicy $Task)) {
         throw 'Supervisor scheduled task identity/settings changed; refusing to use or remove it.'
     }
@@ -181,7 +187,7 @@ function Ensure-InstallSupervisorRecoveryPolicy([string]$InstallDir, [hashtable]
         $restartXml = $marker + "`r`n    <RestartOnFailure>`r`n      <Count>3</Count>`r`n      <Interval>PT1M</Interval>`r`n    </RestartOnFailure>"
         $xml = $xml.Replace($marker, $restartXml)
     }
-    $start = [DateTime]::Today.ToString('yyyy-MM-ddT00:00:00')
+    $start = [DateTime]::Today.ToString('s', [Globalization.CultureInfo]::InvariantCulture)
     $triggerXml = '<Triggers><CalendarTrigger><Repetition><Interval>PT1M</Interval><Duration>P1D</Duration><StopAtDurationEnd>false</StopAtDurationEnd></Repetition><StartBoundary>' + $start + '</StartBoundary><Enabled>true</Enabled><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger></Triggers>'
     $xml = $xml.Replace('<Triggers />', $triggerXml)
     Set-InstallSupervisorTaskXml $spec.name $fromXml $xml $Change
