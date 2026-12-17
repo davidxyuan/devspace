@@ -62,6 +62,96 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(self.run_child("from pathlib import Path; p=Path('once'); seen=p.exists(); p.touch(); raise SystemExit(0 if seen else 75)"), 0)
         self.assertEqual(len(self.state["starts"]), 2)
 
+    def run_exit_during_probe(self, *, error=None, release=True, new_owner=False):
+        # A real child exits between two steps of the strict identity probe.
+        # Keep the control replies deterministic, including the original cause.
+        gateway = NoGateway()
+        signal = self.home / "exit-request"
+        children = []
+        start = manager.ProcessJob.start
+
+        def launch(job, *args, **kwargs):
+            child = start(job, *args, **kwargs)
+            children.append(child)
+            return child
+
+        def identity(path):
+            if self.state["phase"] == "retry_wait" and new_owner:
+                return os.getpid(), psutil.Process().create_time()
+            if len(self.state["starts"]) != 1 or signal.exists():
+                return None
+            if self.state["phase"] == "starting":
+                child = self.state["child"]
+                return child["pid"], child["startTime"]
+            if self.state["phase"] == "running":
+                pid = self.state["gateway"]["pid"]
+                if release:
+                    process = psutil.Process(pid)
+                    signal.touch()
+                    process.wait(timeout=6)
+                if isinstance(error, str):
+                    raise RuntimeError(error)
+                raise RuntimeError("exact gateway creation time is unavailable") from (error or psutil.NoSuchProcess(pid))
+            return None
+        gateway.get_running_pid_identity_strict = identity
+        code = """from pathlib import Path
+import time
+signal = Path('exit-request')
+if signal.exists(): raise SystemExit(0)
+deadline = time.monotonic() + 8
+while not signal.exists() and time.monotonic() < deadline: time.sleep(.02)
+raise SystemExit(19)
+"""
+        try:
+            with patch.object(manager.ProcessJob, "start", launch):
+                return self.run_child(code, gateway)
+        finally:
+            signal.touch()
+            for child in children:
+                child.wait(timeout=6)
+
+    def test_owned_exit_during_identity_probe_is_recoverable(self):
+        self.assertEqual(self.run_exit_during_probe(), 0)
+        self.assertEqual(len(self.state["starts"]), 2)
+        self.assertEqual(self.state["phase"], "stopped")
+        self.assertEqual(self.state["jobActiveProcesses"], 0)
+
+    def test_identity_error_with_live_child_is_preserved(self):
+        self.state["exitCode"] = 0
+        with self.assertRaisesRegex(RuntimeError, "creation time"):
+            self.run_exit_during_probe(release=False)
+        self.assertEqual(self.state["phase"], "attention_required")
+        self.assertIsNone(self.state["exitCode"])
+        self.assertEqual(len(self.state["starts"]), 1)
+
+    def test_access_error_during_exit_is_not_a_crash_signal(self):
+        with self.assertRaisesRegex(RuntimeError, "creation time"):
+            self.run_exit_during_probe(error=psutil.AccessDenied(os.getpid()))
+        self.assertEqual(self.state["phase"], "attention_required")
+        self.assertEqual(len(self.state["starts"]), 1)
+
+    def test_disappearing_unrelated_pid_does_not_authorize_retry(self):
+        with self.assertRaisesRegex(RuntimeError, "creation time"):
+            self.run_exit_during_probe(error=psutil.NoSuchProcess(os.getpid()))
+        self.assertEqual(self.state["phase"], "attention_required")
+        self.assertEqual(len(self.state["starts"]), 1)
+
+    def test_malformed_identity_during_exit_still_blocks(self):
+        with self.assertRaisesRegex(RuntimeError, "malformed"):
+            self.run_exit_during_probe(error="gateway PID or lock metadata is malformed")
+        self.assertEqual(self.state["phase"], "attention_required")
+        self.assertEqual(len(self.state["starts"]), 1)
+
+    def test_exit_before_start_time_read_is_recoverable(self):
+        self.assertEqual(self.run_exit_during_probe(error="gateway creation time is unavailable"), 0)
+        self.assertEqual(len(self.state["starts"]), 2)
+
+    def test_new_owner_during_retry_prevents_second_launch(self):
+        with self.assertRaisesRegex(RuntimeError, "existing gateway"):
+            self.run_exit_during_probe(new_owner=True)
+        self.assertEqual(len(self.state["starts"]), 1)
+        self.assertEqual(self.state["phase"], "attention_required")
+
     def test_incomplete_previous_run_is_preserved(self):
         self.state.update(phase="starting", runId="previous-owner")
         before = dict(self.state)

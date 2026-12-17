@@ -202,6 +202,12 @@ driver's rollback orchestration is not automatic rollback integrated into Tray.
   (180 seconds, or the remainder of an ongoing stop). Even a descendant missed
   between process-tree polls blocks success and replacement until it exits.
   A Job accounting failure also blocks success and replacement.
+- A known worker can exit between the lock probe and the process creation-time
+  lookup. For a missing-process result, the supervisor waits up to one second
+  for the original launcher handle and checks that the worker PID is absent.
+  The usual descendant, Job, lock and exit-code checks still apply. The
+  supervisor checks ownership again after the retry delay. A new launch
+  clears the prior exit code so an interrupted probe cannot report stale success.
 - A gateway outside the observed child tree, ambiguous ownership or surviving
   descendants causes `attention_required`. That state blocks another run. The
   last record includes observed surviving identities and `jobActiveProcesses`

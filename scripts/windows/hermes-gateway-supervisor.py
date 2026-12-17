@@ -622,6 +622,26 @@ def supervise(home, state, gateway, command, env):
     def identity():
         return gateway.get_running_pid_identity_strict(home / "gateway.pid")
 
+    def exited_during_probe(child, exc):
+        # The official probe checks the lock, then reads the exact process time.
+        # Only a previously observed worker can disappear between those reads.
+        record = state.get("gateway")
+        if not record or (record["pid"], record["startTime"]) not in known:
+            return False
+        missing = exc.__cause__
+        if isinstance(missing, psutil.NoSuchProcess):
+            if missing.pid != record["pid"]:
+                return False
+        elif missing is not None or str(exc) not in {
+            "gateway identity is not live", "gateway creation time is unavailable"
+        }:
+            return False
+        try:
+            child.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            return False
+        return not psutil.pid_exists(record["pid"])
+
     if state["phase"] not in TERMINAL:
         raise RuntimeError("Previous supervisor did not finish; preserve it for inspection")
     if identity() is not None:
@@ -640,7 +660,7 @@ def supervise(home, state, gateway, command, env):
                 return 1
             state["starts"].append(time.time())
             # Persist intent before spawn: a manager crash must never authorize a second owner.
-            save("starting", child=None, gateway=None, stopMarkerSent=False, error=None,
+            save("starting", child=None, gateway=None, stopMarkerSent=False, error=None, exitCode=None,
                  survivingChildren=[], jobActiveProcesses=None)
             with (home / "supervised-gateway.log").open("a", encoding="utf-8") as log:
                 child = job.start(command, cwd=home, env=env, stdin=subprocess.DEVNULL,
@@ -667,7 +687,13 @@ def supervise(home, state, gateway, command, env):
                             known[(descendant.pid, descendant.create_time())] = descendant
                         except psutil.NoSuchProcess:
                             pass
-                    current = identity()
+                    try:
+                        current = identity()
+                    except RuntimeError as exc:
+                        if not exited_during_probe(child, exc):
+                            raise
+                        # Continue through the normal Job, lock and exit-code checks.
+                        break
                     if current:
                         if current not in known or not known[current].is_running():
                             raise RuntimeError("Gateway identity is outside the owned child tree")
@@ -721,6 +747,8 @@ def supervise(home, state, gateway, command, env):
                     save("stopped")
                     return 0
                 time.sleep(0.1)
+            if identity() is not None:
+                raise RuntimeError("An existing gateway claimed this profile during retry")
     except Exception as exc:
         save("attention_required", error=str(exc), survivingChildren=live_children())
         raise
