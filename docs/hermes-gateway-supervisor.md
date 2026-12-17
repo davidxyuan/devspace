@@ -14,6 +14,11 @@ a separate GPT dependency environment through the official PM while retaining al
 frozen Agent dependency versions. GPT uses the explicit Agent source; the unrelated
 `hermes-agent==0.0.0` index package is never requested.
 
+The disposable Agent version, help and gateway help probes each have a 90-second
+deadline inside the Python worker. A stall after the timer starts leaves a
+traceback in the probe log and fails preparation. This timer does not cover
+interpreter startup or dependency installation. Live services are unaffected.
+
 Preparation resolves GPT additions once, saves every resulting version in
 `pair-requirements.txt`, then rebuilds in a new environment and rejects any missing,
 additional or changed package or a changed Python version. The rebuilt interpreter

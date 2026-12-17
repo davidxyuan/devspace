@@ -189,6 +189,22 @@ print(pathlib.Path(a.out) / ('Scripts/python.exe' if os.name == 'nt' else 'bin/p
         self.assertEqual(report["smoke"], [])
         self.assertFalse(report["activationEligible"])
 
+    def test_stalled_cli_worker_fails_preparation_and_leaves_diagnostics(self):
+        (self.source / "hermes_cli/main.py").write_text(
+            "import time\nprint('Hermes fixture', flush=True)\ntime.sleep(15)\n")
+        self.git("add", "hermes_cli/main.py")
+        self.commit()
+        bounded = PREPARATION.cli_probe(0.5)
+        with mock.patch.object(PREPARATION, "cli_probe", return_value=bounded):
+            with self.assertRaisesRegex(RuntimeError, "version failed"):
+                PREPARATION.prepare(self.source, self.revision, self.out)
+        report = json.loads((self.out / "preparation.json").read_text())
+        self.assertEqual(report["state"], "failed")
+        self.assertFalse(report["activationEligible"])
+        self.assertEqual(report["commands"][-1]["step"], "version")
+        self.assertNotEqual(report["commands"][-1]["exitCode"], 0)
+        self.assertIn("Timeout", (self.out / "version.log").read_text(encoding="utf-8"))
+
     def test_smoke_failure_cannot_mark_prepared(self):
         (self.source / "hermes_cli/main.py").write_text("raise SystemExit(38)\n")
         self.git("add", "hermes_cli/main.py")
@@ -240,7 +256,7 @@ class PairTests(unittest.TestCase):
         self.resolved = {"python": "fixture", "packages": [{"name": "mcp", "version": "2.0.0"},
                                                           {"name": "new-extra", "version": "1.2.3"}]}
         self.rebuilt = json.loads(json.dumps(self.resolved))
-        self.mcp_passed = True
+        self.evidence = {"passed": True, "stage": "complete", "verifiedReads": 5}
         self.calls = []
         self.pair = {}
         self.supports_lock = False
@@ -270,7 +286,7 @@ class PairTests(unittest.TestCase):
         if label == "pair-source":
             return json.dumps({"agentRoot": str(self.base / "agent"), "server": str(self.gpt / "server.py")})
         if label == "pair-mcp":
-            Path(command[-1]).write_text(json.dumps({"passed": self.mcp_passed}))
+            Path(command[-1]).write_text(json.dumps(self.evidence))
             return ""
         self.fail(label)
 
@@ -310,7 +326,13 @@ class PairTests(unittest.TestCase):
         self.assertNotIn("pair-source", self.calls)
 
     def test_unsuccessful_mcp_receipt_cannot_mark_verified(self):
-        self.mcp_passed = False
+        self.evidence["passed"] = False
+        with self.assertRaisesRegex(ValueError, "MCP verification"):
+            self.prepare_pair()
+        self.assertNotEqual(self.pair["state"], "verified")
+
+    def test_legacy_one_read_receipt_cannot_mark_verified(self):
+        self.evidence = {"passed": True, "stage": "complete"}
         with self.assertRaisesRegex(ValueError, "MCP verification"):
             self.prepare_pair()
         self.assertNotEqual(self.pair["state"], "verified")

@@ -40,6 +40,14 @@ def package_pins(runtime):
     return pins
 
 
+def cli_probe(timeout_seconds=90):
+    # Arm the interpreter executing the disposable probe. Timing out only the
+    # Windows venv launcher can leave its Python worker running indefinitely.
+    return ("import faulthandler; "
+            f"faulthandler.dump_traceback_later({timeout_seconds!r}, exit=True); "
+            + BOOTSTRAP)
+
+
 def prepare_pair(root, gpt, python, destination, agent_runtime, run, pair):
     project = tomllib.loads((gpt / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     if project["name"] != "hermes-gpt" or not isinstance(project["dependencies"], list):
@@ -94,7 +102,9 @@ def prepare_pair(root, gpt, python, destination, agent_runtime, run, pair):
     smoke = destination / "pair-mcp.json"
     run("pair-mcp", [str(executable), "-I", "-B", "-X", "utf8", str(scripts / "stack-hermes-mcp-smoke.py"),
                      str(gpt / "server.py"), str(root), str(smoke)], destination)
-    if json.loads(smoke.read_text(encoding="utf-8")).get("passed") is not True:
+    evidence = json.loads(smoke.read_text(encoding="utf-8"))
+    if (evidence.get("passed") is not True or evidence.get("stage") != "complete"
+            or evidence.get("verifiedReads") != 5):
         raise ValueError("Paired MCP verification did not pass")
     pair.update(state="verified", mcpReport=smoke.name)
 
@@ -208,7 +218,7 @@ def prepare(source, revision, destination, patch=None, gpt_source=None, gpt_revi
         inventory = run("runtime", [str(python), "-I", "-B", "-X", "utf8", "-c", INVENTORY], root)
         report["runtime"] = json.loads(inventory)
         for label, args in (("version", ["--version"]), ("help", ["--help"]), ("gateway-help", ["gateway", "--help"])):
-            output = run(label, [str(python), "-I", "-B", "-X", "utf8", "-c", BOOTSTRAP, str(root), "hermes_cli.main", *args], root)
+            output = run(label, [str(python), "-I", "-B", "-X", "utf8", "-c", cli_probe(), str(root), "hermes_cli.main", *args], root)
             if not re.search(r"hermes|usage|options", output, re.IGNORECASE):
                 raise ValueError(f"{label} did not return recognizable CLI output")
             report["smoke"].append({"args": args, "exitCode": 0, "log": label + ".log"})
