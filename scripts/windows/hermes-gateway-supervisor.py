@@ -239,6 +239,14 @@ def plain_path(path):
     return path
 
 
+def require_standalone_home(home):
+    # Hermes GPT's normalize_hermes_data_root moves these layouts up one or
+    # two levels. A directory exchange cannot restore the shared job records.
+    if home.name.lower() == "hermes-agent" or home.parent.name.lower() == "profiles":
+        raise ValueError("Hermes stores job-supervisor outside this profile. "
+                         "Choose a standalone data directory before switching versions.")
+
+
 def profile_inventory(home):
     """Fingerprint all streams and security; never follow links into another profile."""
     class StreamData(ctypes.Structure):
@@ -426,6 +434,8 @@ def checked_configuration(record, folder):
 def profile_update(home, action, prepared, config=None):
     """Offline switch/rollback for new managed profiles; retain every prior directory."""
     plain_path(home)
+    if action in ("switch", "accept"):
+        require_standalone_home(home)
     control = plain_path(control_directory(home))
     owner = read(control / "profile.json")
     if owner.get("home") != str(home) or not re.fullmatch(r"[0-9a-f]{32}", owner.get("profileId", "")):
@@ -768,6 +778,8 @@ def main():
     path = home / ".devspace-gateway.json"
     if args.config and args.action != "switch":
         parser.error("--config is only valid for switch; recovery uses the recorded configuration")
+    if args.action in ("init", "pair-config"):
+        require_standalone_home(home)
     if args.action == "pair-config":
         if not args.prepared:
             parser.error("pair-config requires --prepared")

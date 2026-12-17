@@ -83,6 +83,57 @@ class ProfileTests(unittest.TestCase):
         self.call("switch", "--prepared", str(self.new))
         return manager.read(self.control / "update.json")
 
+    def test_shared_operator_records_are_rejected_before_profile_creation_or_pairing(self):
+        for relative in ("profiles/Alpha", "PrOfIlEs/Beta", "nested/Hermes-Agent"):
+            self.home = self.base / relative
+            self.home.parent.mkdir(parents=True, exist_ok=True)
+            with self.subTest(home=relative), patch.object(manager, "prepared_pair", return_value={}) as pair:
+                for action in ("pair-config", "init"):
+                    with self.assertRaisesRegex(ValueError, "job-supervisor"):
+                        self.call(action, "--prepared", str(self.new))
+                pair.assert_not_called()
+                self.assertFalse(self.home.exists())
+                self.assertFalse(manager.control_directory(self.home).exists())
+
+    def test_shared_job_root_blocks_switch_and_accept_but_keeps_legacy_rollback(self):
+        self.home = self.base / "hermes-agent"
+        control = manager.control_directory(self.home)
+        self.home.mkdir()
+        control.mkdir()
+        owner = {"home": str(self.home), "profileId": "a" * 32}
+        manager.write(control / "profile.json", owner)
+        state = {"schema": 2, **owner, "prepared": str(self.old), "phase": "stopped", "starts": []}
+        manager.write(self.home / ".devspace-gateway.json", state)
+        shared = self.base / "job-supervisor" / "task.json"
+        shared.parent.mkdir()
+        shared.write_bytes(b"original")
+        with self.assertRaisesRegex(ValueError, "job-supervisor"):
+            self.call("switch", "--prepared", str(self.new))
+        self.assertFalse((control / "update.json").exists())
+        # A trial started with an older manager must still be recoverable.
+        folder = control / ("b" * 32)
+        folder.mkdir()
+        manager.write(folder / "before.json", manager.profile_inventory(self.home))
+        self.home.rename(folder / "previous")
+        self.home.mkdir()
+        manager.write(self.home / ".devspace-gateway.json", dict(state, prepared=str(self.new)))
+        journal = dict(owner, id=folder.name, phase="trial", oldPrepared=str(self.old), prepared=str(self.new))
+        manager.write(control / "update.json", journal)
+        with self.assertRaisesRegex(ValueError, "job-supervisor"):
+            self.call("accept")
+        self.assertEqual(manager.read(control / "update.json"), journal)
+        self.call("rollback")
+        self.assertEqual(manager.read(self.home / ".devspace-gateway.json"), state)
+        self.assertEqual(shared.read_bytes(), b"original")
+
+    def test_standalone_home_below_a_named_profile_is_not_a_shared_root(self):
+        self.home = self.base / "profiles" / "group" / "isolated"
+        self.home.parent.mkdir(parents=True)
+        self.call("init", "--prepared", str(self.old))
+        self.call("switch", "--prepared", str(self.new))
+        self.call("rollback")
+        self.assertEqual(manager.read(self.home / ".devspace-gateway.json")["prepared"], str(self.old))
+
     def test_init_preserves_a_profile_created_while_claiming_ownership(self):
         self.home = self.base / "other-profile"
         control = manager.control_directory(self.home)

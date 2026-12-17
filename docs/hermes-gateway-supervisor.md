@@ -39,8 +39,16 @@ probe consumes these checked paths before calling Tray's launcher. This catches
 changes since preparation, not concurrent tampering or replacement of the receipt,
 and does not authorize installation or implement the complete update transaction.
 
-Use a **new** profile directory. `init` refuses every existing directory, including
-empty ones. Configure only that new profile's gateway adapters and credentials.
+Use a **new, standalone** profile directory such as `D:\HermesTests\trial`.
+`init` refuses every existing directory, including empty ones. Avoid a directory
+named `hermes-agent` or an immediate child of `profiles`. Hermes GPT stores
+`job-supervisor` in a shared parent for those layouts, beyond the directory
+saved and restored by the manager. The manager refuses to initialize, pair,
+switch or accept them. For a trial already started by an older manager, stop
+and rollback remain available. They leave shared records untouched. Verify
+those records separately before relying on recovery.
+
+Configure only that new profile's gateway adapters and credentials.
 The manager clears inherited credentials and fixes its home paths to this profile.
 It disables cross-profile multiplexing and lazy dependency installation.
 

@@ -16,7 +16,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 SCRIPT = Path(__file__).with_name("hermes-gateway-supervisor.py")
-names = {"prepared_source", "prepared_runtime", "prepared_pair", "plain_path", "main"}
+names = {"prepared_source", "prepared_runtime", "prepared_pair", "plain_path", "require_standalone_home", "main"}
 functions = [n for n in ast.parse(SCRIPT.read_text(encoding="utf-8")).body
              if isinstance(n, ast.FunctionDef) and n.name in names]
 namespace = dict(__file__=str(SCRIPT), __doc__="Fixture", argparse=argparse, hashlib=hashlib, importlib=importlib, json=json,
