@@ -18,7 +18,11 @@ Preparation resolves GPT additions once, saves every resulting version in
 `pair-requirements.txt`, then rebuilds in a new environment and rejects any missing,
 additional or changed package or a changed Python version. The rebuilt interpreter
 must pass source-import validation and real readonly stdio MCP status/file-read
-calls, including transport shutdown and disposable-profile cleanup. The receipt's
+calls, including transport shutdown and disposable-profile cleanup. Both stdio
+and loopback HTTP checks read the same two lines five times in one session.
+The verifier changes a local disposable file before each call and checks the
+returned lines. An error inside a successful MCP reply or stale contents fail
+the check. The report records the number of verified reads. The receipt's
 `pair` section and `pair-mcp.json` retain the evidence; failure keeps preparation
 failed and activation ineligible. GitHub candidate validation always exercises this
 pairing with the pinned GPT component before gateway lifecycle checks.
@@ -274,10 +278,15 @@ passed on 2026-10-28: preparation, 17 supervisor tests, real gateway crash recov
 official update handoff, and graceful stop with all 49 observed process identities
 exited. This does not validate version switching, interactive login/reboot, or production deployment.
 
-## Carrying the Windows fix across upstream updates
+## Carrying the Windows fixes across upstream updates
 
 `scripts/windows/patches/hermes-windows-control-pipe.patch` contains the tested
-control-pipe change and its two regression tests. The candidate workflow passes
+control-pipe change and its two regression tests. It also carries the changing-read
+fix for the 0.22 Agent sources. The consecutive-read counter includes a process-local
+hash of the returned text after redaction. This keeps loop detection for identical
+reads and leaves file version checks, write baselines and path restrictions intact.
+The patch is separate from the pinned 0.21.1 Agent, which already accounts for
+changed results. The candidate workflow passes
 it explicitly to `prepare-hermes-pm-candidate.py --patch`. Preparation applies it
 only inside the new source snapshot, before PM builds dependencies. The input
 checkout stays untouched. A conflict or an already applied patch stops the build;

@@ -118,3 +118,35 @@ index 00000000..7e549dcb
 +        assert json.loads(transport.write.call_args.args[0])["result"] == {"home": str(tmp_path)}
 +
 +    asyncio.run(scenario())
+diff --git a/tools/file_tools.py b/tools/file_tools.py
+index 237d97d..3bcae1a 100644
+--- a/tools/file_tools.py
++++ b/tools/file_tools.py
+@@ -533,7 +533,7 @@ def _dedup_stub_or_block(task_data: dict, dedup_key: tuple, path: str) -> str:
+ 
+ 
+ def _record_successful_read(task_data: dict, task_id: str, path: str, resolved_str: str,
+-                            offset: int, limit: int, dedup_key: tuple, *, partial: bool,
++                            offset: int, limit: int, dedup_key: tuple, *, partial: bool, content_hash: int,
+                             redacted: bool = False, end_line: int | None = None,
+                             total_lines=None, version_before=None, snapshot=None) -> int:
+     """Bookkeeping after a real (non-stub) read; returns the consecutive-read count.
+@@ -555,7 +555,9 @@ def _record_successful_read(task_data: dict, task_id: str, path: str, resolved_s
+         task_data["dedup_hits"].pop(dedup_key, None)
+         task_data["dedup_generation_reads"].add(dedup_key)
+         task_data["read_history"].add((path, offset, limit))
+-        count = _bump_consecutive(task_data, ("read", path, offset, limit))
++        # Count repeated results, not polls of a changing file. Keep the
++        # fingerprint session-local and derive it from the redacted output.
++        count = _bump_consecutive(task_data, ("read", path, offset, limit, content_hash))
+         try:
+             _mtime_now = os.path.getmtime(resolved_str)
+             task_data.setdefault("read_timestamps", {})[resolved_str] = _mtime_now
+@@ -734,6 +736,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT,
+                 end_line = min(end_line, total_lines)
+         count = _record_successful_read(task_data, task_id, path, resolved_str, offset, limit,
+                                         dedup_key, partial=(offset > 1) or bool(result_dict.get("truncated")),
++                                        content_hash=hash(result.content),
+                                         redacted=redacted or bool(result_dict.get("truncated_lines")),
+                                         end_line=end_line, total_lines=total_lines,
+                                         version_before=version_before,

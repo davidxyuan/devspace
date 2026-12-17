@@ -6,6 +6,7 @@ import importlib.metadata
 import json
 import os
 from pathlib import Path
+import secrets
 import sys
 import tempfile
 from urllib.parse import urlsplit
@@ -50,26 +51,47 @@ async def main():
         checkpoint('listing-tools')
         names = {tool.name for tool in (await session.list_tools()).tools}
         record['toolCount'] = len(names)
-        assert {'hermes_operator_status', 'hermes_read_file'} <= names
-        for name, arguments in (('hermes_operator_status', {}),
-                ('hermes_read_file', {'path': str(fixture), 'offset': 1, 'limit': 2})):
+        if not {'hermes_operator_status', 'hermes_read_file'} <= names:
+            raise RuntimeError('Required Hermes readonly tools are missing')
+
+        async def call(name, arguments):
             checkpoint('calling:' + name)
             result = await session.call_tool(name, arguments)
             protocol_result = result.model_dump(mode='json', by_alias=True)
             record['calls'].append({'tool': name, 'result': protocol_result})
-            assert not protocol_result.get('isError'), f'{name} MCP error'
-            content = '\n'.join(c.text for c in result.content if c.type == 'text')
-            if name == 'hermes_operator_status':
-                status = json.loads(content)
-                assert Path(status['hermes_agent_root']).resolve() == agent, status
-                assert Path(status['hermes_gpt_project_path']).resolve() == server.parent, status
-                assert Path(status['default_hermes_root']).resolve() == expected_home, status
-                assert Path(status['audit_log_path']).resolve() == expected_home / 'logs' / 'hermes_gpt_operator_audit.jsonl', status
-                assert not status.get('import_error'), status
-                assert status['success'] and status['level'] == 'read_only' and not status['owner_active'], status
-            else:
-                assert 'candidate-mcp-read-ok' in content and 'second-line' in content, content
-            checkpoint('verified:' + name)
+            if protocol_result.get('isError'):
+                raise RuntimeError(f'{name} MCP error')
+            payload = json.loads('\n'.join(c.text for c in result.content if c.type == 'text'))
+            if not isinstance(payload, dict) or payload.get('error'):
+                raise RuntimeError(f'{name} returned an application error')
+            return payload
+
+        status = await call('hermes_operator_status', {})
+        expected = {
+            'hermes_agent_root': agent,
+            'hermes_gpt_project_path': server.parent,
+            'default_hermes_root': expected_home,
+            'audit_log_path': expected_home / 'logs' / 'hermes_gpt_operator_audit.jsonl',
+        }
+        for key, value in expected.items():
+            if Path(status[key]).resolve() != value:
+                raise RuntimeError(f'Unexpected Hermes path: {key}')
+        if (status.get('import_error') or status['success'] is not True or
+                status['level'] != 'read_only' or status['owner_active'] is not False):
+            raise RuntimeError('Hermes did not confirm a healthy read-only session')
+        checkpoint('verified:hermes_operator_status')
+
+        # Legacy servers could block the fourth read despite a changed file.
+        # Keep one session, path, size and range. Only this local fixture changes.
+        record['verifiedReads'] = 0
+        for index in range(1, 6):
+            marker = f'candidate-mcp-read-ok-{index}-{secrets.token_hex(12)}'
+            fixture.write_text(f'{marker}\nsecond-line', encoding='utf-8')
+            reply = await call('hermes_read_file', {'path': str(fixture), 'offset': 1, 'limit': 2})
+            if reply.get('content', '').splitlines() != [f'1|{marker}', '2|second-line']:
+                raise RuntimeError(f'Hermes read {index} did not return the current file contents')
+            record['verifiedReads'] = index
+            checkpoint('verified:hermes_read_file')
 
     try:
         checkpoint("importing-mcp")
@@ -81,7 +103,6 @@ async def main():
         checkpoint("creating-profile")
         with tempfile.TemporaryDirectory(prefix="hermes-installed-mcp-") as temporary:
             fixture = Path(temporary) / "read-only-probe.txt"
-            fixture.write_text("candidate-mcp-read-ok\nsecond-line\n", encoding="utf-8")
             if args.url:
                 from mcp.client.streamable_http import streamable_http_client
                 record.update(scope='Readonly loopback HTTP MCP against an already running test server; not a deployed connector or ChatGPT web',
@@ -92,24 +113,22 @@ async def main():
                     async with streamable_http_client(args.url) as (read, write, *_):
                         async with ClientSession(read, write) as session:
                             await verify(session, fixture, args.home.resolve(strict=True))
-                record['passed'] = True
-                checkpoint('complete')
-                return
-            env = {k: v for k, v in os.environ.items() if k.upper() in
-                   ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP")}
-            env.update({k: temporary for k in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
-                                             "XDG_CONFIG_HOME", "XDG_DATA_HOME", "HERMES_HOME")})
-            env.update(HERMES_AGENT_ROOT=str(agent), HERMES_DISABLE_LAZY_INSTALLS="1", PYTHONUTF8="1")
-            params = StdioServerParameters(command=sys.executable, args=["-I", "-B", "-X", "utf8", "-c",
-                "import sys; sys.path.insert(0, sys.argv[1]); import server; server.main([])", str(server.parent)],
-                env=env, cwd=temporary)
-            async with asyncio.timeout(90):
-                with output.with_suffix(".stderr.log").open("w", encoding="utf-8") as errors:
-                    checkpoint("starting-server")
-                    async with stdio_client(params, errlog=errors) as (read, write):
-                        async with ClientSession(read, write) as session:
-                            await verify(session, fixture, Path(temporary).resolve())
-                        checkpoint("stopping-server")
+            else:
+                env = {k: v for k, v in os.environ.items() if k.upper() in
+                       ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP")}
+                env.update({k: temporary for k in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
+                                                 "XDG_CONFIG_HOME", "XDG_DATA_HOME", "HERMES_HOME")})
+                env.update(HERMES_AGENT_ROOT=str(agent), HERMES_DISABLE_LAZY_INSTALLS="1", PYTHONUTF8="1")
+                params = StdioServerParameters(command=sys.executable, args=["-I", "-B", "-X", "utf8", "-c",
+                    "import sys; sys.path.insert(0, sys.argv[1]); import server; server.main([])", str(server.parent)],
+                    env=env, cwd=temporary)
+                async with asyncio.timeout(90):
+                    with output.with_suffix(".stderr.log").open("w", encoding="utf-8") as errors:
+                        checkpoint("starting-server")
+                        async with stdio_client(params, errlog=errors) as (read, write):
+                            async with ClientSession(read, write) as session:
+                                await verify(session, fixture, Path(temporary).resolve())
+                            checkpoint("stopping-server")
             checkpoint("removing-profile")
         record["passed"] = True
         checkpoint("complete")
