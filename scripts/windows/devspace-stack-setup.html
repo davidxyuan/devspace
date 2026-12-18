@@ -80,13 +80,24 @@ function fill(status){
   f.ngrokAuthToken.required=!Boolean(d.ngrokAuthTokenConfigured);
   f.ngrokAuthToken.placeholder=d.ngrokAuthTokenConfigured?"Blank = keep current stored token":"Required until this PC has a stored token";
   toggleCloud();const state=status.state;$("#state-label").textContent=state;$("#state-dot").className=`dot ${state==="Existing"?"green":state==="Fresh"?"yellow":"red"}`;
-  $("#version").textContent=`Package ${status.packageVersion}`;$("#tray-state").textContent=`Tray ${status.tray?.running?"Running":status.tray?.installed?"Installed":"Not installed"}`;
+  $("#version").textContent=`Package ${status.packageVersion}`;
+  $("#tray-state").textContent=status.tray?.running?"Tray heartbeat active":
+    status.tray?.checking?"Checking Tray heartbeat":status.tray?.installed?"Tray installed · heartbeat unconfirmed":"Tray not installed";
   const root=$("#summary");root.replaceChildren();addDl(root,"Install directory",status.installDir);addDl(root,"Package runtime",status.packageCliReady?"Ready":"dist/cli.js missing");addDl(root,"ngrok credential",d.ngrokAuthTokenConfigured?"Stored for this Windows user":"Not stored — token required");addDl(root,"Legacy poller",status.legacyPollerQuiesced?"Quiesced":"Not quiesced / not detected");if(status.tray?.dashboard)addDl(root,"Operational Dashboard",status.tray.dashboard);
   attachManagementStatus(status);
 }
 async function refresh(){
   if(statusLoading)return;statusLoading=true;
-  try{fill(await api("/api/status"))}catch(e){$("#state-label").textContent=`Reconnecting: ${e.message}`}finally{statusLoading=false}
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),8000);
+  try{fill(await api("/api/status",{signal:controller.signal}))}
+  catch(e){
+    detected=null;
+    $("#state-label").textContent=`Reconnecting: ${e.message}`;
+    $("#state-dot").className="dot yellow";
+    $("#tray-state").textContent="Tray status unavailable";
+    $("#summary").replaceChildren();
+  }finally{clearTimeout(timer);statusLoading=false}
 }
 function readForm(){
   const f=$("#setup-form").elements, result={configurationFingerprint:formFingerprint};

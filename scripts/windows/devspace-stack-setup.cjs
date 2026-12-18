@@ -96,6 +96,40 @@ function originOf(value) {
   catch { return ""; }
 }
 
+// The Setup page polls every five seconds. A single recently written file can
+// outlive its writer. This observation is never authority to stop or update it.
+let lastTrayBeat;
+function observeTray(installed, watchdog) {
+  const beat = readJson(path.join(installDir, "watchdog-tray-heartbeat.json"));
+  const port = watchdog?.controlCenter?.dashboardPort ?? 8777;
+  const now = Date.now();
+  const iso = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,7})?(?:Z|[+-]\d\d:\d\d)$/;
+  const unavailable = () => {
+    lastTrayBeat = null;
+    return { installed, checking: false, running: false, dashboard: "" };
+  };
+  if (!installed || !watchdog || Array.isArray(watchdog) || typeof watchdog !== "object" ||
+      !["number", "string"].includes(typeof port) || !/^[1-9]\d{0,4}$/.test(port) || Number(port) > 65535 ||
+      beat?.role !== "tray-ui" ||
+      !Number.isInteger(beat.pid) || beat.pid <= 0 || beat.pid > 0x7fffffff ||
+      !Number.isSafeInteger(beat.sessionId) || beat.sessionId < 0 ||
+      typeof beat.timestamp !== "string" || !iso.test(beat.timestamp) ||
+      typeof beat.processStartUtc !== "string" || !iso.test(beat.processStartUtc)) return unavailable();
+  const dashboard = "http://127.0.0.1:" + port + "/";
+  const timestamp = Date.parse(beat.timestamp);
+  const start = Date.parse(beat.processStartUtc);
+  if (beat.dashboard !== dashboard || !(start <= timestamp && timestamp <= now && now - timestamp < 15000)) return unavailable();
+  // Signal 0 only checks existence. PID reuse also requires a new observation
+  // when the reported start time or Windows session changes.
+  try { process.kill(beat.pid, 0); } catch { return unavailable(); }
+  const identity = JSON.stringify([beat.pid, beat.processStartUtc, beat.sessionId, dashboard]);
+  const prior = lastTrayBeat;
+  const running = prior?.identity === identity && now - prior.observedAt < 15000 &&
+    (timestamp > prior.timestamp || (timestamp === prior.timestamp && prior.running));
+  lastTrayBeat = { identity, timestamp, observedAt: now, running };
+  return { installed, checking: !running, running, dashboard: running ? dashboard : "" };
+}
+
 function detectInstallState() {
   const jsoncPath = path.join(installDir, "config.jsonc");
   const usesJsonc = fs.existsSync(jsoncPath);
@@ -110,8 +144,6 @@ function detectInstallState() {
   const parsedWatchdog = readJson(watchdogPath);
   const watchdog = parsedWatchdog || {};
   const auth = readJson(authPath);
-  const trayHeartbeat = readJson(path.join(installDir, "watchdog-tray-heartbeat.json"));
-  const trayFresh = Boolean(trayHeartbeat && Date.now() - Date.parse(trayHeartbeat.timestamp) < 15000);
   const trayInstalled = [
     "devspace-watchdog-bootstrap.ps1",
     "devspace-watchdog-tray.ps1",
@@ -140,11 +172,7 @@ function detectInstallState() {
       devspace: Boolean(watchdog.cliPath && fs.existsSync(watchdog.cliPath)),
       hermes: Boolean(watchdog.hermesServer && fs.existsSync(watchdog.hermesServer) && watchdog.hermesPython && fs.existsSync(watchdog.hermesPython)),
     },
-    tray: {
-      installed: trayInstalled,
-      running: trayFresh,
-      dashboard: trayFresh ? (trayHeartbeat.dashboard || "http://127.0.0.1:8777/") : "",
-    },
+    tray: observeTray(trayInstalled, parsedWatchdog),
     legacyPollerQuiesced: fs.existsSync(path.join(installDir, "legacy-watchdog-poller.disabled")),
     defaults: {
       machineName: watchdog.machineSlug || os.hostname(),

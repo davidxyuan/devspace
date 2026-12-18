@@ -6,6 +6,15 @@
 > installers keep the Scheduled Task unless `-InstallWatchdogTray` is supplied,
 > and the Tray installer disables the old task only after readiness is proven.
 
+Stack Setup shows **Checking Tray heartbeat** until two recent timestamps
+advance for the same reported PID, start time and Windows session. A live PID
+alone is insufficient. The local dashboard address must match the configured
+loopback port. A stale, future or invalid heartbeat hides the address. If Setup
+loses contact with its server, the page clears the last observation.
+**Tray heartbeat active** describes the writer only. Verify the executable,
+command line, start time, dashboard response and services separately before
+release or recovery. The Setup indicator never authorizes a process change.
+
 DevSpace includes Windows scripts that can deploy a hidden Scheduled Task
 watchdog. The watchdog checks every minute that:
 

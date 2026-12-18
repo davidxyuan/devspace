@@ -42,12 +42,13 @@ async function main() {
   const script = path.join(__dirname, "devspace-stack-setup.cjs");
   const setupSource = fs.readFileSync(script, "utf8");
   assert.doesNotMatch(setupSource, /devspace-watchdog-tray-launcher\.exe/);
-  for (const requiredTrayFile of [
+  const trayFiles = [
     "devspace-watchdog-bootstrap.ps1",
     "devspace-watchdog-tray.ps1",
     "devspace-watchdog-tray-ui.ps1",
     "run-devspace-watchdog-tray-hidden.vbs",
-  ]) assert.match(setupSource, new RegExp(requiredTrayFile.replaceAll(".", "\\.")));
+  ];
+  for (const requiredTrayFile of trayFiles) assert.match(setupSource, new RegExp(requiredTrayFile.replaceAll(".", "\\.")));
   assert.doesNotMatch(setupSource, /-ExecutionPolicy["', ]+Bypass/);
 
   const invalidTarget = fs.mkdtempSync(path.join(os.tmpdir(), "devspace-setup-args-"));
@@ -134,6 +135,54 @@ async function main() {
     assert.equal(blankCredentialApply.status, 400);
     assert.match(blankCredentialApply.body, /ngrok Auth Token is required/);
     const getStatus = async () => JSON.parse((await request(baseUrl + "api/status")).body);
+    // Use an exited Windows process as well as this live test runner. No Tray is started.
+    const heartbeat = path.join(isolated, "watchdog-tray-heartbeat.json");
+    const exited = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
+    assert.equal(exited.status, 0);
+    assert.ok(exited.pid > 0);
+    const now = Date.now();
+    const beat = {
+      role: "tray-ui", pid: process.pid, sessionId: 1, processStartUtc: new Date(now - 30000).toISOString(),
+      timestamp: new Date(now - 4000).toISOString(), dashboard: "http://127.0.0.1:8777/",
+    };
+    const observe = async (fields = {}) => {
+      fs.writeFileSync(heartbeat, "\uFEFF" + JSON.stringify({ ...beat, ...fields }));
+      return (await getStatus()).tray;
+    };
+    for (const file of trayFiles) fs.writeFileSync(path.join(isolated, file), "");
+    assert.equal((await observe({ pid: exited.pid })).running, false, "fresh file survived an exited process");
+    for (const bad of [
+      { timestamp: new Date(now + 60000).toISOString() }, { timestamp: new Date(now - 20000).toISOString() },
+      { timestamp: "bad" }, { role: "host" }, { sessionId: -1 }, { pid: 0 }, { pid: -1 }, { pid: "12" },
+      { processStartUtc: "" }, { processStartUtc: new Date(now).toISOString() },
+      { dashboard: "https://example.invalid/" }, { dashboard: "http://127.0.0.1:8888/" },
+    ]) {
+      const result = await observe(bad);
+      assert.equal(result.running, false);
+      assert.equal(result.checking, false);
+      assert.equal(result.dashboard, "");
+    }
+    const tick = { timestamp: new Date(now - 1000).toISOString() };
+    assert.equal((await observe()).checking, true);
+    assert.equal((await observe()).running, false, "one live PID and an unchanged file are insufficient");
+    assert.equal((await observe(tick)).running, true);
+    assert.equal((await getStatus()).tray.dashboard, beat.dashboard);
+    assert.equal((await observe()).checking, true, "clock moved backwards");
+    assert.equal((await observe({ ...tick, sessionId: 2 })).checking, true);
+    const restarted = { sessionId: 2, processStartUtc: new Date(now - 28000).toISOString(), timestamp: new Date(now).toISOString() };
+    assert.equal((await observe(restarted)).checking, true);
+    fs.unlinkSync(heartbeat);
+    assert.equal((await getStatus()).tray.running, false);
+    const originalWatchdog = fs.readFileSync(watchdogConfig);
+    fs.writeFileSync(watchdogConfig, JSON.stringify({ controlCenter: { dashboardPort: 8888 } }));
+    assert.equal((await observe()).checking, false);
+    const custom = { dashboard: "http://127.0.0.1:8888/" };
+    assert.equal((await observe(custom)).checking, true);
+    assert.equal((await observe({ ...custom, ...tick })).dashboard, custom.dashboard);
+    for (const file of trayFiles) fs.unlinkSync(path.join(isolated, file));
+    assert.equal((await observe({ ...custom, ...tick })).running, false);
+    fs.unlinkSync(heartbeat);
+    fs.writeFileSync(watchdogConfig, originalWatchdog);
     const jsonc = path.join(isolated, "config.jsonc");
     const active = '{ // keep this comment\n "configVersion":1, "workspaces":{"allowedRoots":["C:/專案"]}, }';
     fs.writeFileSync(jsonc, active);
@@ -170,7 +219,7 @@ async function main() {
     assert.equal(staleInstaller.status, 400);
     assert.match(staleInstaller.body, /management package changed/, "An older tab cannot change an installation updated after the tab opened");
 
-    console.log("PASS: Stack Setup exposes npm/CLI entry points, supports User Mode/Tray-only, is loopback-readable, and rejects unauthorized mutations.");
+    console.log("PASS: Stack Setup CLI, advancing Tray heartbeat, loopback dashboard, User Mode/Tray-only and unauthorized mutation checks.");
   } finally {
     child.kill();
     await new Promise(resolve => child.once("exit", resolve));

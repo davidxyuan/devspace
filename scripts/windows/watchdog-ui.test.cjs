@@ -21,7 +21,7 @@ function harness(name) {
     if(!nodes.has(selector))nodes.set(selector,new Node());
     return nodes.get(selector);
   };
-  const sandbox={ console, URL, Date, Math, encodeURIComponent,
+  const sandbox={ console, URL, Date, Math, encodeURIComponent, AbortController,
     document:{querySelector:query,getElementById:id=>query('#'+id),querySelectorAll:()=>[],createElement:tag=>new Node(tag)},
     setTimeout:fn=>{timers.push(fn);return timers.length;},clearTimeout(){},
     sessionStorage:{getItem:key=>saved.get(key),setItem:(key,value)=>saved.set(key,value),removeItem:key=>saved.delete(key)},
@@ -213,6 +213,24 @@ async function exercise(name) {
   assert.equal(form.elements.machineName.value,"my unsaved station","refresh preserves form edits");
   assert.equal(form.elements.ngrokAuthToken.value,"unsaved secret","refresh does not clear pending secret");
   assert.equal(h.run("readForm().configurationFingerprint"),"original","dirty form keeps original conflict fingerprint");
+  const tray={installed:true,checking:true,running:false,dashboard:""};
+  h.sandbox.response=()=>({...h.sandbox.next,tray});
+  await h.run("refresh()");
+  assert.equal(h.query("#tray-state").textContent,"Checking Tray heartbeat");
+  Object.assign(tray,{checking:false,running:true,dashboard:"http://127.0.0.1:8777/"});
+  await h.run("refresh()");
+  assert.equal(h.query("#tray-state").textContent,"Tray heartbeat active");
+  assert.ok(h.query("#summary").children.some(node=>node.textContent===tray.dashboard));
+  h.sandbox.response=()=>{throw Error("connection lost")};
+  await h.run("refresh()");
+  assert.equal(h.query("#tray-state").textContent,"Tray status unavailable");
+  assert.equal(h.query("#summary").children.length,0);
+  assert.equal(h.run("detected"),null);
+  h.sandbox.response=()=>h.sandbox.next;
+  await h.run("refresh()");
+  assert.equal(form.elements.machineName.value,"my unsaved station");
+  assert.equal(form.elements.ngrokAuthToken.value,"unsaved secret");
+  assert.equal(h.run("readForm().configurationFingerprint"),"original");
   form.elements.ngrokAuthToken.value="";
   assert.equal(h.run("readForm().ngrokAuthToken"),"","blank secret keeps current token");
   assert.equal(h.run("readForm().fullAccess"),true,"refresh preserves existing full access setting");
