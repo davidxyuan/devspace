@@ -151,6 +151,27 @@ async function exercise(name) {
   assert.equal(run("management.jobId"),"j2","late status cannot replace the job being tracked");
 }
 (async()=>{
+  const recovery=harness("devspace-control-center.html");
+  const valid={id:"20261217-100000-1234abcd",changeType:"configuration",timestamp:"2026-12-17T02:00:00Z",before:{port:10},after:{port:11}};
+  recovery.sandbox.response=()=>[{id:null,before:null,after:null},{...valid,id:"runtime-other"},{...valid,after:null},valid];
+  await recovery.run("refreshBackups()");
+  const cards=recovery.query("#backup-list").children;
+  assert.equal(cards.length,1,"only valid configuration entries have rollback cards");
+  assert.equal(cards[0].children.at(-1).textContent,"Rollback");
+  recovery.sandbox.response=()=>[{id:null,before:null,after:null}];
+  await recovery.run("refreshBackups()");
+  assert.equal(recovery.query("#backup-list").children[0].tagName,"p","no action for unrelated snapshots");
+  let finishOld;
+  const pending=new Promise(resolve=>{finishOld=resolve;});
+  recovery.sandbox.response=()=>pending;
+  const stale=recovery.run("refreshBackups()");
+  await new Promise(resolve=>setImmediate(resolve));
+  recovery.sandbox.response=()=>[];
+  await recovery.run("refreshBackups()");
+  finishOld([valid]);
+  await stale;
+  assert.equal(recovery.query("#backup-list").children.length,1,"late responses cannot append stale rollback cards");
+  assert.equal(recovery.query("#backup-list").children[0].tagName,"p","newest backup list wins");
   await exercise("devspace-stack-setup.html");
   await exercise("devspace-control-center.html");
   const control = harness("devspace-control-center.html");

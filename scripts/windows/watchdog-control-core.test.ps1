@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$JsoncCliPath, [string]$NodePath)
+param([string]$JsoncCliPath, [string]$NodePath, [string]$LegacyCliPath)
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "watchdog-control-core.ps1")
@@ -526,9 +526,28 @@ try {
     Assert-Equal "configuration applied" (Get-WatchdogEditableConfig (Read-WatchdogJson $configPath)).devspaceDisplayName "Changed Display"
     Assert-True "backup listed" (@(Get-WatchdogConfigurationBackups $tempRoot).Count -ge 1)
     $manifestPath = Join-Path (Join-Path (Get-WatchdogBackupRoot $tempRoot) $applied.backup.id) "manifest.json"
+    $otherBackup = Join-Path (Get-WatchdogBackupRoot $tempRoot) 'runtime-update-test'
+    [void][IO.Directory]::CreateDirectory($otherBackup)
+    Write-WatchdogAtomicJson (Join-Path $otherBackup 'manifest.json') @{timestamp='2026-09-10';files=@()}
+    $listed = @(Get-WatchdogConfigurationBackups $tempRoot)
+    Assert-Equal "only configuration snapshots are listed" $listed.Count 1
+    Assert-Equal "the listed id is the configuration snapshot" $listed[0].id $applied.backup.id
+    $wrong = Read-WatchdogJson $manifestPath
+    $wrong.id = '20260101-000000-01234567'
+    Write-WatchdogAtomicJson $manifestPath $wrong 20
+    Assert-Equal "misfiled backup has no rollback action" @(Get-WatchdogConfigurationBackups $tempRoot).Count 0
+    Assert-Throws "rollback checks the selected directory" { Restore-WatchdogConfigurationBackup $configPath $applied.backup.id } 'identifier'
+    $wrong.id = $applied.backup.id
+    $wrong.before = $null
+    Write-WatchdogAtomicJson $manifestPath $wrong 20
+    Assert-Equal "unknown prior state has no rollback action" @(Get-WatchdogConfigurationBackups $tempRoot).Count 0
+    Assert-Throws "restore requires a known prior state" { Restore-WatchdogConfigurationBackup $configPath $applied.backup.id } 'change details'
+    Assert-Equal "rejected restore makes no safety copy" @(Get-ChildItem (Get-WatchdogBackupRoot $tempRoot) -Directory).Count 2
+    Write-WatchdogAtomicJson $manifestPath $applied.backup 20
     $partial = Read-WatchdogJson $manifestPath
     $partial.files = @($partial.files | Where-Object { $_.key -ne 'watchdogConfig' })
     Write-WatchdogAtomicJson $manifestPath $partial 20
+    Assert-Equal "incomplete backup has no rollback action" @(Get-WatchdogConfigurationBackups $tempRoot).Count 0
     $activeWatchdogHash = Get-WatchdogFileSha256 $configPath
     $activeDevspaceHash = Get-WatchdogFileSha256 $devspaceConfigPath
     Assert-Throws "partial manifest cannot report successful restore" { Restore-WatchdogConfigurationBackup $configPath $applied.backup.id } 'exactly one watchdog configuration'
@@ -554,11 +573,38 @@ try {
     $jsoncBackup = New-WatchdogConfigurationBackup $configPath $config (Copy-Editable $config) 'test'
     Assert-Equal "active JSONC backed up" @($jsoncBackup.files | Where-Object name -eq 'config.jsonc').Count 1
     Assert-Throws "legacy snapshot cannot restore across a runtime format change" { Restore-WatchdogConfigurationBackup $configPath $applied.backup.id } 'format'
+    Assert-Equal "incompatible snapshots stay off the restore list" @(Get-WatchdogConfigurationBackups $tempRoot | Where-Object id -eq $applied.backup.id).Count 0
     Assert-Equal "incompatible restore leaves active settings intact" (Get-WatchdogFileSha256 $jsoncPath) $jsoncHash
     Assert-Throws "missing JSONC editor cannot apply a new route" { Set-WatchdogConfiguration $configPath $domainInput } 'missing'
     Assert-Equal "failed route edit leaves watchdog unchanged" (Get-WatchdogFileSha256 $configPath) $watchdogBeforeHash
+    if ($LegacyCliPath) {
+        if (-not $NodePath) { $NodePath = (Get-Command node.exe).Source }
+        $legacyConfig = Read-WatchdogJson $configPath
+        $legacyConfig.nodePath = $NodePath
+        $legacyConfig.cliPath = (Resolve-Path -LiteralPath $LegacyCliPath).Path
+        Assert-Throws "legacy editor cannot silently edit JSONC" { Get-WatchdogUpdatedJsoncBytes $legacyConfig $tempRoot 'https://trial.example.test' } 'could not edit'
+        Assert-Equal "legacy editor leaves active settings unchanged" (Get-WatchdogFileSha256 $jsoncPath) $jsoncHash
+        Assert-Equal "legacy editor writes only to staging" (Get-WatchdogFileSha256 $devspaceConfigPath) $devspaceBeforeHash
+        Assert-Equal "legacy editor staging removed" @(Get-ChildItem -LiteralPath $tempRoot -Directory -Filter '.config-edit-*').Count 0
+    }
     if ($JsoncCliPath) {
         if (-not $NodePath) { $NodePath = (Get-Command node.exe).Source }
+        $slowEditor = Join-Path $tempRoot 'slow-editor.cjs'
+        [IO.File]::WriteAllText($slowEditor, @'
+const fs = require('node:fs');
+const copy = require('node:path').join(process.env.DEVSPACE_CONFIG_DIR, 'config.jsonc');
+fs.writeFileSync(__filename + '.started', String(process.pid));
+setTimeout(() => {
+  fs.mkdirSync(process.env.DEVSPACE_CONFIG_DIR, {recursive:true});
+  fs.writeFileSync(copy, 'late write');
+}, 3500);
+'@)
+        $slowConfig = @{nodePath=$NodePath;cliPath=$slowEditor}
+        Assert-Throws "editor timeout" { Get-WatchdogUpdatedJsoncBytes $slowConfig $tempRoot 'https://trial.example.test' 2000 } 'did not finish'
+        Assert-True "test editor started" ([IO.File]::Exists("$slowEditor.started"))
+        Start-Sleep -Milliseconds 3800
+        Assert-Equal "timed out editor cannot recreate staging" @(Get-ChildItem -LiteralPath $tempRoot -Directory -Filter '.config-edit-*').Count 0
+        Assert-Equal "editor timeout leaves active settings unchanged" (Get-WatchdogFileSha256 $jsoncPath) $jsoncHash
         $jsoncConfig = Read-WatchdogJson $configPath
         $jsoncConfig.nodePath = $NodePath
         $jsoncConfig.cliPath = (Resolve-Path -LiteralPath $JsoncCliPath).Path

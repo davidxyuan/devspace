@@ -779,15 +779,36 @@ function New-WatchdogConfigurationBackup([string]$ConfigPath, $CurrentConfig, $A
     return $manifest
 }
 
+function Assert-WatchdogConfigurationSnapshot($Manifest, [string]$BackupId, [bool]$UsesJsonc) {
+    $id = Get-WatchdogProperty $Manifest 'id'
+    if ($id -isnot [string] -or $id -cne $BackupId) { throw 'Configuration backup identifier does not match its directory.' }
+    if (-not (Get-WatchdogProperty $Manifest 'changeType') -or -not (Get-WatchdogProperty $Manifest 'timestamp') -or
+        $null -eq (Get-WatchdogProperty $Manifest 'before') -or $null -eq (Get-WatchdogProperty $Manifest 'after')) {
+        throw 'Configuration backup change details are incomplete.'
+    }
+    $files = @(Get-WatchdogProperty $Manifest 'files' @())
+    if (@($files | Where-Object { $_.key -eq 'watchdogConfig' }).Count -ne 1) {
+        throw 'Backup must contain exactly one watchdog configuration.'
+    }
+    $jsoncCount = @($files | Where-Object { $_.key -eq 'devspaceJsonc' }).Count
+    if ($jsoncCount -ne [int]$UsesJsonc -or ($UsesJsonc -and @($files | Where-Object { $_.key -eq 'devspaceConfig' }).Count)) {
+        throw 'Backup does not match the active DevSpace configuration format.'
+    }
+}
+
 function Get-WatchdogConfigurationBackups([string]$StateDir) {
     $root = Get-WatchdogBackupRoot $StateDir
     if (-not [System.IO.Directory]::Exists($root)) { return @() }
+    $usesJsonc = [IO.File]::Exists((Join-Path $StateDir 'config.jsonc'))
     $items = @()
     foreach ($directory in Get-ChildItem -LiteralPath $root -Directory | Sort-Object Name -Descending) {
+        # Installers and runtime upgrades share this parent but have separate restore procedures.
+        if ($directory.Name -notmatch '^\d{8}-\d{6}-[a-f0-9]{8}$') { continue }
         $manifestPath = Join-Path $directory.FullName "manifest.json"
         if (-not [System.IO.File]::Exists($manifestPath)) { continue }
         try {
             $manifest = Read-WatchdogJson $manifestPath
+            Assert-WatchdogConfigurationSnapshot $manifest $directory.Name $usesJsonc
             $items += [pscustomobject]@{ id=$manifest.id; timestamp=$manifest.timestamp; changeType=$manifest.changeType; before=$manifest.before; after=$manifest.after }
         } catch { }
     }
@@ -832,7 +853,7 @@ function Restore-WatchdogBackupPayload([string]$ConfigPath, [string]$StateDir, [
     foreach ($target in $deletes) { if ([System.IO.File]::Exists($target)) { [System.IO.File]::Delete($target) } }
 }
 
-function Get-WatchdogUpdatedJsoncBytes($Config, [string]$StateDir, [string]$Url) {
+function Get-WatchdogUpdatedJsoncBytes($Config, [string]$StateDir, [string]$Url, [int]$TimeoutMilliseconds = 30000) {
     if (-not [IO.File]::Exists($Config.nodePath) -or -not [IO.File]::Exists($Config.cliPath)) {
         throw 'The configured DevSpace editor is missing.'
     }
@@ -846,9 +867,9 @@ function Get-WatchdogUpdatedJsoncBytes($Config, [string]$StateDir, [string]$Url)
         $before = Get-WatchdogFileSha256 $copy
         # A legacy CLI writes config.json. Give it only a copy so it cannot modify user files.
         $environment = @{ DEVSPACE_CONFIG_DIR=$stage }
-        $code = Invoke-WatchdogNativeAndWait $Config.nodePath @($Config.cliPath,'config','set','publicBaseUrl',$Url) 15000 $environment
+        $code = Invoke-WatchdogNativeAndWait $Config.nodePath @($Config.cliPath,'config','set','publicBaseUrl',$Url) $TimeoutMilliseconds $environment -StagedEditor
         if ($code -ne 0 -or [IO.File]::Exists($legacy)) { throw 'DevSpace could not edit the active JSONC configuration.' }
-        $settings = Invoke-WatchdogNativeAndWait $Config.nodePath @($Config.cliPath,'config','get') 15000 $environment -ReadOutput | ConvertFrom-Json
+        $settings = Invoke-WatchdogNativeAndWait $Config.nodePath @($Config.cliPath,'config','get') $TimeoutMilliseconds $environment -ReadOutput -StagedEditor | ConvertFrom-Json
         if ([string]$settings.server.publicBaseUrl -cne $Url) { throw 'DevSpace did not confirm the requested public URL.' }
         if ((Get-WatchdogFileSha256 $path) -ne $before) { throw 'DevSpace settings changed during the edit. Refresh before applying.' }
         return ,([IO.File]::ReadAllBytes($copy))
@@ -917,11 +938,8 @@ function Restore-WatchdogConfigurationBackup([string]$ConfigPath, [string]$Backu
         throw "Backup was not found."
     }
     $manifest = Read-WatchdogJson (Join-Path $directory "manifest.json")
-    $jsoncCount = @($manifest.files | Where-Object { $_.key -eq 'devspaceJsonc' }).Count
     $usesJsonc = [IO.File]::Exists((Join-Path $stateDir 'config.jsonc'))
-    if ($jsoncCount -ne [int]$usesJsonc -or ($usesJsonc -and @($manifest.files | Where-Object { $_.key -eq 'devspaceConfig' }).Count)) {
-        throw 'Backup does not match the active DevSpace configuration format.'
-    }
+    Assert-WatchdogConfigurationSnapshot $manifest $BackupId $usesJsonc
     $safetyBackup = New-WatchdogConfigurationBackup $ConfigPath $current (Get-WatchdogEditableConfig $current) "rollback-before-$BackupId"
     $createdByRestore = @(
         $manifest.files |
@@ -1602,7 +1620,7 @@ function Get-WatchdogActiveConsoleSessionId {
     return [int]$value
 }
 
-function Invoke-WatchdogNativeAndWait([string]$FilePath, [string[]]$Arguments, [int]$TimeoutMilliseconds = 10000, [hashtable]$Environment = @{}, [switch]$ReadOutput) {
+function Invoke-WatchdogNativeAndWait([string]$FilePath, [string[]]$Arguments, [int]$TimeoutMilliseconds = 10000, [hashtable]$Environment = @{}, [switch]$ReadOutput, [switch]$StagedEditor) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $FilePath
     $psi.Arguments = (@($Arguments) | ForEach-Object { ConvertTo-WatchdogNativeArgument ([string]$_) }) -join " "
@@ -1619,7 +1637,15 @@ function Invoke-WatchdogNativeAndWait([string]$FilePath, [string[]]$Arguments, [
     if (-not $process) { throw "Failed to start $FilePath" }
     try {
         if ($ReadOutput) { $outputTask = $process.StandardOutput.ReadToEndAsync() }
-        if (-not $process.WaitForExit($TimeoutMilliseconds)) { throw "$FilePath did not finish within $TimeoutMilliseconds ms." }
+        if (-not $process.WaitForExit($TimeoutMilliseconds)) {
+            if ($StagedEditor) {
+                # Use the original child handle only. A late editor could recreate the copy after cleanup.
+                try { $process.Kill() }
+                catch { if (-not $process.HasExited) { throw } }
+                if (-not $process.WaitForExit(5000)) { throw 'The staged configuration editor has not exited.' }
+            }
+            throw "$FilePath did not finish within $TimeoutMilliseconds ms."
+        }
         if ($ReadOutput) {
             if ($process.ExitCode -ne 0 -or -not $outputTask.Wait($TimeoutMilliseconds)) { throw 'Unable to read the command output.' }
             return $outputTask.Result

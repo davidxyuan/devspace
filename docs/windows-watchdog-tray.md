@@ -431,6 +431,16 @@ Before any write, non-secret configuration is copied to:
 %USERPROFILE%\.devspace\configuration-backups\<timestamp>-<id>\
 ```
 
+Logs & Recovery lists configuration snapshots that match the active JSON or
+JSONC format and include the before and after settings. Installer and runtime
+backups remain on disk for their own recovery procedures. A listing does not
+verify the contents of each saved file.
+
+For JSONC route edits the configured CLI edits a temporary copy. Each command
+has 30 seconds to finish. On timeout only the editor process started for that
+copy is stopped before cleanup. A legacy CLI that creates config.json instead
+of updating the copy cannot apply a route change.
+
 The manifest records timestamp, change type, before/after editable settings,
 file names, and SHA-256 hashes. Rollback verifies the identifier, containment,
 allowlisted targets, file names, and hashes. It first backs up the current state,

@@ -781,16 +781,23 @@
       catch (error) { toast(error.message, true); }
     }
 
+    let backupRequest = 0;
     async function refreshBackups() {
+      const request = ++backupRequest;
       try {
-        const backups = await api("/api/backups"), list = $("#backup-list"); list.replaceChildren();
-        if (!backups.length) { list.append(el("p", "No configuration backups yet.", "muted")); return; }
+        const list = $("#backup-list"); list.replaceChildren();
+        // Older hosts also return installer manifests without configuration changes.
+        const entries = await api("/api/backups");
+        if (request !== backupRequest) return;
+        const backups = entries.filter(item => typeof item?.id === "string" && /^\d{8}-\d{6}-[a-f0-9]{8}$/i.test(item.id)
+          && item.changeType && item.timestamp && item.before && item.after);
+        if (!backups.length) { list.append(el("p", "No matching configuration backups found.", "muted")); return; }
         for (const backup of backups) {
           const card = el("article", null, "panel"); card.append(el("h3", backup.changeType), el("p", formatSystemTime(backup.timestamp), "muted"));
           const details = el("pre", `Before\n${JSON.stringify(backup.before, null, 2)}\n\nAfter\n${JSON.stringify(backup.after, null, 2)}`); card.append(details);
           const button = el("button", "Rollback", "danger"); button.addEventListener("click", () => rollback(backup.id)); card.append(button); list.append(card);
         }
-      } catch (error) { toast(error.message, true); }
+      } catch (error) { if (request === backupRequest) toast(error.message, true); }
     }
 
     document.querySelectorAll('[role="tab"]').forEach((tab) => tab.addEventListener("click", () => {
