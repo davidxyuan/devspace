@@ -65,6 +65,13 @@ Assert-Contains 'requires explicit apply' 'if (-not $Apply)'
 Assert-Contains 'detects Kaspersky before batch mutation' 'function Test-UpdateKasperskyEndpointSecurity'
 Assert-Contains 'checks protection for preview and apply' '$applyRestriction = if (Test-UpdateKasperskyEndpointSecurity)'
 Assert-Contains 'blocks restricted Apply' 'if ($applyRestriction) { throw $applyRestriction }'
+$loginCheck = $source.IndexOf('$plannedLogin = Get-InstallUpdateAutostart')
+$loginRecheck = $source.IndexOf('Get-InstallUpdateAutostart $record $InstallDir $runPath -Expected $plannedLogin')
+if ($loginCheck -lt 0 -or $loginCheck -ge $source.IndexOf('if (-not $Apply)') -or
+    $loginRecheck -le $source.IndexOf('$recordBackupHash = $backupSet.recordHash') -or
+    $loginRecheck -ge $source.IndexOf('$rolesStopped = $false')) {
+    throw 'Login must be checked before preview and rechecked after backup outside the stop/rollback block.'
+}
 if ($source.IndexOf('throw $applyRestriction') -gt $source.IndexOf('$lease = Enter-StackOperation')) { throw 'Restricted Apply must stop before acquiring the lease.' }
 & {
     $preview = $ast.Find({param($node) $node -is [Management.Automation.Language.IfStatementAst] -and $node.Clauses[0].Item1.Extent.Text -eq '-not $Apply'}, $true)

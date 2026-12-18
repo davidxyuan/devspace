@@ -40,11 +40,15 @@ Write-WatchdogAtomicJson $configPath @{
     controlCenter=@{dashboardPort=$port}
 }
 $recordPath = Join-Path $runtime 'watchdog-tray-install.json'
-Write-WatchdogAtomicJson $recordPath @{installDir=$runtime; installedFiles=@(foreach ($name in $files[0..10]) {
+$spec = Get-InstallSupervisorTaskSpec $runtime
+# This disposable installation has no login entry or predecessor. Never create one.
+$runName = 'DevSpaceWatchdogTray-' + $spec.name.Substring('DevSpaceWatchdogSupervisor-'.Length)
+$runValue = '"' + $spec.bridgeExecutable + '" //B //NoLogo "' + (Join-Path $runtime 'run-devspace-watchdog-tray-hidden.vbs') + '"'
+Write-WatchdogAtomicJson $recordPath @{installDir=$runtime; runName=$runName; runValue=$runValue
+    previousRunValue=$null; installedFiles=@(foreach ($name in $files[0..10]) {
     @{name=$name; sha256=(Get-WatchdogFileSha256 (Join-Path $runtime $name))}
 })}
 $configHash = Get-WatchdogFileSha256 $configPath
-$spec = Get-InstallSupervisorTaskSpec $runtime
 $observed = @{}
 $taskCreated = $false
 $report = @{startedAt=[DateTimeOffset]::UtcNow.ToString('o'); head=$env:GITHUB_SHA; computer=$env:COMPUTERNAME;

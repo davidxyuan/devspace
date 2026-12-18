@@ -452,6 +452,20 @@ Preview leaves the running installation in place and creates no backup. Both
 updaters disable batch changes when they detect Kaspersky Endpoint Security.
 Keep the current installation if the preview reports this restriction.
 
+The update also checks the current user's Tray login entry against the
+installation directory and receipt. The Node preview reads only that named
+value. Missing, inaccessible or undecodable output blocks Node delegation.
+The native transaction reads the unexpanded registry value under its lock
+and checks it again after backup, before any stop or rollback. It follows
+the recovery rule for an absent value with no predecessor and leaves it
+absent. A change during backup still aborts the update.
+
+If the login entry differs, keep the current entry, install receipt and
+original backup manifest together. Even a command matching the latest
+installer can differ from the one recovery expects. Verify the launcher
+and review the original installation history before planning a migration.
+Do not edit a receipt or reset a login entry to make the check pass.
+
 On an eligible installation, the updater creates a private directory under
 `configuration-backups/runtime-update-*` for the current Windows user. Before
 asking the Tray, Host or supervisor to stop it reads back the changed files

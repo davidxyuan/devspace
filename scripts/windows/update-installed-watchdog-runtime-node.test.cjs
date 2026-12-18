@@ -9,6 +9,8 @@ const {
   sha256File,
   contentEqual,
   supervisorTaskName,
+  kasperskyEndpointSecurityActive,
+  autostartRestriction,
   buildPlan,
   serviceAcceptable,
   stableHealth,
@@ -23,7 +25,9 @@ const sourceDir = path.join(root, "source");
 fs.mkdirSync(installDir, { recursive: true });
 fs.mkdirSync(sourceDir, { recursive: true });
 try {
-  if (process.platform === "win32") {
+  if (process.platform === "win32" && kasperskyEndpointSecurityActive()) {
+    console.log("SKIP: PowerShell updater smoke test on a restricted computer.");
+  } else if (process.platform === "win32") {
     const { spawnSync } = require("node:child_process");
     const shell = path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     const script = path.join(__dirname, "update-installed-watchdog-runtime.ps1");
@@ -60,6 +64,26 @@ try {
   assert.equal(contentEqual(path.join(installDir, "devspace-watchdog-tray.ps1"), path.join(sourceDir, "devspace-watchdog-tray.ps1")), true,
     "line-ending-only differences should be ignored");
   const plan = buildPlan({ installDir, sourceDir, expectedMachineSlug: "fixture" });
+  assert.match(plan.autostartRestriction, /autostart record/);
+  const runName = supervisorTaskName(installDir).replace("Supervisor", "Tray");
+  const login = { runName, runValue: '"local app" -watch', previousRunValue: null };
+  const output = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    " +
+    runName + "    REG_SZ    " + login.runValue + "\r\n\r\n";
+  const read = (stdout, status = 0) => (command, args, options) => {
+    assert.equal(path.basename(command), "reg.exe");
+    assert.deepEqual(args, ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "/v", runName]);
+    assert.equal(options.shell, false);
+    return { status, stdout };
+  };
+  assert.equal(autostartRestriction(installDir, login, read(output)), null);
+  for (const response of [output.replace("REG_SZ", "REG_EXPAND_SZ"), output.replace("-watch", "-watch "),
+    output.replace("local", "Local"), output.replace("local", " local"), output + output, output.replace("local", "\uFFFD")]) {
+    assert.match(autostartRestriction(installDir, login, read(response)), /autostart/);
+  }
+  for (const invalid of [{runName: "other"}, {runValue: []}, {runValue: " "}, {previousRunValue: []}]) {
+    assert.match(autostartRestriction(installDir, {...login, ...invalid}, () => assert.fail("unexpected read")), /autostart record/);
+  }
+  assert.match(autostartRestriction(installDir, login, read(output, 1)), /not be verified/);
   assert.deepEqual(plan.changes.map(item => item.name), ["mcp-router.cjs"], "only semantic runtime changes should be planned");
   if (process.platform === "win32") {
     const alternateCase = path.join(root, "INSTALLED");
@@ -140,15 +164,16 @@ async function delegationChecks() {
   const vm = require("node:vm");
   const installDir = path.resolve(os.tmpdir(), "runtime fixture-'$();-測試");
   const sourceDir = path.resolve(__dirname);
-  for (const scenario of ["preview", "guarded-preview", "healthy", "invalid-port", "guard", "health", "child-failure", "spawn-failure"]) {
+  for (const scenario of ["preview", "guarded-preview", "drift-preview", "drift", "healthy", "invalid-port", "guard", "health", "child-failure", "spawn-failure"]) {
     const invocations = [];
     const messages = [];
-    const preview = scenario === "preview" || scenario === "guarded-preview";
+    const preview = scenario.endsWith("preview");
     const config = {machineSlug: "fixture"};
     if (scenario === "preview") config.controlCenter = {dashboardPort: "18777"};
     if (scenario === "invalid-port") config.controlCenter = {dashboardPort: 0};
     const fixture = {
-      plan: () => ({installDir, sourceDir, config, changes: [{name: "mcp-router.cjs"}]}),
+      plan: () => ({installDir, sourceDir, config, changes: [{name: "mcp-router.cjs"}],
+        autostartRestriction: scenario.startsWith("drift") || scenario === "guarded-preview" ? "Tray autostart mismatch." : null}),
       health: async port => {
         assert.equal(port, scenario === "preview" ? 18777 : 8777);
         if (scenario === "health") throw new Error("fixture unhealthy");
@@ -176,10 +201,16 @@ async function delegationChecks() {
       assert.equal(result.changed, 1);
       assert.equal(result.routerRestartRequired, true);
       assert.equal(invocations.length, 0);
-      if (scenario === "guarded-preview") {
-        assert.match(messages.at(-1), /Kaspersky.*disabled/);
+      if (scenario !== "preview") {
+        if (scenario === "guarded-preview") assert.match(messages.at(-1), /Kaspersky.*disabled/);
+        assert.match(messages.at(-1), /autostart mismatch/);
         assert.doesNotMatch(messages.join("\n"), /Re-run with --apply/i);
       } else assert.match(messages.at(-1), /Re-run with --apply/);
+      continue;
+    }
+    if (scenario === "drift") {
+      assert.match(failure?.message || "", /autostart mismatch/);
+      assert.equal(invocations.length, 0);
       continue;
     }
     if (["guard", "health"].includes(scenario)) {

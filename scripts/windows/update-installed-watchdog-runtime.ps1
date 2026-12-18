@@ -332,7 +332,17 @@ Write-Host "Machine: $($config.machineSlug)"
 Write-Host "InstallDir: $InstallDir"
 Write-Host "Changed runtime files: $($changes.Count)"
 foreach ($change in $changes) { Write-Host " - $($change.name)" }
-if (-not $changes.Count) { Write-Host 'Installed Watchdog runtime already matches this source.' -ForegroundColor Green; return }
+$runPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+try { $plannedLogin = Get-InstallUpdateAutostart $record $InstallDir $runPath }
+catch {
+    if ($Apply) { throw }
+    $applyRestriction = ("$applyRestriction Tray autostart could not be verified against the install record. Review recovery before updating.").Trim()
+}
+if (-not $changes.Count) {
+    Write-Host 'Installed Watchdog runtime already matches this source.'
+    if ($applyRestriction) { Write-Host "Preview only. $applyRestriction" }
+    return
+}
 if (-not $Apply) {
     if ($applyRestriction) { Write-Host "Preview only. $applyRestriction" }
     else { Write-Host 'Preview only. Re-run with -Apply to update this verified installation.' }
@@ -356,6 +366,10 @@ $backupDir = $backupSet.directory
 $backupFiles = $backupSet.files
 $recordBackup = $backupSet.recordPath
 $recordBackupHash = $backupSet.recordHash
+
+# Fail outside the stop/rollback block. A rollback would itself stop the roles.
+if ((Get-WatchdogFileSha256 $recordPath) -cne $plannedRecordHash) { throw 'Install record changed after backup.' }
+[void](Get-InstallUpdateAutostart $record $InstallDir $runPath -Expected $plannedLogin)
 
 $rolesStopped = $false
 try {

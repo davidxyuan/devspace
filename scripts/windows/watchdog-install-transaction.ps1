@@ -16,17 +16,35 @@ function Get-InstallTrayAutostart([string]$RunPath, [string]$Name) {
     } finally { if ($key) { $key.Dispose() } }
 }
 
-function Assert-InstallTrayAutostart($Record, [string]$RunPath) {
+function Assert-InstallTrayAutostart($Record, [string]$RunPath, [switch]$PassThru) {
     $value = Get-InstallTrayAutostart $RunPath $Record.runName
     if ($null -eq $value -and $null -eq $Record.previousRunValue) { return }
-    if ($null -eq $value -or $value -cne $Record.runValue) { throw 'Tray autostart changed after installation; refusing to overwrite it.' }
+    if ($null -eq $value -or -not [object]::Equals($value, $Record.runValue)) { throw 'Tray autostart changed after installation; refusing to overwrite it.' }
+    if ($PassThru) { return $value }
+}
+
+function Get-InstallUpdateAutostart($Record, [string]$InstallDir, [string]$RunPath, $Expected) {
+    $spec = Get-InstallSupervisorTaskSpec $InstallDir
+    $name = 'DevSpaceWatchdogTray-' + $spec.name.Substring('DevSpaceWatchdogSupervisor-'.Length)
+    if (-not [object]::Equals($name, $Record.runName) -or $Record.runValue -isnot [string] -or
+        [string]::IsNullOrWhiteSpace($Record.runValue) -or
+        ($null -ne $Record.previousRunValue -and $Record.previousRunValue -isnot [string])) {
+        throw 'Invalid Tray autostart record for this installation.'
+    }
+    # Recovery deliberately leaves a missing entry alone if it has no predecessor.
+    # Still reject a removal or reappearance between planning and downtime.
+    $current = Assert-InstallTrayAutostart $Record $RunPath -PassThru
+    if ($PSBoundParameters.ContainsKey('Expected') -and -not [object]::Equals($current, $Expected)) {
+        throw 'Tray autostart changed during backup. The current entry was preserved.'
+    }
+    return $current
 }
 
 function Set-InstallTrayAutostart([string]$RunPath, [string]$Name, $Expected, $Value) {
     $current = Get-InstallTrayAutostart $RunPath $Name
     if ($null -eq $current -and $null -eq $Value) { return $false }
-    if ($current -cne $Expected) { throw 'Tray autostart changed; leaving the current entry intact.' }
-    if ($current -ceq $Value) { return $false }
+    if (-not [object]::Equals($current, $Expected)) { throw 'Tray autostart changed; leaving the current entry intact.' }
+    if ([object]::Equals($current, $Value)) { return $false }
     if ($null -eq $Value) { Remove-ItemProperty -LiteralPath $RunPath -Name $Name -ErrorAction Stop }
     else { Set-ItemProperty -LiteralPath $RunPath -Name $Name -Value $Value -ErrorAction Stop }
     return $true

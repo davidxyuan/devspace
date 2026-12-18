@@ -25,6 +25,39 @@ try {
     $testKey = "HKCU:\Software\$keyName"
     [void](New-Item -Path $testKey -ErrorAction Stop)
     try {
+        # Use the registry provider, but never a real logon key.
+        $runName = 'DevSpaceWatchdogTray-' + (Get-InstallSupervisorTaskSpec $testRoot).name.Substring('DevSpaceWatchdogSupervisor-'.Length)
+        $receipt = @{runName=$runName; runValue='original'; previousRunValue='prior'}
+        function Assert-UpdateRefused($Record, $Reason) {
+            try { Get-InstallUpdateAutostart $Record $testRoot $testKey; throw 'Autostart preflight accepted drift.' }
+            catch { if ($_.Exception.Message -notlike $Reason) { throw } }
+        }
+        Assert-UpdateRefused $receipt '*autostart changed*'
+        New-ItemProperty -LiteralPath $testKey -Name $runName -PropertyType String -Value 'original' | Out-Null
+        $before = Get-InstallUpdateAutostart $receipt $testRoot $testKey
+        Assert-InstallTest ($before -ceq 'original') 'Update could not verify the existing entry.'
+        $other = $receipt.Clone()
+        $other.runName = 'DevSpaceWatchdogTray-000000000000'
+        Assert-UpdateRefused $other '*autostart record*'
+        $bad = $receipt.Clone()
+        $bad.runValue = @('original')
+        Assert-UpdateRefused $bad '*autostart record*'
+        foreach ($edit in @('Original', 'original ', "orig$([char]0xad)inal", 'user change')) {
+            Set-ItemProperty -LiteralPath $testKey -Name $runName -Value $edit
+            Assert-UpdateRefused $receipt '*autostart changed*'
+            Assert-InstallTest ([object]::Equals((Get-InstallTrayAutostart $testKey $runName),$edit)) 'Preflight changed a user edit.'
+        }
+        Remove-ItemProperty -LiteralPath $testKey -Name $runName
+        $receipt.previousRunValue = $null
+        Assert-InstallTest ($null -eq (Get-InstallUpdateAutostart $receipt $testRoot $testKey)) 'Recovery would leave an absent entry absent.'
+        try { Get-InstallUpdateAutostart $receipt $testRoot $testKey -Expected $before; throw 'Ignored a deletion during backup.' }
+        catch { if ($_.Exception.Message -notlike '*autostart changed*') { throw } }
+        New-ItemProperty -LiteralPath $testKey -Name $runName -PropertyType String -Value 'original' | Out-Null
+        try { Get-InstallUpdateAutostart $receipt $testRoot $testKey -Expected $null; throw 'Ignored reappearance during backup.' }
+        catch { if ($_.Exception.Message -notlike '*autostart changed*') { throw } }
+        Remove-ItemProperty -LiteralPath $testKey -Name $runName
+        New-ItemProperty -LiteralPath $testKey -Name $runName -PropertyType ExpandString -Value 'original' | Out-Null
+        Assert-UpdateRefused $receipt '*autostart type changed*'
         Assert-InstallTest (Set-InstallTrayAutostart $testKey 'Tray' $null 'old') 'Fresh autostart was not created.'
         Assert-InstallTest (-not (Set-InstallTrayAutostart $testKey 'Tray' 'old' 'old')) 'Unchanged autostart was rewritten.'
         Assert-InstallTest (Set-InstallTrayAutostart $testKey 'Tray' 'old' 'new') 'Autostart update failed.'

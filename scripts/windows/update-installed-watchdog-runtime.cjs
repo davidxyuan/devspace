@@ -54,6 +54,28 @@ function supervisorTaskName(installDir) {
   const hash = crypto.createHash("sha256").update(path.resolve(installDir).toLowerCase(), "utf8").digest("hex").slice(0, 12);
   return `DevSpaceWatchdogSupervisor-${hash}`;
 }
+function autostartRestriction(installDir, record, query = spawnSync) {
+  const name = supervisorTaskName(installDir).replace("Supervisor", "Tray");
+  if (record.runName !== name || typeof record.runValue !== "string" || !record.runValue.trim() ||
+      /[\0\r\n]/.test(record.runValue) || (record.previousRunValue != null && typeof record.previousRunValue !== "string")) {
+    return "Invalid Tray autostart record for this installation.";
+  }
+  // Only query the installation-specific value. Never echo the command, pass it
+  // as an argument, or infer that an inaccessible entry has been deleted.
+  const unknown = "Tray autostart could not be verified. Review recovery before updating.";
+  if (process.platform !== "win32" && query === spawnSync) return unknown;
+  const reg = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "reg.exe");
+  const key = "\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+  const result = query(reg, ["query", "HKCU" + key, "/v", name],
+    { encoding: "utf8", timeout: 5000, windowsHide: true, shell: false });
+  if (result.error || result.status !== 0 || !result.stdout || result.stdout.includes("\uFFFD")) return unknown;
+  const lines = result.stdout.split(/\r?\n/).filter(line => line.length);
+  if (lines.length !== 2 || lines[0] !== "HKEY_CURRENT_USER" + key) return unknown;
+  // Preserve whitespace in the value. The native transaction rechecks the raw
+  // registry string under its lease, including after backup.
+  return lines[1] === "    " + name + "    REG_SZ    " + record.runValue
+    ? null : "Tray autostart differs from the install record. Review recovery before updating.";
+}
 function matchesInstallDirectory(recorded, installDir) {
   if (typeof recorded !== "string" || !path.isAbsolute(recorded)) return false;
   const stored = path.resolve(recorded);
@@ -99,7 +121,8 @@ function buildPlan({ installDir, sourceDir, expectedMachineSlug = "" }) {
     }
     changes.push({ name, sourceHash: sha256File(source), targetHash });
   }
-  return { installDir, sourceDir, configPath, recordPath, config, record, installedMap, changes };
+  return { installDir, sourceDir, configPath, recordPath, config, record, installedMap, changes,
+    autostartRestriction: autostartRestriction(installDir, record) };
 }
 function httpJson({ port, method = "GET", pathname = "/api/status", body, timeoutMs = 5000 }) {
   return new Promise((resolve, reject) => {
@@ -201,16 +224,20 @@ async function main(argv = process.argv.slice(2)) {
   console.log(`InstallDir: ${plan.installDir}`);
   console.log(`Changed runtime files: ${plan.changes.length}`);
   for (const change of plan.changes) console.log(` - ${change.name}`);
-  if (!plan.changes.length) { console.log("Installed Watchdog runtime already matches this source."); return { changed: 0, routerRestartRequired: false }; }
-  const applyRestriction = kasperskyEndpointSecurityActive()
-    ? "Kaspersky Endpoint Security detected. Batch updates are disabled on this computer."
-    : null;
+  const restrictions = [];
+  if (kasperskyEndpointSecurityActive()) restrictions.push("Kaspersky Endpoint Security detected. Batch updates are disabled on this computer.");
+  if (plan.autostartRestriction) restrictions.push(plan.autostartRestriction);
+  const applyRestriction = restrictions.join(" ");
+  if (args.apply && applyRestriction) throw new Error(applyRestriction);
+  if (!plan.changes.length) {
+    console.log("Installed Watchdog runtime already matches this source.");
+    if (applyRestriction) console.log("Preview only. " + applyRestriction);
+    return { changed: 0, routerRestartRequired: false };
+  }
   if (!args.apply) {
-    console.log("Preview only. " + (applyRestriction ?? "Re-run with --apply to update this verified installation."));
+    console.log("Preview only. " + (applyRestriction || "Re-run with --apply to update this verified installation."));
     return { changed: plan.changes.length, routerRestartRequired: plan.changes.some(x => x.name === "mcp-router.cjs") };
   }
-  if (applyRestriction) throw new Error(applyRestriction);
-
   applyWithPowerShell(args);
   return { changed: plan.changes.length, routerRestartRequired: false };
 }
@@ -218,4 +245,4 @@ async function main(argv = process.argv.slice(2)) {
 if (require.main === module) {
   main().catch(error => { console.error(error?.stack || String(error)); process.exitCode = 1; });
 }
-module.exports = { PAYLOAD_FILES, BACKEND_FILES, ALL_FILES, sha256File, contentEqual, supervisorTaskName, buildPlan, serviceAcceptable, stableHealth, parseArgs, kasperskyEndpointSecurityActive, applyWithPowerShell };
+module.exports = { PAYLOAD_FILES, BACKEND_FILES, ALL_FILES, sha256File, contentEqual, supervisorTaskName, autostartRestriction, buildPlan, serviceAcceptable, stableHealth, parseArgs, kasperskyEndpointSecurityActive, applyWithPowerShell };
