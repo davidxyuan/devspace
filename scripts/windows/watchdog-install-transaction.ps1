@@ -23,7 +23,47 @@ function Assert-InstallTrayAutostart($Record, [string]$RunPath, [switch]$PassThr
     if ($PassThru) { return $value }
 }
 
-function Get-InstallUpdateAutostart($Record, [string]$InstallDir, [string]$RunPath, $Expected) {
+# Read-only compatibility check for the exact transition in 58d5439.
+# Never use this when changing, removing or restoring a login entry.
+function Test-InstallHistoricalLogin($Record, [string]$InstallDir, [string]$SourceDir, $Current) {
+    if (-not $SourceDir -or $InstallDir -notmatch '^[a-z]:\\' -or
+        -not [object]::Equals($Record.installDir,$InstallDir) -or
+        ($Record.schemaVersion -isnot [int] -and $Record.schemaVersion -isnot [long]) -or $Record.schemaVersion -ne 1 -or
+        -not [object]::Equals($Record.previousRunValue,$Record.runValue) -or $Record.backupPath -isnot [string]) { return $false }
+    $launcher = 'run-devspace-watchdog-tray-hidden.vbs'
+    $target = Join-Path $InstallDir $launcher
+    $old = '"' + (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') + '" -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -File "' + (Join-Path $InstallDir 'devspace-watchdog-bootstrap.ps1') + '" -Mode Watch -ConfigPath "' + (Join-Path $InstallDir 'devspace-watchdog.config.json') + '"'
+    $new = '"' + (Join-Path $env:SystemRoot 'System32\wscript.exe') + '" //B //NoLogo "' + $target + '"'
+    if (-not [object]::Equals($Record.runValue,$old) -or -not [object]::Equals($Current,$new)) { return $false }
+    $parent = Join-Path $InstallDir 'configuration-backups'
+    $leaf = [IO.Path]::GetFileName($Record.backupPath)
+    if ($leaf -cnotmatch '^tray-install-[0-9]{8}-[0-9]{6}-[a-f0-9]{8}\z' -or
+        -not [object]::Equals($Record.backupPath,(Join-Path $parent $leaf))) { return $false }
+    try {
+        foreach ($dir in @($InstallDir,$parent,$Record.backupPath)) {
+            if (-not [IO.Directory]::Exists($dir) -or ([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+        }
+        $original = Join-Path $Record.backupPath 'manifest.json'
+        $source = Join-Path $SourceDir $launcher
+        foreach ($file in @($original,$target,$source)) {
+            if (-not (Test-InstallTransactionFile $file)) { return $false }
+        }
+        $saved = Read-WatchdogJson $original
+        foreach ($field in @('schemaVersion','installDir','backupPath','runName','runValue','previousRunValue')) {
+            if (-not [object]::Equals($saved.$field,$Record.$field)) { return $false }
+        }
+        $entries = @($Record.installedFiles | Where-Object { $_.name -eq $launcher })
+        $digest = Get-WatchdogFileSha256 $target
+        # The pinned Git blob with LF or CRLF. Never update this launcher in this mode.
+        $pinned = @('A4308DA946A4A6F6667A6DE1891387162684B450080E9A5ADAD765E88CB22C64',
+                    '02CD05D3F1405F4B38908ACDE3A87711BC15A19927F9B31FC13ADFFE40E438AF')
+        return ($entries.Count -eq 1 -and [object]::Equals($entries[0].name,$launcher) -and
+            $entries[0].sha256 -is [string] -and [string]::Equals($entries[0].sha256,$digest,[StringComparison]::OrdinalIgnoreCase) -and
+            $digest -in $pinned -and (Get-WatchdogFileSha256 $source) -ceq $digest)
+    } catch { return $false }
+}
+
+function Get-InstallUpdateAutostart($Record, [string]$InstallDir, [string]$RunPath, $Expected, [string]$SourceDir) {
     $spec = Get-InstallSupervisorTaskSpec $InstallDir
     $name = 'DevSpaceWatchdogTray-' + $spec.name.Substring('DevSpaceWatchdogSupervisor-'.Length)
     if (-not [object]::Equals($name, $Record.runName) -or $Record.runValue -isnot [string] -or
@@ -33,7 +73,12 @@ function Get-InstallUpdateAutostart($Record, [string]$InstallDir, [string]$RunPa
     }
     # Recovery deliberately leaves a missing entry alone if it has no predecessor.
     # Still reject a removal or reappearance between planning and downtime.
-    $current = Assert-InstallTrayAutostart $Record $RunPath -PassThru
+    $current = Get-InstallTrayAutostart $RunPath $Record.runName
+    if (-not [object]::Equals($current,$Record.runValue) -and
+        -not ($null -eq $current -and $null -eq $Record.previousRunValue) -and
+        -not (Test-InstallHistoricalLogin $Record $InstallDir $SourceDir $current)) {
+        throw 'Tray autostart changed after installation; refusing to overwrite it.'
+    }
     if ($PSBoundParameters.ContainsKey('Expected') -and -not [object]::Equals($current, $Expected)) {
         throw 'Tray autostart changed during backup. The current entry was preserved.'
     }

@@ -58,6 +58,42 @@ try {
         Remove-ItemProperty -LiteralPath $testKey -Name $runName
         New-ItemProperty -LiteralPath $testKey -Name $runName -PropertyType ExpandString -Value 'original' | Out-Null
         Assert-UpdateRefused $receipt '*autostart type changed*'
+        # Only a disposable registry key is used; neither command is executed.
+        $example = Join-Path $testRoot 'earlier install'
+        $history = Join-Path $example 'configuration-backups\tray-install-20260910-062538-20c3b246'
+        [void][IO.Directory]::CreateDirectory($history)
+        $file = 'run-devspace-watchdog-tray-hidden.vbs'
+        $launcher = Join-Path $example $file
+        [IO.File]::Copy((Join-Path $PSScriptRoot $file),$launcher)
+        $oldText = '"' + (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') + '" -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -File "' + (Join-Path $example 'devspace-watchdog-bootstrap.ps1') + '" -Mode Watch -ConfigPath "' + (Join-Path $example 'devspace-watchdog.config.json') + '"'
+        $newText = '"' + (Join-Path $env:SystemRoot 'System32\wscript.exe') + '" //B //NoLogo "' + $launcher + '"'
+        $oldName = 'DevSpaceWatchdogTray-' + (Get-InstallSupervisorTaskSpec $example).name.Substring('DevSpaceWatchdogSupervisor-'.Length)
+        $priorFile = Join-Path $history 'manifest.json'
+        $priorRecord = @{schemaVersion=1; runName=$oldName; runValue=$oldText; previousRunValue=$oldText; installDir=$example; backupPath=$history;
+            installedFiles=@(@{name=$file;sha256=(Get-WatchdogFileSha256 $launcher)})}
+        [IO.File]::WriteAllText($priorFile,($priorRecord|ConvertTo-Json -Depth 5))
+        $priorRecord = Read-WatchdogJson $priorFile
+        New-ItemProperty -LiteralPath $testKey -Name $oldName -PropertyType String -Value $newText | Out-Null
+        $probe = @{ Record=$priorRecord; InstallDir=$example; RunPath=$testKey; SourceDir=$PSScriptRoot }
+        $observed = Get-InstallUpdateAutostart @probe
+        Assert-InstallTest ([object]::Equals($observed,$newText)) 'Incorrect historical login snapshot.'
+        try { Assert-InstallTrayAutostart $priorRecord $testKey; throw 'Uninstall took ownership of another entry.' }
+        catch { if ($_.Exception.Message -notlike '*autostart changed*') { throw } }
+        Set-ItemProperty -LiteralPath $testKey -Name $oldName -Value $oldText
+        try { Get-InstallUpdateAutostart @probe -Expected $observed; throw 'Ignored a concurrent login change.' }
+        catch { if ($_.Exception.Message -notlike '*autostart changed during backup*') { throw } }
+        Set-ItemProperty -LiteralPath $testKey -Name $oldName -Value ($newText + ' ')
+        try { Get-InstallUpdateAutostart @probe; throw 'Accepted extra text.' }
+        catch { if ($_.Exception.Message -notlike '*autostart changed*') { throw } }
+        Set-ItemProperty -LiteralPath $testKey -Name $oldName -Value $newText
+        [IO.File]::AppendAllText($launcher, " ")
+        try { Get-InstallUpdateAutostart @probe -Expected $observed; throw 'Ignored a changed launcher.' }
+        catch { if ($_.Exception.Message -notlike '*autostart changed*') { throw } }
+        [IO.File]::Copy((Join-Path $PSScriptRoot $file),$launcher,$true)
+        [IO.File]::WriteAllText($priorFile,'{}')
+        try { Get-InstallUpdateAutostart @probe; throw 'Accepted mismatched history.' }
+        catch { if ($_.Exception.Message -notlike '*autostart changed*') { throw } }
+        Assert-InstallTest ([object]::Equals((Get-InstallTrayAutostart $testKey $oldName),$newText)) 'Runtime check modified the stored command.'
         Assert-InstallTest (Set-InstallTrayAutostart $testKey 'Tray' $null 'old') 'Fresh autostart was not created.'
         Assert-InstallTest (-not (Set-InstallTrayAutostart $testKey 'Tray' 'old' 'old')) 'Unchanged autostart was rewritten.'
         Assert-InstallTest (Set-InstallTrayAutostart $testKey 'Tray' 'old' 'new') 'Autostart update failed.'

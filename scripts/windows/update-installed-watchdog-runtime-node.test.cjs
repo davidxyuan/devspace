@@ -84,6 +84,38 @@ try {
     assert.match(autostartRestriction(installDir, {...login, ...invalid}, () => assert.fail("unexpected read")), /autostart record/);
   }
   assert.match(autostartRestriction(installDir, login, read(output, 1)), /not be verified/);
+  if (process.platform === "win32") {
+    const dir = path.join(root, "prior install");
+    const backupPath = path.join(dir, "configuration-backups", "tray-install-20260910-062538-20c3b246");
+    fs.mkdirSync(backupPath, { recursive: true });
+    const launcher = "run-devspace-watchdog-tray-hidden.vbs";
+    const file = path.join(dir, launcher);
+    fs.copyFileSync(path.join(__dirname, launcher), file);
+    const tracked = { name: launcher, sha256: sha256File(file) };
+    const old = '"' + path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe') +
+      '" -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -File "' + path.join(dir,'devspace-watchdog-bootstrap.ps1') +
+      '" -Mode Watch -ConfigPath "' + path.join(dir,'devspace-watchdog.config.json') + '"';
+    const current = '"' + path.join(process.env.SystemRoot, 'System32/wscript.exe') + '" //B //NoLogo "' + file + '"';
+    const receipt = { schemaVersion:1, installDir:dir, backupPath, installedFiles:[tracked],
+      runName:supervisorTaskName(dir).replace("Supervisor","Tray"), runValue:old, previousRunValue:old };
+    const manifest = path.join(backupPath,"manifest.json");
+    const inspect = (value = current, patch = {}, source = __dirname) =>
+      autostartRestriction(dir, {...receipt, ...patch}, () => ({status:0,stdout:
+        output.replace(runName, receipt.runName).replace(login.runValue, value)}), source);
+    assert.match(inspect(), /autostart/);
+    fs.writeFileSync(manifest, JSON.stringify(receipt));
+    assert.equal(inspect(), null, "runtime-only update can retain the verified historical launcher");
+    assert.match(inspect(current + " "), /autostart/);
+    assert.match(inspect(current, {previousRunValue:null}), /autostart/);
+    assert.match(inspect(current, {installedFiles:[tracked,tracked]}), /autostart/);
+    assert.match(inspect(current, {backupPath:path.join(dir,"other")}), /autostart/);
+    assert.match(inspect(current, {}, sourceDir), /autostart/);
+    fs.writeFileSync(manifest, JSON.stringify({...receipt,runValue:current}));
+    assert.match(inspect(), /autostart/);
+    fs.writeFileSync(manifest, JSON.stringify(receipt));
+    fs.appendFileSync(file, "\n");
+    assert.match(inspect(), /autostart/);
+  }
   assert.deepEqual(plan.changes.map(item => item.name), ["mcp-router.cjs"], "only semantic runtime changes should be planned");
   if (process.platform === "win32") {
     const alternateCase = path.join(root, "INSTALLED");

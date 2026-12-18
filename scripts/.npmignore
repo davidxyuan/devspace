@@ -1,0 +1,6 @@
+# Run development suites from the source checkout, never the installed package.
+*.test.*
+# Obsolete notification-area launchers retained in Git for old installation history.
+/windows/devspace-watchdog-tray-launcher.exe
+/windows/devspace-watchdog-tray-launcher.cs
+/windows/run-devspace-watchdog-tray-ui-hidden.vbs

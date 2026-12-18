@@ -13,6 +13,13 @@ Push-Location $packageRoot
 try {
     $packed = (& npm.cmd pack --ignore-scripts --json --pack-destination $stage | Out-String) | ConvertFrom-Json
     if($LASTEXITCODE -ne 0){throw 'npm pack failed.'}
+    # Check the produced file list before extraction or running packaged code.
+    foreach ($entry in $packed[0].files) {
+        if ($entry.path -match '^scripts/(?:.*/)?[^/]*\.test\.' -or
+            $entry.path -match '^scripts/windows/(?:devspace-watchdog-tray-launcher\.(?:exe|cs)|run-devspace-watchdog-tray-ui-hidden\.vbs)$') {
+            throw "Unexpected development or retired file in npm package: $($entry.path)"
+        }
+    }
     $archive=Join-Path $stage ([string]$packed[0].filename)
     $tarPath = Join-Path $env:SystemRoot 'System32\tar.exe'
     if (-not [IO.File]::Exists($tarPath)) { throw "Windows tar.exe was not found: $tarPath" }

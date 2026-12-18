@@ -459,7 +459,17 @@ Run `scripts/windows/update-installed-watchdog-runtime.ps1` without `-Apply`
 to check the machine, installed receipt, supervisor, and proposed file changes.
 Preview leaves the running installation in place and creates no backup. Both
 updaters disable batch changes when they detect Kaspersky Endpoint Security.
-Keep the current installation if the preview reports this restriction.
+This is a DevSpace policy check. It cannot tell whether endpoint protection
+has examined a particular release. Keep the current installation if the
+preview reports this restriction. Check the local protection report separately
+and use an approved distribution channel for a reviewed build. A successful
+test exit code cannot resolve a security event.
+
+Developer test suites and the three retired Tray launchers stay in the
+source checkout. Run tests there. The npm package and OneClick archive
+carry the runtime checks used by Setup. Check the actual archive after
+extraction with `validate-tested-stack-installer-package.ps1` and verify
+the runtime startup separately with isolated settings and locked dependencies.
 
 The update also checks the current user's Tray login entry against the
 installation directory and receipt. The Node preview reads only that named
@@ -469,11 +479,19 @@ and checks it again after backup, before any stop or rollback. It follows
 the recovery rule for an absent value with no predecessor and leaves it
 absent. A change during backup still aborts the update.
 
-If the login entry differs, keep the current entry, install receipt and
-original backup manifest together. Even a command matching the latest
-installer can differ from the one recovery expects. Verify the launcher
-and review the original installation history before planning a migration.
-Do not edit a receipt or reset a login entry to make the check pass.
+The runtime updater can preserve the exact historical login transition
+from commit `58d5439`. This requires the original local backup manifest
+and the current receipt to agree on the old command and its predecessor.
+The current login entry must exactly match the newer installer, and the
+launcher must be identical in the installation and candidate, match the
+receipt and match a pinned checkout of the historical file. The private
+runtime backup records both commands for review. The updater checks again
+before downtime and never writes the login entry or changes its ownership.
+
+Any other mismatch requires review. Keep the current entry, receipt and
+original backup manifest together. Uninstallation, return to the legacy
+poller and reinstallation still reject a changed login entry. Do not edit
+a receipt or reset an entry to make these checks pass.
 
 On an eligible installation, the updater creates a private directory under
 `configuration-backups/runtime-update-*` for the current Windows user. Before

@@ -19,7 +19,6 @@ $required = @(
     "watchdog-task-action.ps1",
     "ngrok-install.ps1",
     "update-cloud-endpoint-domain.ps1",
-    "update-cloud-endpoint-domain.test.ps1",
     "mcp-router.cjs",
     "run-devspace-watchdog-hidden.vbs",
     "watchdog-control-core.ps1",
@@ -34,7 +33,7 @@ $required = @(
     "devspace-stack-setup.cjs",
     "stack-jsonc-settings.cjs",
     "devspace-stack-setup.html",
-    "devspace-stack-setup.test.cjs",
+    "update-installed-watchdog-runtime.cjs", "update-installed-watchdog-runtime.ps1",
     "install-devspace-stack.ps1", "install-devspace-stack.cmd", "build-oneclick-package.ps1",
     "stack-jobs.cjs", "stack-management.cjs", "stack-setup-apply.cjs", "stack-cloud-policy.cjs", "stack-apply-parameters.ps1",
     "stack-node-build.cjs", "stack-database-path.cjs", "stack-release-policy.cjs", "stack-release-manifest.json", "stack-runtime-smoke.cjs", "stack-hermes-source.py", "stack-hermes-mcp-smoke.py",
@@ -48,6 +47,14 @@ $missing = @($required | Where-Object { -not (Test-Path -LiteralPath (Join-Path 
 $migrationPath = Join-Path (Split-Path $root -Parent) "migrate-oauth-json-to-sqlite.mjs"
 if (-not (Test-Path -LiteralPath $migrationPath)) { $missing += "../migrate-oauth-json-to-sqlite.mjs" }
 if ($missing.Count) { throw "Installer package is incomplete. Missing: $($missing -join ', ')" }
+
+$scriptsRoot = Split-Path $root -Parent
+if (Test-Path -LiteralPath (Join-Path (Split-Path $scriptsRoot -Parent) 'oneclick-payload.json')) {
+    $unexpected = Get-ChildItem -LiteralPath $scriptsRoot -Recurse -File -Force | Where-Object {
+        $_.Name -match '\.test\.' -or $_.Name -in @('devspace-watchdog-tray-launcher.exe','devspace-watchdog-tray-launcher.cs','run-devspace-watchdog-tray-ui-hidden.vbs')
+    }
+    if ($unexpected) { throw "Unexpected development or retired file in installer: $($unexpected.Name -join ', ')" }
+}
 
 $parseErrors = @()
 foreach ($name in @($required | Where-Object { $_ -like "*.ps1" })) {
@@ -64,7 +71,7 @@ $setupSource = [IO.File]::ReadAllText((Join-Path $root "devspace-stack-setup.cjs
 foreach ($marker in @('127.0.0.1', 'x-devspace-setup-token', 'configurationFingerprint', 'startWorker')) {
     if (-not $setupSource.Contains($marker)) { throw "Setup Dashboard bootstrap is missing required marker: $marker" }
 }
-foreach ($name in @('stack-jobs.cjs','stack-management.cjs','stack-setup-apply.cjs','stack-node-build.cjs','stack-database-path.cjs','stack-release-policy.cjs','stack-runtime-smoke.cjs')) { & node.exe --check (Join-Path $root $name); if ($LASTEXITCODE -ne 0) { throw "$name syntax validation failed." } }
+foreach ($name in @('stack-jobs.cjs','stack-management.cjs','stack-setup-apply.cjs','stack-node-build.cjs','stack-database-path.cjs','stack-release-policy.cjs','stack-runtime-smoke.cjs','update-installed-watchdog-runtime.cjs')) { & node.exe --check (Join-Path $root $name); if ($LASTEXITCODE -ne 0) { throw "$name syntax validation failed." } }
 & node.exe (Join-Path $root 'stack-release-policy.cjs') --check-hermes-bundle | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Candidate release manifest validation failed.' }
 if ($setupSource.Contains('devspace-watchdog-tray-launcher.exe')) { throw "Setup Dashboard must not depend on the retired native Tray launcher executable." }

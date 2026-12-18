@@ -120,7 +120,7 @@ function Copy-UpdateFile([string]$Source, [string]$Destination, [string]$Expecte
     } finally { $sha.Dispose() }
 }
 function New-UpdateBackup([string]$InstallDir, [string]$SourceDir, [object[]]$Changes, [string]$MachineSlug,
-    [string]$PlannedRecordHash, [string]$SupervisorName, [string]$SupervisorXml) {
+    [string]$PlannedRecordHash, [string]$SupervisorName, [string]$SupervisorXml, $LoginSnapshot) {
     if ([string]::IsNullOrWhiteSpace($SupervisorXml)) { throw 'Cannot back up an empty supervisor task definition.' }
     $backupDir = New-InstallBackupDirectory $InstallDir 'runtime-update'
     $recordPath = Join-Path $InstallDir 'watchdog-tray-install.json'
@@ -149,6 +149,7 @@ function New-UpdateBackup([string]$InstallDir, [string]$SourceDir, [object[]]$Ch
         schemaVersion=1; createdAt=[DateTimeOffset]::UtcNow.ToString('o'); machineSlug=$MachineSlug
         sourceDir=$SourceDir; installDir=$InstallDir; files=$backupFiles; installRecordSha256=$recordBackupHash
         supervisorTaskName=$SupervisorName; supervisorTaskXmlSha256=$taskHash
+        preservedLogin=$LoginSnapshot
     }) -PassThruHash
 
     # Read the entire set back after publishing the manifest, before asking any role to stop.
@@ -265,7 +266,7 @@ function Get-UpdateStableHealth([int]$Attempts = 8, [int]$DelayMilliseconds = 75
 
 $lease = $null
 $applyRestriction = if (Test-UpdateKasperskyEndpointSecurity) {
-    'Kaspersky Endpoint Security detected. Batch updates are disabled on this computer.'
+    'Kaspersky Endpoint Security detected. Batch updates are disabled by the DevSpace updater. This check does not report a detection verdict.'
 }
 try {
 if ($Apply) {
@@ -333,10 +334,17 @@ Write-Host "InstallDir: $InstallDir"
 Write-Host "Changed runtime files: $($changes.Count)"
 foreach ($change in $changes) { Write-Host " - $($change.name)" }
 $runPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-try { $plannedLogin = Get-InstallUpdateAutostart $record $InstallDir $runPath }
+$plannedLogin = $null
+try { $plannedLogin = Get-InstallUpdateAutostart $record $InstallDir $runPath -SourceDir $SourceDir }
 catch {
     if ($Apply) { throw }
     $applyRestriction = ("$applyRestriction Tray autostart could not be verified against the install record. Review recovery before updating.").Trim()
+}
+$loginSnapshot = $null
+if ($null -ne $plannedLogin -and -not [object]::Equals($plannedLogin,$record.runValue)) {
+    if ('run-devspace-watchdog-tray-hidden.vbs' -in @($changes.name)) { throw 'Cannot replace the preserved Tray launcher.' }
+    $loginSnapshot = [pscustomobject]@{ name=$record.runName; kind='String'; current=$plannedLogin; recorded=$record.runValue; action='preserve' }
+    Write-Host 'Verified historical Tray launcher. Preserve login for runtime updates only. Uninstall and legacy restore still require review.'
 }
 if (-not $changes.Count) {
     Write-Host 'Installed Watchdog runtime already matches this source.'
@@ -361,7 +369,7 @@ if ($routerChanged) {
 }
 if (-not $plannedConfigHash -or (Get-WatchdogFileSha256 $configPath) -cne $plannedConfigHash) { throw 'Configuration changed before backup.' }
 $backupSet = New-UpdateBackup -InstallDir $InstallDir -SourceDir $SourceDir -Changes $changes -MachineSlug $config.machineSlug `
-    -PlannedRecordHash $plannedRecordHash -SupervisorName $supervisorSpec.name -SupervisorXml $previousSupervisorTaskXml
+    -PlannedRecordHash $plannedRecordHash -SupervisorName $supervisorSpec.name -SupervisorXml $previousSupervisorTaskXml -LoginSnapshot $loginSnapshot
 $backupDir = $backupSet.directory
 $backupFiles = $backupSet.files
 $recordBackup = $backupSet.recordPath
@@ -369,7 +377,7 @@ $recordBackupHash = $backupSet.recordHash
 
 # Fail outside the stop/rollback block. A rollback would itself stop the roles.
 if ((Get-WatchdogFileSha256 $recordPath) -cne $plannedRecordHash) { throw 'Install record changed after backup.' }
-[void](Get-InstallUpdateAutostart $record $InstallDir $runPath -Expected $plannedLogin)
+[void](Get-InstallUpdateAutostart $record $InstallDir $runPath -Expected $plannedLogin -SourceDir $SourceDir)
 
 $rolesStopped = $false
 try {

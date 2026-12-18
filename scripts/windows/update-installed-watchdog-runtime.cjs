@@ -54,7 +54,40 @@ function supervisorTaskName(installDir) {
   const hash = crypto.createHash("sha256").update(path.resolve(installDir).toLowerCase(), "utf8").digest("hex").slice(0, 12);
   return `DevSpaceWatchdogSupervisor-${hash}`;
 }
-function autostartRestriction(installDir, record, query = spawnSync) {
+// Runtime updates never own the Run key. Recognize only the two exact forms
+// on either side of 58d5439, with an independent original installation record.
+function historicalLoginMatches(installDir, record, value, sourceDir) {
+  if (!sourceDir || process.platform !== "win32" || !process.env.SystemRoot ||
+      !/^[a-z]:\\/i.test(installDir) || record.installDir !== installDir || record.schemaVersion !== 1 ||
+      record.previousRunValue !== record.runValue || typeof record.backupPath !== "string") return false;
+  const launcher = "run-devspace-watchdog-tray-hidden.vbs";
+  const sys = path.join(process.env.SystemRoot, "System32");
+  const old = '"' + path.join(sys, "WindowsPowerShell/v1.0/powershell.exe") +
+    '" -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -File "' + path.join(installDir, "devspace-watchdog-bootstrap.ps1") +
+    '" -Mode Watch -ConfigPath "' + path.join(installDir, "devspace-watchdog.config.json") + '"';
+  const target = path.join(installDir, launcher);
+  if (record.runValue !== old || value !== '"' + path.join(sys,"wscript.exe") + '" //B //NoLogo "' + target + '"') return false;
+  const parent = path.join(installDir, "configuration-backups");
+  const leaf = path.basename(record.backupPath);
+  if (!/^tray-install-\d{8}-\d{6}-[a-f0-9]{8}$/.test(leaf) || record.backupPath !== path.join(parent, leaf)) return false;
+  try {
+    const original = path.join(record.backupPath, "manifest.json");
+    const source = path.join(sourceDir, launcher);
+    for (const dir of [installDir, parent, record.backupPath]) if (!fs.lstatSync(dir).isDirectory()) return false;
+    for (const file of [original, target, source]) if (!fs.lstatSync(file).isFile()) return false;
+    const saved = readJson(original);
+    if (["schemaVersion","installDir","backupPath","runName","runValue","previousRunValue"].some(k => saved[k] !== record[k])) return false;
+    const tracked = record.installedFiles.filter(item => item.name.toLowerCase() === launcher);
+    const digest = sha256File(target);
+    // The same historical Git blob checked out with LF or CRLF. The two
+    // copies must be byte-identical, so the launcher cannot be replaced.
+    return tracked.length === 1 && tracked[0].name === launcher && tracked[0].sha256.toUpperCase() === digest &&
+      ["A4308DA946A4A6F6667A6DE1891387162684B450080E9A5ADAD765E88CB22C64",
+       "02CD05D3F1405F4B38908ACDE3A87711BC15A19927F9B31FC13ADFFE40E438AF"].includes(digest) &&
+      sha256File(source) === digest;
+  } catch { return false; }
+}
+function autostartRestriction(installDir, record, query = spawnSync, sourceDir, observation = {}) {
   const name = supervisorTaskName(installDir).replace("Supervisor", "Tray");
   if (record.runName !== name || typeof record.runValue !== "string" || !record.runValue.trim() ||
       /[\0\r\n]/.test(record.runValue) || (record.previousRunValue != null && typeof record.previousRunValue !== "string")) {
@@ -73,8 +106,13 @@ function autostartRestriction(installDir, record, query = spawnSync) {
   if (lines.length !== 2 || lines[0] !== "HKEY_CURRENT_USER" + key) return unknown;
   // Preserve whitespace in the value. The native transaction rechecks the raw
   // registry string under its lease, including after backup.
-  return lines[1] === "    " + name + "    REG_SZ    " + record.runValue
-    ? null : "Tray autostart differs from the install record. Review recovery before updating.";
+  const prefix = "    " + name + "    REG_SZ    ";
+  if (lines[1] === prefix + record.runValue) return null;
+  if (lines[1].startsWith(prefix) && historicalLoginMatches(installDir, record, lines[1].slice(prefix.length), sourceDir)) {
+    observation.preserveHistoricalLogin = true;
+    return null;
+  }
+  return "Tray autostart differs from the install record. Review recovery before updating.";
 }
 function matchesInstallDirectory(recorded, installDir) {
   if (typeof recorded !== "string" || !path.isAbsolute(recorded)) return false;
@@ -121,8 +159,10 @@ function buildPlan({ installDir, sourceDir, expectedMachineSlug = "" }) {
     }
     changes.push({ name, sourceHash: sha256File(source), targetHash });
   }
+  const observation = {};
+  const restriction = autostartRestriction(installDir, record, spawnSync, sourceDir, observation);
   return { installDir, sourceDir, configPath, recordPath, config, record, installedMap, changes,
-    autostartRestriction: autostartRestriction(installDir, record) };
+    autostartRestriction: restriction, preserveHistoricalLogin: Boolean(observation.preserveHistoricalLogin) };
 }
 function httpJson({ port, method = "GET", pathname = "/api/status", body, timeoutMs = 5000 }) {
   return new Promise((resolve, reject) => {
@@ -224,8 +264,9 @@ async function main(argv = process.argv.slice(2)) {
   console.log(`InstallDir: ${plan.installDir}`);
   console.log(`Changed runtime files: ${plan.changes.length}`);
   for (const change of plan.changes) console.log(` - ${change.name}`);
+  if (plan.preserveHistoricalLogin) console.log("Verified historical Tray launcher. Preserve login for runtime updates only. Uninstall and legacy restore still require review.");
   const restrictions = [];
-  if (kasperskyEndpointSecurityActive()) restrictions.push("Kaspersky Endpoint Security detected. Batch updates are disabled on this computer.");
+  if (kasperskyEndpointSecurityActive()) restrictions.push("Kaspersky Endpoint Security detected. Batch updates are disabled by the DevSpace updater. This check does not report a detection verdict.");
   if (plan.autostartRestriction) restrictions.push(plan.autostartRestriction);
   const applyRestriction = restrictions.join(" ");
   if (args.apply && applyRestriction) throw new Error(applyRestriction);
