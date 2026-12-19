@@ -384,6 +384,102 @@ if ($Once -and (Test-Path -LiteralPath $disableMarker)) { exit 0 }
         $expected = @("register $($entries[0].name)","disable $($entries[0].name)","register $($entries[1].name)","enable $($entries[1].name)","start $($entries[1].name)")
         Assert-InstallTest (($calls -join '|') -eq ($expected -join '|')) 'Valid task backups lost their previously recorded state.'
     }
+    & {
+        $instance = Join-Path $testRoot 'config restore'
+        $backup = Join-Path $instance 'configuration-backups\fixture'
+        [void][IO.Directory]::CreateDirectory("$backup\payload")
+        $names = @('devspace-watchdog.config.json', 'config.json')
+        $files = @(foreach ($name in $names) {
+            [IO.File]::WriteAllText("$instance\$name", 'current')
+            $source = "$backup\payload\pre-install-$name"
+            [IO.File]::WriteAllText($source, 'previous')
+            @{targetName=$name; backupName="pre-install-$name"; sha256=(Get-WatchdogFileSha256 $source)}
+        })
+        $manifest = @{configBackups=$files}
+        foreach ($bad in @($files[0], @{targetName='sub\config.json';backupName='pre-install-config.json';sha256=$files[1].sha256})) {
+            try { [void]@(Get-InstallConfigRestorePlan @{configBackups=@($files[0],$bad)} $backup $instance); throw 'Accepted ambiguous target.' }
+            catch { if ($_.Exception.Message -notmatch 'Duplicate or unsupported') { throw } }
+        }
+        $lock = [IO.File]::Open("$instance\config.json",'Open','Read','Read')
+        try {
+            try { [void]@(Get-InstallConfigRestorePlan $manifest $backup $instance); throw 'Accepted a locked configuration.' }
+            catch [IO.IOException] {}
+        } finally { $lock.Dispose() }
+        $plan = @(Get-InstallConfigRestorePlan $manifest $backup $instance)
+        $safe = New-InstallConfigRestoreBackup $plan $instance
+        $lock = [IO.File]::Open("$safe\restore-config.json",'Open','Read','Read')
+        try {
+            try { Restore-InstallConfigSet $plan $safe; throw 'Expected the second replacement to fail.' }
+            catch { if ($_.Exception.Message -notmatch 'No pending configuration replacements') { throw } }
+        } finally { $lock.Dispose() }
+        Assert-InstallTest ([IO.File]::ReadAllText("$safe\failed-$($names[0])") -ceq 'previous') 'First replacement was not exercised.'
+        foreach ($item in $plan) {
+            Assert-InstallTest ((Get-WatchdogFileSha256 $item.target) -eq $item.sha256) 'Partial restore left a mixed configuration.'
+            Assert-InstallFileAccess $item.target $item.accessSddl
+        }
+        & {
+            $safe = New-InstallConfigRestoreBackup $plan $instance
+            $validate = ${function:Assert-InstallConfigRestoreReady}
+            function Assert-InstallConfigRestoreReady($Plan, $Directory) {
+                & $validate $Plan $Directory
+                if ($Plan.Count -eq 1 -and $Plan[0].name -eq 'config.json') {
+                    [IO.File]::WriteAllText($Plan[0].target, 'late edit')
+                }
+            }
+            try { Restore-InstallConfigSet $plan $safe; throw 'Accepted a concurrent edit.' }
+            catch { if ($_.Exception.Message -notmatch 'Review changed original') { throw } }
+            Assert-InstallTest ([IO.File]::ReadAllText($plan[1].target) -ceq 'late edit') 'Lost an intervening edit.'
+            Assert-InstallTest ([IO.File]::ReadAllText($plan[0].target) -ceq 'current') 'First configuration was not rolled back.'
+        }
+        $plan = @(Get-InstallConfigRestorePlan $manifest $backup $instance)
+        # Exercise the command boundary without touching real login entries or tasks.
+        $spec = Get-InstallSupervisorTaskSpec $instance
+        $manifest += @{installDir=$instance; runName='DevSpaceWatchdogTray-0123456789ab'; runValue='installed'
+            previousRunValue='prior'; supervisorTask=$spec.name; installedFiles=@(); overwrittenFiles=@(); legacyTasks=@()}
+        [IO.File]::WriteAllText("$backup\manifest.json", ($manifest | ConvertTo-Json -Depth 5))
+        [IO.File]::WriteAllText("$instance\devspace-watchdog-bootstrap.ps1", 'param($Mode,$ConfigPath) $fixture.calls += $Mode')
+        $fixture = @{login='installed'; calls=@(); fail=$true; removed=$false}
+        function Get-Item {
+            $key = [pscustomobject]@{}
+            $key | Add-Member ScriptMethod GetValue { $fixture.login }
+            $key | Add-Member ScriptMethod GetValueKind { 'String' }
+            $key | Add-Member ScriptMethod Dispose {}
+            return $key
+        }
+        function Set-ItemProperty { param($LiteralPath,$Name,$Value,$ErrorAction) $fixture.login = $Value }
+        function Get-ScheduledTask {
+            [pscustomobject]@{TaskName=$spec.name; TaskPath='\'; State='Ready'; Triggers=@()
+                Actions=@(@{Execute=$spec.executable;Arguments=$spec.arguments})
+                Principal=@{UserId=$spec.user;LogonType='Interactive';RunLevel='Limited'}
+                Settings=@{Enabled=$true;AllowDemandStart=$true;MultipleInstances='IgnoreNew';ExecutionTimeLimit='PT0S'}}
+        }
+        function Export-ScheduledTask { '<Task/>' }
+        function Unregister-ScheduledTask {
+            if ($fixture.fail) { throw 'fixture removal failure' }
+            $fixture.removed = $true
+        }
+        $restore = Join-Path $PSScriptRoot 'restore-old-watchdog.ps1'
+        $options = @{InstallDir=$instance; BackupPath=$backup; DoNotStartLegacyWatchdog=$true; Confirm=$false}
+        $lock = [IO.File]::Open("$instance\config.json",'Open','Read','Read')
+        try {
+            try { & $restore @options; throw 'Expected lock rejection before stop.' }
+            catch [IO.IOException] {}
+        } finally { $lock.Dispose() }
+        Assert-InstallTest (-not $fixture.calls.Count -and $fixture.login -ceq 'installed' -and -not $fixture.removed) 'Lock changed startup.'
+        try { & $restore @options; throw 'Ignored task removal failure.' }
+        catch { if ($_.Exception.Message -notlike '*fixture removal failure*No pending*') { throw } }
+        Assert-InstallTest ($fixture.login -ceq 'installed' -and -not $fixture.removed) 'Failed cleanup changed startup.'
+        foreach ($item in $plan) {
+            Assert-InstallTest ((Get-WatchdogFileSha256 $item.target) -eq $item.sha256) 'Cleanup failure left changed files.'
+        }
+        $fixture.fail = $false
+        & $restore @options
+        Assert-InstallTest ($fixture.login -ceq 'prior' -and $fixture.removed) 'Retry did not restore startup.'
+        foreach ($item in $plan) {
+            Assert-InstallTest ((Get-WatchdogFileSha256 $item.target) -eq $item.expected) 'Restore did not publish the backup.'
+            Assert-InstallFileAccess $item.target $item.accessSddl
+        }
+    }
     Write-Host 'installer preservation, missing-only runtime reuse, task identity and rollback tests passed.'
 } finally {
     Remove-Variable DevSpaceInstallerTestTask,DevSpaceInstallerTaskEnabled,DevSpaceInstallerTaskWrites,DevSpaceInstallerTaskDenyDisable,DevSpaceInstallerTaskRemoved,DevSpaceInstallerProcesses,DevSpaceInstallerFakeProcess,DevSpaceInstallerRestarts -Scope Global -ErrorAction SilentlyContinue

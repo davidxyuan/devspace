@@ -47,8 +47,11 @@ if (-not $BackupPath) {
 $BackupPath = [System.IO.Path]::GetFullPath($BackupPath)
 $backupRoot = [System.IO.Path]::GetFullPath((Join-Path $InstallDir "configuration-backups"))
 if (-not $BackupPath.StartsWith($backupRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) { throw "Backup path is outside configuration-backups." }
+for ($dir = [IO.DirectoryInfo]::new($BackupPath); $dir -and $dir.FullName -ne $InstallDir.TrimEnd('\'); $dir = $dir.Parent) {
+    if ($dir.Exists -and ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Refusing a redirected backup directory.' }
+}
 $manifestPath = Join-Path $BackupPath "manifest.json"
-if (-not [System.IO.File]::Exists($manifestPath)) { throw "Backup manifest is missing: $manifestPath" }
+if (-not (Test-InstallTransactionFile $manifestPath)) { throw "Backup manifest is missing: $manifestPath" }
 $manifest = [System.IO.File]::ReadAllText($manifestPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
 if ([System.IO.Path]::GetFullPath([string]$manifest.installDir) -ne $InstallDir) { throw "Backup targets another install directory." }
 if ([string]$manifest.runName -notmatch '^DevSpaceWatchdogTray-[a-f0-9]{12}$') { throw "Backup manifest has an invalid Run value name." }
@@ -62,14 +65,7 @@ foreach ($original in $retiredBackups) {
     if (-not [System.IO.File]::Exists($source) -or (Get-RestoreFileSha256 $source) -ne [string]$original.sha256) { throw "Retired file backup is missing or corrupt: $source" }
     if ([System.IO.File]::Exists($target) -and (Get-RestoreFileSha256 $target) -ne [string]$original.sha256) { throw "Retired file was replaced after installation; refusing to overwrite $target." }
 }
-$devspaceConfigName = if ([IO.File]::Exists((Join-Path $InstallDir 'config.jsonc'))) { 'config.jsonc' } else { 'config.json' }
-foreach ($item in @($manifest.configBackups)) {
-    $targetName = [System.IO.Path]::GetFileName([string]$item.targetName)
-    $backupName = [System.IO.Path]::GetFileName([string]$item.backupName)
-    if ($targetName -notin @("devspace-watchdog.config.json", $devspaceConfigName) -or $backupName -ne "pre-install-$targetName") { throw "Backup manifest contains an unsupported configuration target." }
-    $source = Join-Path (Join-Path $BackupPath "payload") $backupName
-    if (-not [System.IO.File]::Exists($source) -or (Get-RestoreFileSha256 $source) -ne [string]$item.sha256) { throw "Configuration backup is missing or corrupt: $targetName" }
-}
+$configPlan = @(Get-InstallConfigRestorePlan $manifest $BackupPath $InstallDir)
 $taskName = [string]$manifest.legacyTaskName
 $taskSnapshots = $manifest.legacyTasks
 if ($taskName -and [string]$manifest.legacyTaskXml) {
@@ -91,6 +87,8 @@ if ($applyRestore -or $WhatIfPreference) {
     $supervisorPlan = Get-InstallSupervisorRemovalPlan $manifest $InstallDir
     $taskPlan = @(Get-InstallLegacyTaskRestorePlan $taskSnapshots $BackupPath $InstallDir)
     if (-not $applyRestore) { return }
+    $safetyPath = New-InstallConfigRestoreBackup $configPlan $InstallDir
+    Write-Host "Current configuration saved and verified at $safetyPath"
     $bootstrap = Join-Path $InstallDir "devspace-watchdog-bootstrap.ps1"
     $launcher = Join-Path $InstallDir "run-devspace-watchdog-tray-hidden.vbs"
     if ([System.IO.File]::Exists($bootstrap)) {
@@ -102,6 +100,8 @@ if ($applyRestore -or $WhatIfPreference) {
     $deadline = [DateTimeOffset]::Now.AddSeconds(10)
     do { $trayStillRunning = Test-RestoreTrayProcessRunning $InstallDir; if ($trayStillRunning) { Start-Sleep -Milliseconds 250 } } while ($trayStillRunning -and [DateTimeOffset]::Now -lt $deadline)
     if ($trayStillRunning) { throw "Tray did not stop within 10 seconds; refusing to restore configuration under a running process." }
+    Assert-InstallConfigRestoreReady $configPlan $safetyPath
+    Assert-InstallTrayAutostart $manifest $runPath
 
     foreach ($original in $retiredBackups) {
         $source = Join-Path (Join-Path $BackupPath "payload") ([string]$original.name)
@@ -112,23 +112,21 @@ if ($applyRestore -or $WhatIfPreference) {
         } else { [System.IO.File]::Copy($source, $target, $false) }
     }
 
-    if ($supervisorPlan) {
-        Remove-InstallSupervisorTask $InstallDir -ExpectedXml $supervisorPlan.expectedXml
-    }
-
-    [void](Set-InstallTrayAutostart $runPath $manifest.runName $manifest.runValue $manifest.previousRunValue)
-
-    $safetyPath = Join-Path $BackupPath ("pre-restore-current-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
-    [void][System.IO.Directory]::CreateDirectory($safetyPath)
-    foreach ($item in @($manifest.configBackups)) {
-        $targetName = [System.IO.Path]::GetFileName([string]$item.targetName)
-        $backupName = [System.IO.Path]::GetFileName([string]$item.backupName)
-        if ($targetName -notin @("devspace-watchdog.config.json", $devspaceConfigName) -or $backupName -ne "pre-install-$targetName") { throw "Backup manifest contains an unsupported configuration target." }
-        $source = Join-Path (Join-Path $BackupPath "payload") $backupName
-        if (-not [System.IO.File]::Exists($source) -or (Get-RestoreFileSha256 $source) -ne [string]$item.sha256) { throw "Configuration backup is missing or corrupt: $targetName" }
-        $target = Join-Path $InstallDir $targetName
-        if ([System.IO.File]::Exists($target)) { [System.IO.File]::Copy($target, (Join-Path $safetyPath $targetName), $false) }
-        [System.IO.File]::Copy($source, $target, $true)
+    if ($supervisorPlan) { Wait-InstallSupervisorTaskStopped $InstallDir }
+    $changes = @(Restore-InstallConfigSet $configPlan $safetyPath)
+    $loginChanged = $false
+    try {
+        $loginChanged = Set-InstallTrayAutostart $runPath $manifest.runName $manifest.runValue $manifest.previousRunValue
+        if ($supervisorPlan) {
+            Remove-InstallSupervisorTask $InstallDir -ExpectedXml $supervisorPlan.expectedXml
+        }
+    } catch {
+        $failure = $_.Exception.Message
+        if ($loginChanged) {
+            try { [void](Set-InstallTrayAutostart $runPath $manifest.runName $manifest.previousRunValue $manifest.runValue) }
+            catch { $failure += " Login rollback needs review: $($_.Exception.Message)" }
+        }
+        Undo-InstallConfigSet $changes $safetyPath $failure
     }
 
     $legacyPollerDisableMarker = Join-Path $InstallDir "legacy-watchdog-poller.disabled"
@@ -155,7 +153,7 @@ if ($applyRestore -or $WhatIfPreference) {
         if ($missing.Count) { Write-Warning "Legacy watchdog was started, but these configured listener ports are not yet ready: $($missing -join ', ')" }
     }
     Write-Host "Pre-Tray configuration restored from $BackupPath"
-    Write-Host "Tray autostart is disabled and the Tray process was stopped."
+    Write-Host "Tray was stopped. The previous login setting was restored."
     Write-Host "Current files before restore: $safetyPath"
     } finally { Exit-StackOperation $restoreLease }
 }

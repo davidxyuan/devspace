@@ -482,7 +482,7 @@ function Copy-InstallPrivateFile([string]$Source, [string]$Destination, [string]
     [IO.File]::Copy($Source, $Destination, $true)
 }
 
-function New-InstallBackupDirectory([string]$InstallDir, [ValidateSet('stack-install','runtime-update')][string]$Kind) {
+function New-InstallBackupDirectory([string]$InstallDir, [ValidateSet('stack-install','runtime-update','legacy-restore')][string]$Kind) {
     $parent = [IO.Directory]::CreateDirectory((Join-Path $InstallDir 'configuration-backups'))
     if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing a redirected backup directory.' }
     $prefix = if ($Kind -eq 'runtime-update') { $Kind + '-' + (Get-Date -Format 'yyyyMMdd-HHmmss') } else { $Kind }
@@ -668,6 +668,141 @@ function Restore-InstallTransactionFile($Item) {
         [IO.File]::Move($target, $recovery)
     }
     Write-Warning "Rollback preserved the displaced file at $recovery"
+}
+
+# Legacy recovery may replace two live configuration files. Read the full
+# set in preview and retain a verified private copy before stopping Tray.
+function Get-InstallConfigRestorePlan($Manifest, [string]$BackupPath, [string]$InstallDir) {
+    $seen = @{}
+    $configName = if (Test-InstallTransactionFile (Join-Path $InstallDir 'config.jsonc')) { 'config.jsonc' } else { 'config.json' }
+    foreach ($entry in @($Manifest.configBackups)) {
+        $name = $entry.targetName
+        if ($name -isnot [string] -or $name -cnotin @('devspace-watchdog.config.json',$configName) -or
+            -not [object]::Equals($entry.backupName,"pre-install-$name") -or $seen.ContainsKey($name)) {
+            throw 'Duplicate or unsupported configuration target in restore manifest.'
+        }
+        $seen[$name] = $true
+        $target = Join-Path $InstallDir $name
+        $payload = Join-Path $BackupPath 'payload'
+        if ([IO.File]::GetAttributes($payload) -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing a redirected backup payload.' }
+        $source = Join-Path $payload $entry.backupName
+        if ($entry.sha256 -isnot [string] -or $entry.sha256 -notmatch '^[0-9a-f]{64}\z' -or
+            -not (Test-InstallTransactionFile $source) -or (Get-WatchdogFileSha256 $source) -ne $entry.sha256) {
+            throw "Configuration backup is missing or corrupt: $name"
+        }
+        $exists = Test-InstallTransactionFile $target
+        if ($exists) { [IO.File]::Open($target, 'Open', 'Read', 'None').Dispose() }
+        [pscustomobject]@{
+            name=$name; source=$source; expected=$entry.sha256; target=$target; existed=$exists
+            sha256=$(if ($exists) { Get-WatchdogFileSha256 $target })
+            accessSddl=$(if ($exists) { (Get-Acl -LiteralPath $target -ErrorAction Stop).GetSecurityDescriptorSddlForm('Access') })
+        }
+    }
+}
+
+function Assert-InstallConfigRestoreReady($Plan, [string]$Directory) {
+    foreach ($item in $Plan) {
+        if ($item.name -ceq 'config.json' -and (Test-InstallTransactionFile (Join-Path (Split-Path $item.target -Parent) 'config.jsonc'))) {
+            throw 'Active DevSpace configuration changed to config.jsonc.'
+        }
+        if ((Test-InstallTransactionFile $item.target) -ne $item.existed) { throw "Configuration presence changed: $($item.name)" }
+        if ($item.existed) {
+            Assert-InstallFileAccess $item.target $item.accessSddl
+            [IO.File]::Open($item.target, 'Open', 'Read', 'None').Dispose()
+            if ((Get-WatchdogFileSha256 $item.target) -ne $item.sha256) { throw "Configuration changed: $($item.name)" }
+            $saved = Join-Path $Directory $item.name
+            if (-not (Test-InstallTransactionFile $saved) -or (Get-WatchdogFileSha256 $saved) -ne $item.sha256) {
+                throw "Safety copy changed: $($item.name)"
+            }
+        }
+        $staged = Join-Path $Directory "restore-$($item.name)"
+        if (-not (Test-InstallTransactionFile $staged) -or (Get-WatchdogFileSha256 $staged) -ne $item.expected) {
+            throw "Staged configuration changed: $($item.name)"
+        }
+    }
+}
+
+function New-InstallConfigRestoreBackup($Plan, [string]$InstallDir) {
+    $directory = New-InstallBackupDirectory $InstallDir 'legacy-restore'
+    foreach ($item in $Plan) {
+        if ($item.existed) { Copy-InstallPrivateFile $item.target (Join-Path $directory $item.name) }
+        Copy-InstallPrivateFile $item.source (Join-Path $directory "restore-$($item.name)")
+    }
+    $index = [pscustomobject]@{schemaVersion=1;installDir=$InstallDir;files=@($Plan)}
+    [IO.File]::WriteAllText((Join-Path $directory 'config-restore.json'), ($index | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
+    Assert-InstallConfigRestoreReady $Plan $directory
+    return $directory
+}
+
+function Undo-InstallConfigSet($Changes, [string]$Directory, [string]$Failure) {
+    $pending = @()
+    foreach ($change in $Changes) {
+        $item = $change.item
+        try {
+            if ($change.published) {
+                # Only withdraw our own version. Put an intervening edit back as found.
+                $failed = Join-Path $Directory "failed-$($item.name)"
+                [IO.File]::Move($item.target, $failed)
+                try {
+                    Assert-InstallFileAccess $failed $item.accessSddl
+                    if (-not (Test-InstallTransactionFile $failed) -or (Get-WatchdogFileSha256 $failed) -ne $item.expected) {
+                        throw "Later edit retained: $($item.name)"
+                    }
+                } catch { [IO.File]::Move($failed, $item.target); throw }
+            }
+            if ($change.original) { [IO.File]::Move($change.original, $item.target) }
+            if ((Test-InstallTransactionFile $item.target) -ne $item.existed -or
+                ($item.existed -and (Get-WatchdogFileSha256 $item.target) -ne $item.sha256)) {
+                throw "Review changed original: $($item.name)"
+            }
+            if ($item.existed) { Assert-InstallFileAccess $item.target $item.accessSddl }
+        } catch { $pending += $_.Exception.Message }
+    }
+    if ($pending.Count) { throw "$Failure. Configuration rollback needs review: $($pending -join ', '). Safety copies: $Directory" }
+    throw "Configuration restore failed: $Failure. No pending configuration replacements. Safety copies: $Directory"
+}
+
+function Restore-InstallConfigSet($Plan, [string]$Directory) {
+    Assert-InstallConfigRestoreReady $Plan $Directory
+    $changes = @()
+    try {
+        foreach ($item in $Plan) {
+            if ($item.existed -and $item.sha256 -eq $item.expected) { continue }
+            Assert-InstallConfigRestoreReady @($item) $Directory
+            $stage = Join-Path $Directory "restore-$($item.name)"
+            $change = [pscustomobject]@{item=$item;original=$null;published=$false}
+            if ($item.existed) {
+                # Claim the actual file, retain its ACL and never overwrite a new arrival.
+                $held = Join-Path $Directory "held-$($item.name)"
+                $previous = Join-Path $Directory "displaced-$($item.name)"
+                if (Test-InstallTransactionFile $previous) { throw "Restore directory already used: $Directory" }
+                [IO.File]::Move($item.target, $held)
+                $change.original = $held
+                $changes = @($change) + $changes
+                Assert-InstallFileAccess $held $item.accessSddl
+                if (-not (Test-InstallTransactionFile $held) -or (Get-WatchdogFileSha256 $held) -ne $item.sha256) {
+                    throw "Configuration changed: $($item.name)"
+                }
+                # Windows recalculates inherited rules in the replacement file's parent.
+                $local = "$($item.target).$([guid]::NewGuid().ToString('N')).tmp"
+                [IO.File]::Move($stage, $local)
+                try { [IO.File]::Replace($local, $held, $previous) }
+                finally {
+                    if ([IO.File]::Exists($previous)) { $change.original = $previous }
+                    if ([IO.File]::Exists($local)) { [IO.File]::Move($local, $stage) }
+                }
+                if ((Get-WatchdogFileSha256 $previous) -ne $item.sha256) { throw "Concurrent edit: $($item.name)" }
+                $stage = $held
+            } else { $changes = @($change) + $changes }
+            Assert-InstallFileAccess $stage $item.accessSddl
+            if ((Get-WatchdogFileSha256 $stage) -ne $item.expected) { throw "Staged configuration changed: $($item.name)" }
+            [IO.File]::Move($stage, $item.target)
+            $change.published = $true
+            Assert-InstallFileAccess $item.target $item.accessSddl
+            if ((Get-WatchdogFileSha256 $item.target) -ne $item.expected) { throw "Restored content changed: $($item.name)" }
+        }
+        return $changes
+    } catch { Undo-InstallConfigSet $changes $Directory $_.Exception.Message }
 }
 
 function Undo-InstallTransaction($Transaction) {

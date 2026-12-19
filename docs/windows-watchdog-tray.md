@@ -534,6 +534,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
 
 Before stopping the Tray, the recovery command checks the recorded login command and verifies the hashes and ownership of all legacy task definitions it will restore. A changed login command or invalid task backup requires investigation. Normal uninstall performs the same checks for the tasks it will restore.
 
+Use `-WhatIf` to check the configuration targets and backup hashes without stopping Tray. Close editors holding configuration files open. A real restore first saves and verifies the current files under a private `configuration-backups\legacy-restore-<id>` directory. Keep that directory private because the files can contain credentials. The original installation backup stays intact.
+
+The command replaces the configuration before changing login or removing the supervisor task. If a replacement or either startup change fails, it attempts to undo its own changes and reports any conflict. Inspect the printed safety directory and live files before retrying. Tray may still be stopped. This protection does not undo the later startup of legacy tasks or processes, restore databases, or roll back a full stack upgrade.
+
 Run either command with `-WhatIf` while the Tray is running. Both previews check the login entry, the recorded supervisor task and the legacy tasks selected for recovery. A supervisor recorded for another installation, an unexpected action or account, or a failed scheduler query stops recovery before the Tray is asked to exit. Review any conflict and repeat the preview. Keep a changed login command and the original receipt for comparison. A command matching a newer installer can still differ from the original receipt.
 
 The supervisor must allow manual starts and use the default working directory. For minute recovery, its daily trigger must already be active from local midnight with no end date or random delay. The installer still recognizes older supervisor tasks that lack a trigger. Review unexpected settings in Task Scheduler before proceeding.
