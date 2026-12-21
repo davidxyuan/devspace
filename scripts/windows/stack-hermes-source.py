@@ -23,6 +23,18 @@ def check(server_path, agent_root):
         if not module_path.is_relative_to(agent_root):
             raise RuntimeError(f'{name} was loaded outside the selected Agent source.')
         modules[name] = str(module_path)
+    # Web history loads extra Agent dependencies only when reading a user turn.
+    # Exercise the same compacted-history path in a new database, never a profile.
+    import hermes_state
+    if Path(hermes_state.__file__).resolve(strict=True) != agent_root / 'hermes_state.py':
+        raise RuntimeError('Hermes history was loaded outside the selected Agent source.')
+    with tempfile.TemporaryDirectory(prefix='hermes-history-') as folder:
+        with hermes_state.SessionDB(db_path=Path(folder) / 'state.db') as db:
+            db.create_session('probe', 'webui')
+            db.append_message('probe', 'user', 'history probe')
+            rows = db.get_messages('probe', include_compacted=True, limit=1)
+            if [(row['role'], row['content']) for row in rows] != [('user', 'history probe')]:
+                raise RuntimeError('Hermes web history readback did not match the saved message.')
     # Matching metadata alone is insufficient: legacy discovery can pick another home in production.
     os.environ['HERMES_AGENT_ROOT'] = ''
     try:

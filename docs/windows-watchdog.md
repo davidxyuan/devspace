@@ -432,9 +432,13 @@ registers `DevSpaceNgrokWatchdogUserPoller` with `RunLevel: Limited`. It deploys
 %USERPROFILE%\.devspace\run-hermes-gpt.cmd
 ```
 
-When `Hermes` is selected, the installer also checks for Hermes Agent. If it is
-missing, it runs the official Windows installer and skips the interactive setup
-wizard; configure Hermes credentials separately after install.
+When Hermes is selected, Setup checks the selected Agent with the actual
+Hermes GPT Python environment before stopping services. The check stores one
+user message in a disposable database and reads it back with compacted history
+included, as the web UI does. If this fails, preserve the running installation.
+Check that the staged Agent includes its matching dependencies or that the
+paired Python environment supplies them. An Agent source archive alone does
+not include its virtual environment. Configure Hermes credentials separately.
 
 In standard-user mode, the task is registered through `schtasks.exe` and runs
 the action selected by `-TaskLauncher` every minute. `Vbs` runs

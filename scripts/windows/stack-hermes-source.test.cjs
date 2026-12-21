@@ -12,12 +12,45 @@ try {
   const code = `import os, types\nfrom pathlib import Path\ndef find_hermes_root():\n    value=os.environ['HERMES_AGENT_ROOT']\n    if not value: raise RuntimeError('invalid explicit source')\n    return Path(value).resolve()\nHERMES_ROOT=find_hermes_root()\nfor name in ('file_tools','memory_tool','terminal_tool'):\n    globals()[name]=types.SimpleNamespace(__file__=str(HERMES_ROOT/(name+'.py')))\ndef require_imports(): pass\nPath(os.environ['HERMES_HOME'],'import-created').touch()\nassert os.environ['USERPROFILE'] != ${JSON.stringify(home)}\nassert 'HERMES_GPT_OWNER_ACTIVE' not in os.environ\n`;
   for (const name of ["file_tools", "memory_tool", "terminal_tool"]) fs.writeFileSync(path.join(agent, name + ".py"), "");
   const run = (...args) => spawnSync(python, [path.join(__dirname, "stack-hermes-source.py"), server, agent, ...args], { encoding: "utf8", timeout: 40000, windowsHide: true, env: { ...process.env, HERMES_HOME: home, USERPROFILE: home, LOCALAPPDATA: path.join(home, "AppData", "Local"), HERMES_GPT_OWNER_ACTIVE: "1" } });
-  fs.writeFileSync(server, code + "\nimport sys\nassert sys.dont_write_bytecode\nassert os.environ['HERMES_DISABLE_LAZY_INSTALLS']=='1'\n");
+  const state = path.join(agent, "hermes_state.py");
+  const history = `from pathlib import Path
+class SessionDB:
+    def __init__(self, db_path):
+        assert not Path(db_path).exists()
+        Path(db_path).touch()
+    def __enter__(self): return self
+    def __exit__(self, *exc): pass
+    def create_session(self, sid, source):
+        assert source == 'webui'
+        self.sid = sid
+    def append_message(self, sid, role, content):
+        assert sid == self.sid and role == 'user'
+        self.row = {'role': role, 'content': content}
+    def get_messages(self, sid, *, include_compacted, limit):
+        assert sid == self.sid and include_compacted and limit == 1
+        return [self.row]
+`;
+  fs.writeFileSync(state, history);
+  const selected = code + "\nimport sys\nassert sys.dont_write_bytecode\nassert os.environ['HERMES_DISABLE_LAZY_INSTALLS']=='1'\nsys.path.insert(0,str(HERMES_ROOT))\nfrom hermes_state import SessionDB\n";
+  fs.writeFileSync(server, selected);
   let result = run();
   assert.equal(result.status, 0, result.stderr);
   assert.equal(JSON.parse(result.stdout).agentRoot.toLowerCase(), fs.realpathSync.native(agent).toLowerCase());
   assert.deepEqual(fs.readdirSync(home), [], "probe touched real user data");
-  fs.writeFileSync(path.join(agent, "hermes_state.py"), "");
+  fs.writeFileSync(state, history.replace("return [self.row]", "raise ImportError('missing history dependency')"));
+  result = run();
+  assert.notEqual(result.status, 0, "preflight accepted a broken web history reader");
+  assert.match(result.stderr, /missing history dependency/);
+  fs.writeFileSync(state, history.replace("return [self.row]", "return []"));
+  result = run();
+  assert.notEqual(result.status, 0, "preflight accepted a missing message");
+  assert.match(result.stderr, /history readback/);
+  fs.writeFileSync(state, history);
+  fs.writeFileSync(server, selected + "\nimport hermes_state\nhermes_state.__file__=__file__\n");
+  result = run();
+  assert.notEqual(result.status, 0, "preflight accepted a different history implementation");
+  assert.match(result.stderr, /history was loaded outside the selected Agent source/);
+  fs.writeFileSync(server, selected);
   const legacy = path.join(home, "hermes-agent");
   fs.symlinkSync(agent, legacy, "junction");
   result = run("--legacy-home", home);
@@ -29,7 +62,7 @@ try {
   assert.notEqual(result.status, 0, "repair guessed between two different Agent sources");
   assert.match(result.stderr, /Legacy Hermes profile has a different Agent source/);
   assert.ok(result.stderr.includes(legacy));
-  fs.writeFileSync(server, code + "\ndef find_hermes_root(): return HERMES_ROOT\n");
+  fs.writeFileSync(server, selected + "\ndef find_hermes_root(): return HERMES_ROOT\n");
   result = run();
   assert.notEqual(result.status, 0, "legacy discovery must not pass just because it found the same root");
   assert.match(result.stderr, /does not reject an invalid explicit Agent source/);
@@ -68,7 +101,7 @@ try {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
   }
   assert(exited, 'fixture descendant did not exit naturally before cleanup');
-  console.log("Hermes source probe: explicit selection, imports, fail-closed discovery and isolated data passed.");
+  console.log("Hermes source probe: explicit selection, imports, history readback, fail-closed discovery and isolated data passed.");
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
 }
