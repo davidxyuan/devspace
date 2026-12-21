@@ -261,7 +261,7 @@ async function main(argv = process.argv.slice(2)) {
   if (!["string", "number"].includes(typeof setting) || !/^\+?\d+$/.test(String(setting).trim()) || port < 1 || port > 65535) {
     throw new Error("Dashboard Port must be an integer from 1 through 65535.");
   }
-  await stableHealth(port, args.allowHermesBusy);
+  const health = await stableHealth(port, args.allowHermesBusy);
   // Only the native transaction can verify Windows publisher trust and hold the files open.
   const catalog = fs.existsSync(path.join(__dirname, "devspace-watchdog-runtime.cat"));
   if (catalog && !plan.autostartRestriction) {
@@ -274,7 +274,12 @@ async function main(argv = process.argv.slice(2)) {
   for (const change of plan.changes) console.log(` - ${change.name}`);
   if (plan.preserveHistoricalLogin) console.log("Verified historical Tray launcher. Preserve login for runtime updates only. Uninstall and legacy restore still require review.");
   const restrictions = [];
-  if (kasperskyEndpointSecurityActive()) restrictions.push("Kaspersky Endpoint Security detected. Batch updates are disabled without an approved signed runtime catalog. This is a DevSpace policy check.");
+  if (kasperskyEndpointSecurityActive()) restrictions.push("Kaspersky Endpoint Security detected. Batch updates are disabled without an approved signed runtime catalog. DevSpace requires this for batch changes. No file verdict was queried.");
+  const router = health?.services?.router;
+  if (!args.apply && plan.changes.some(x => x.name === "mcp-router.cjs") && router?.enabled &&
+      !/^[a-f0-9]{32}$/.test(router.connections?.shutdownId)) {
+    restrictions.push("The running Router lacks confirmed graceful shutdown. Keep it running.");
+  }
   if (plan.autostartRestriction) restrictions.push(plan.autostartRestriction);
   const applyRestriction = restrictions.join(" ");
   if (args.apply && applyRestriction) throw new Error(applyRestriction);

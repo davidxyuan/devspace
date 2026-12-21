@@ -607,15 +607,17 @@ function Invoke-ManualServiceAction([string]$Action, [string]$Service) {
         return [pscustomobject]@{ success=$true; results=@() }
     }
     $targets = if ($Service -eq "all") { @($script:WatchdogServiceNames | Where-Object { Test-WatchdogServiceEnabled $_ $script:config }) } elseif ($Service -in $script:WatchdogServiceNames) { @($Service) } else { throw "Unknown service." }
-    if ($Action -in @("stop", "keep_stopped")) { $targets = @($targets | Sort-Object { [Array]::IndexOf(@("ngrok","router","hermes","devspace"), $_) }) }
+    if ($Action -in @("stop", "keep_stopped")) { $targets = @($targets | Sort-Object { [Array]::IndexOf(@("router","ngrok","hermes","devspace"), $_) }) }
     else { $targets = @($targets | Sort-Object { [Array]::IndexOf(@("devspace","hermes","router","ngrok"), $_) }) }
+    if ('router' -in $targets -and $Action -in @('stop','keep_stopped','restart')) {
+        Assert-WatchdogRouterCanStop $script:config $ConfigPath
+    }
     $results = @()
     foreach ($target in $targets) {
-        if ($Action -in @("start", "restart", "retry")) { Set-WatchdogDesiredState $script:state $target "running" }
-        if ($Action -in @("stop", "keep_stopped")) { Set-WatchdogDesiredState $script:state $target "stopped_by_user" }
-    }
-    Save-WatchdogState $script:statePath $script:state
-    foreach ($target in $targets) {
+        if ($Action -in @("start", "restart", "retry")) {
+            Set-WatchdogDesiredState $script:state $target "running"
+            Save-WatchdogState $script:statePath $script:state
+        }
         $health = Get-ServiceFromSnapshot $target
         $result = switch ($Action) {
             "start" {
@@ -635,9 +637,14 @@ function Invoke-ManualServiceAction([string]$Action, [string]$Service) {
                 else { Restart-WatchdogManagedService $target $ConfigPath $script:config }
             }
         }
+        if ($result.success -and $Action -in @("stop", "keep_stopped")) {
+            Set-WatchdogDesiredState $script:state $target "stopped_by_user"
+            Save-WatchdogState $script:statePath $script:state
+        }
         $results += [pscustomobject]@{ service=$target; success=[bool]$result.success; error=[string](Get-WatchdogProperty $result "error" "") }
         Write-WatchdogEvent $script:stateDir $script:config $target "manual_action" "user request" $Action $(if ($result.success) { "complete" } else { $result.error })
         if ($result.success -and $Action -in @("start", "restart", "retry")) { Request-ImmediatePublicProbe "manual_$Action`:$target" }
+        if ($target -eq 'router' -and -not $result.success) { break }
     }
     Save-WatchdogState $script:statePath $script:state
     return [pscustomobject]@{ success=(@($results | Where-Object { -not $_.success }).Count -eq 0); results=$results }
@@ -653,6 +660,7 @@ function Invoke-ConfigApply($InputObject) {
     $newConfigActive = $false
     try {
         $result = Set-WatchdogConfiguration $ConfigPath $InputObject
+        if ('router' -in $result.impact.requiresServiceRestart) { Assert-WatchdogRouterCanStop $oldConfig $ConfigPath }
         foreach ($service in @("ngrok", "router", "devspace", "hermes")) {
             if ($service -notin @($result.impact.requiresServiceRestart) -or -not (Test-WatchdogServiceEnabled $service $oldConfig)) { continue }
             $stop = Stop-WatchdogManagedService $service $oldConfig
@@ -714,6 +722,7 @@ function Invoke-ConfigRollback([string]$BackupId) {
     try {
         $restored = Restore-WatchdogConfigurationBackup $ConfigPath $BackupId
         $rollbackImpact = New-WatchdogConfigImpact $oldConfig (Get-WatchdogEditableConfig $restored.config)
+        if ('router' -in $rollbackImpact.requiresServiceRestart) { Assert-WatchdogRouterCanStop $oldConfig $ConfigPath }
         foreach ($service in @("ngrok", "router", "devspace", "hermes")) {
             if ($service -notin @($rollbackImpact.requiresServiceRestart) -or -not (Test-WatchdogServiceEnabled $service $oldConfig)) { continue }
             $stop = Stop-WatchdogManagedService $service $oldConfig

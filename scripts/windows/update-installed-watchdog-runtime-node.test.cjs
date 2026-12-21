@@ -209,6 +209,7 @@ async function delegationChecks() {
       health: async port => {
         assert.equal(port, scenario === "preview" ? 18777 : 8777);
         if (scenario === "health") throw new Error("fixture unhealthy");
+        if (scenario === "guarded-preview") return {services:{router:{enabled:true, connections:{}}}};
       },
       guarded: () => scenario.startsWith("catalog-") || scenario === "guard" || scenario === "guarded-preview",
     };
@@ -246,7 +247,7 @@ async function delegationChecks() {
       assert.equal(result.routerRestartRequired, true);
       assert.equal(invocations.length, 0);
       if (scenario !== "preview") {
-        if (scenario === "guarded-preview") assert.match(messages.at(-1), /Kaspersky.*disabled/);
+        if (scenario === "guarded-preview") assert.match(messages.at(-1), /Kaspersky.*disabled.*graceful shutdown/);
         assert.match(messages.at(-1), /autostart mismatch/);
         assert.doesNotMatch(messages.join("\n"), /Re-run with --apply/i);
       } else assert.match(messages.at(-1), /Re-run with --apply/);

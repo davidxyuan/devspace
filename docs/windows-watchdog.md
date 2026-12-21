@@ -468,6 +468,11 @@ does not change endpoint protection or establish a verdict on any file.
 Keep the current installation if the preview reports a restriction or a
 security event needs review.
 
+The catalog policy belongs to the DevSpace batch updater. Its presence check
+cannot tell whether endpoint protection blocked a particular file. Local
+previews, Router tests and rollback rehearsals on copies need no publisher
+or machine approval. Keep these results separate from deployment acceptance.
+
 For an approved distribution, put `devspace-watchdog-runtime.cat` beside the
 two updater scripts in the released `scripts/windows` directory. The catalog
 must cover exactly the 14 runtime files listed by the updater and both
@@ -529,14 +534,24 @@ still use the original Router process. A failure at this point triggers the
 existing file, receipt and task rollback. It rechecks service health after
 restoration. A failed recheck requires attention even if file recovery succeeded.
 
-When the Router script changes and the Router is enabled, the runtime updater
-checks for a single matching listener with zero active requests before backup.
-It checks again under the service lock before stopping that Router. A new
-process, changed configuration, active stream or missing request count blocks
-the restart. Idle sockets alone are harmless. Schedule a quiet maintenance
-window because new requests can arrive after the last check. If the second
-check fails, the files have already changed. Keep the reported backup and
-verify the running version before resuming. A disabled Router stays stopped.
+The Windows watchdog starts the Router with a private local control directory
+restricted to the launching account. Its access rules deny network logons.
+The Router accepts no shutdown command over HTTP. An instance id binds a
+short-lived request to one running process. The Router checks active requests
+again when it claims the request. A busy Router keeps streaming. The watchdog
+requires an acknowledgment and a clean exit before starting a replacement.
+If an existing Router lacks this capability, keep it running until a normal
+maintenance shutdown. Replacing a file cannot change the running process.
+
+With an enabled Router and a changed Router script, the updater verifies the
+listener, configuration, control directory and zero active requests before
+backup. It rechecks identity and activity at the switch. If the original
+Router refuses to exit, rollback can restore the files and leave it running.
+If launch fails with no process or listener left, rollback can restart the
+restored Router. A different running Router, unknown listener or changed
+configuration requires manual review. Keep the reported backup. A disabled
+Router stays stopped. These checks cover the managed watchdog and runtime
+updater only. Legacy installers have separate lifecycle behavior.
 
 Keep this directory with the machine. It covers the runtime transaction only.
 Preserve configuration, credentials, databases and Hermes data separately.

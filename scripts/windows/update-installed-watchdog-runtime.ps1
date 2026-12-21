@@ -84,7 +84,7 @@ $lease = $null
 $releaseHandles = [Collections.Generic.List[IO.FileStream]]::new()
 try {
 $applyRestriction = if (Test-UpdateKasperskyEndpointSecurity) {
-    'Kaspersky Endpoint Security detected. Batch updates are disabled without an approved signed runtime catalog. This is a DevSpace policy check.'
+    'Kaspersky Endpoint Security detected. Batch updates are disabled without an approved signed runtime catalog. DevSpace requires this for batch changes. No file verdict was queried.'
 }
 if ($RequireSignedCatalog -or [IO.File]::Exists((Join-Path $PSScriptRoot 'devspace-watchdog-runtime.cat'))) {
     try {
@@ -282,12 +282,16 @@ function Assert-UpdateServiceHealth($Snapshot) {
         if (-not (Test-UpdateServiceAcceptable $name $service)) { throw "$name did not report an acceptable service state." }
     }
 }
-function Wait-UpdateServiceHealth {
+function Wait-UpdateServiceHealth([int]$ExpectedRouterPid = 0) {
     $deadline = [DateTimeOffset]::UtcNow.AddSeconds($StartupTimeoutSeconds)
     do {
         try {
             $snapshot = Get-WatchdogHealthSnapshot $configPath
             Assert-UpdateServiceHealth $snapshot
+            if ($ExpectedRouterPid -and ($snapshot.services.router.pid -ne $ExpectedRouterPid -or
+                $snapshot.services.router.connections.shutdownId -cnotmatch '^[a-f0-9]{32}$')) {
+                throw 'Replacement Router did not take ownership of its listener.'
+            }
             # Give an explicitly permitted busy Hermes transport time to become fully healthy.
             $hermes = Get-WatchdogProperty $snapshot.services 'hermes' $null
             if (-not $hermes.enabled -or $hermes.healthy -or [DateTimeOffset]::UtcNow -ge $deadline) { return }
@@ -299,16 +303,44 @@ function Wait-UpdateServiceHealth {
 }
 function Confirm-UpdatedServices([bool]$RouterChanged, [string]$BackupDirectory, $RouterPlan) {
     try {
+        $expectedOwner = 0
         if ($RouterChanged) {
             if (-not $RouterPlan.identity -or $RouterPlan.configPath -cne $configPath) { throw 'Missing Router restart plan.' }
             $liveConfig = Read-WatchdogJson $configPath
             $restart = Restart-WatchdogManagedService 'router' $configPath $liveConfig -RouterPlan $RouterPlan
             if (-not $restart.success) { throw "Router restart failed: $($restart.error)" }
+            $expectedOwner = [int]$restart.pid
+            if ($expectedOwner -le 0) { throw 'Missing replacement Router identity.' }
         }
-        Wait-UpdateServiceHealth
+        Wait-UpdateServiceHealth -ExpectedRouterPid $expectedOwner
     } catch {
         throw "Runtime files were updated, but service verification failed: $($_.Exception.Message) Backup: $BackupDirectory"
     }
+}
+function Get-UpdateRouterRecovery($Config, $Plan) {
+    if (-not $Plan.configHash -or (Get-WatchdogFileSha256 $Plan.configPath) -cne $Plan.configHash) {
+        throw 'Router configuration changed. Review the backup before recovery.'
+    }
+    $directory = Get-WatchdogRouterControlDirectory $Config.stateDir
+    $instance = $Plan.identity.Split('/')[-1]
+    if (Get-ChildItem -LiteralPath $directory -Filter "stop-$instance-*.accepted" -Force -ErrorAction Stop) {
+        throw 'Router shutdown was accepted but exit is unconfirmed. Inspect the original process before recovery.'
+    }
+    $inventory = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+    $layer = Get-WatchdogProcessLayer 'router' $Config $inventory
+    if ($layer.identityConflict) { throw 'Unrecognized Router listener. Keep both versions for review.' }
+    if (-not $layer.processFound) {
+        $listeners = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
+        if ($Config.routerPort -in $listeners.Port) { throw 'Router port still in use.' }
+        return $true
+    }
+    # Restoring files while a different Router is running would mix versions.
+    $identity = "$(Get-WatchdogTransportIdentity $layer)/$($Config.routerPort)/"
+    if ($layer.managedPids.Count -ne 1 -or -not $layer.listenerFound -or
+        -not $Plan.identity.StartsWith($identity, [StringComparison]::Ordinal)) {
+        throw 'Different Router running. Keep both versions for review.'
+    }
+    return $false
 }
 function Get-UpdateStableHealth([int]$Attempts = 8, [int]$DelayMilliseconds = 750) {
     $consecutiveHealthy = 0
@@ -374,7 +406,7 @@ foreach ($name in $backendFiles) {
     $target = Join-Path $InstallDir $name
     if (-not [IO.File]::Exists($target) -and $name -ne 'devspace-watchdog-legacy.ps1') { throw "Installed backend file is missing: $name" }
 }
-[void](Get-UpdateStableHealth)
+$preflight = Get-UpdateStableHealth
 
 $changes = @()
 $backendHashes = @{}
@@ -418,6 +450,10 @@ if (-not $changes.Count) {
     return
 }
 if (-not $Apply) {
+    if ('mcp-router.cjs' -in $changes.name -and $preflight.services.router.enabled -and
+        $preflight.services.router.connections.shutdownId -cnotmatch '^[a-f0-9]{32}$') {
+        $applyRestriction = ("$applyRestriction The running Router lacks confirmed graceful shutdown. Keep it running.").Trim()
+    }
     if ($applyRestriction) { Write-Host "Preview only. $applyRestriction" }
     else { Write-Host 'Preview only. Re-run with -Apply to update this verified installation.' }
     return
@@ -432,6 +468,7 @@ if ($routerChanged) {
         configPath=$configPath; configHash=$plannedConfigHash
         identity=Get-WatchdogIdleRouterIdentity $config $configPath @(Get-CimInstance Win32_Process -ErrorAction Stop)
     }
+    [void](Get-WatchdogRouterControlDirectory $config.stateDir)
 }
 if (-not $plannedConfigHash -or (Get-WatchdogFileSha256 $configPath) -cne $plannedConfigHash) { throw 'Configuration changed before backup.' }
 $backupSet = New-UpdateBackup -InstallDir $InstallDir -SourceDir $SourceDir -Changes $changes -MachineSlug $config.machineSlug -PlannedConfigHash $plannedConfigHash `
@@ -447,6 +484,7 @@ if ((Get-WatchdogFileSha256 $recordPath) -cne $plannedRecordHash) { throw 'Insta
 
 $rolesStopped = $false
 try {
+    $switchAttempted = $false
     $addedFiles = @{}
     $updatedRecordHash = $null
     $sourceBootstrap = Join-Path $SourceDir 'devspace-watchdog-bootstrap.ps1'
@@ -481,10 +519,15 @@ try {
     if (-not (Wait-UpdateRolesReady ([int](Get-WatchdogControlSettings $config).dashboardPort))) { throw 'Updated Host/Tray/Supervisor did not become ready in time.' }
     # Check the services while the previous Router is still available for rollback.
     Wait-UpdateServiceHealth
+    if ($routerChanged) {
+        $switchAttempted = $true
+        Confirm-UpdatedServices -RouterChanged $true -BackupDirectory $backupDir -RouterPlan $routerPlan
+    }
 } catch {
     if (-not $lease) { throw }
     $failure = $_.Exception.Message
     try {
+        if ($switchAttempted) { [void](Get-UpdateRouterRecovery $config $routerPlan) }
         if (-not $rolesStopped) {
             & (Join-Path $SourceDir 'devspace-watchdog-bootstrap.ps1') -Mode Stop -ConfigPath $configPath -RuntimeDirectory $InstallDir
             Wait-InstallSupervisorTaskStopped $InstallDir
@@ -513,6 +556,7 @@ try {
         if ($supervisorChange.changed) {
             Restore-InstallSupervisorTaskXml $supervisorSpec.name $previousSupervisorTaskXml $supervisorChange
         }
+        if ($switchAttempted) { [void](Get-UpdateRouterRecovery $config $routerPlan) }
         foreach ($item in $backupFiles) {
             $target = Join-Path $InstallDir $item.name
             if ([bool]$item.existed) {
@@ -523,19 +567,22 @@ try {
             }
         }
         Copy-UpdateFile $recordBackup $recordPath $recordBackupHash -DestinationHash $currentRecordHash
+        $restoredOwner = 0
+        if ($switchAttempted -and (Get-UpdateRouterRecovery $config $routerPlan)) {
+            $recovered = Start-WatchdogManagedService 'router' $configPath $config
+            $restoredOwner = [int]$recovered.pid
+            if (-not $recovered.success -or $restoredOwner -le 0) { throw "Original Router could not start: $($recovered.error)" }
+        }
         & (Join-Path $InstallDir 'devspace-watchdog-bootstrap.ps1') -Mode Run -ConfigPath $configPath
         Start-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction Stop
         if (-not (Wait-UpdateRolesReady ([int](Get-WatchdogControlSettings $config).dashboardPort))) {
             throw 'Restored Host, Tray, Supervisor or dashboard did not become ready.'
         }
-        Wait-UpdateServiceHealth
+        Wait-UpdateServiceHealth -ExpectedRouterPid $restoredOwner
     } catch { throw "Runtime update failed: $failure. Rollback also needs attention: $($_.Exception.Message). Backup: $backupDir" }
     throw "Runtime update failed and payload was restored: $failure. Backup: $backupDir"
 }
 
-if ($routerChanged) {
-    Confirm-UpdatedServices -RouterChanged $true -BackupDirectory $backupDir -RouterPlan $routerPlan
-}
 Write-Host "Watchdog runtime update complete. Backup: $backupDir" -ForegroundColor Green
 } finally {
     try { if ($lease) { Exit-StackOperation $lease } }

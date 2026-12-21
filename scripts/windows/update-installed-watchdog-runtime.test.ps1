@@ -203,6 +203,38 @@ Assert-NotContains 'does not stop ngrok service' "Stop-WatchdogManagedService 'n
     $StartupTimeoutSeconds = 0
     $reads.Enqueue($snapshot)
     Wait-UpdateServiceHealth
+    $services.router = [pscustomobject]@{enabled=$true;healthy=$true;pid=100;connections=@{shutdownId='a' * 32}}
+    $reads.Enqueue($snapshot)
+    $failure = ''
+    try { Wait-UpdateServiceHealth -ExpectedRouterPid 101 } catch { $failure = $_.Exception.Message }
+    if ($failure -notlike '*did not take ownership*') { throw 'Accepted the wrong Router after update.' }
+    $reads.Enqueue($snapshot)
+    Wait-UpdateServiceHealth -ExpectedRouterPid 100
+}
+
+& {
+    $definition = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-UpdateRouterRecovery'}, $true)
+    . ([scriptblock]::Create($definition.Extent.Text))
+    $plan = @{configHash='old';configPath='fixture';identity='transport/100/101/0/instance'}
+    $layer = @{processFound=$true;listenerFound=$true;pid=100;processStartTicks=101;managedPids=@(100)}
+    function Get-WatchdogFileSha256 { 'old' }
+    function Get-WatchdogRouterControlDirectory { 'fixture' }
+    function Get-ChildItem { if ($pending) { 'pending.accepted' } }
+    $pending = $true
+    $failure = ''
+    try { Get-UpdateRouterRecovery @{routerPort=0} $plan } catch { $failure=$_.Exception.Message }
+    if ($failure -notlike '*exit is unconfirmed*') { throw 'Pending shutdown must block rollback.' }
+    $pending = $false
+    function Get-CimInstance { @() }
+    function Get-WatchdogProcessLayer { $layer }
+    function Get-WatchdogTransportIdentity($p) { "transport/$($p.pid)/$($p.processStartTicks)" }
+    if (Get-UpdateRouterRecovery @{routerPort=0} $plan) { throw 'Refused stop would start a duplicate router.' }
+    $layer.processStartTicks=102
+    $failure = ''
+    try { Get-UpdateRouterRecovery @{routerPort=0} $plan } catch { $failure=$_.Exception.Message }
+    if ($failure -notlike 'Different Router*') { throw 'Reused PID accepted during recovery.' }
+    $layer.processFound=$false; $layer.listenerFound=$false
+    if (-not (Get-UpdateRouterRecovery @{routerPort=0} $plan)) { throw 'Failed launch should restore the original Router.' }
 }
 
 & {
@@ -462,7 +494,22 @@ switch ($Mode) {
         $global:RuntimeRollbackFixture.taskXml=$Xml
         $global:RuntimeRollbackFixture.events.Add('restore-task')
     }
-    function Wait-UpdateServiceHealth {
+    function Confirm-UpdatedServices {
+        $global:RuntimeRollbackFixture.events.Add('switch')
+        throw 'fixture switch failed'
+    }
+    function Get-UpdateRouterRecovery {
+        if ($scenario -eq 'router-foreign') { throw 'different Router' }
+        return $scenario -eq 'router-absent'
+    }
+    function Start-WatchdogManagedService($Service) {
+        if ($Service -ne 'router') { throw 'Wrong service' }
+        $global:RuntimeRollbackFixture.events.Add('old-router')
+        return @{success=$true;pid=7123}
+    }
+    function Wait-UpdateServiceHealth([int]$ExpectedRouterPid = 0) {
+        if ($scenario -eq 'router-absent' -and $global:RuntimeRollbackFixture.events.Contains('restore') -and
+            $ExpectedRouterPid -ne 7123) { throw 'Did not verify the restored Router owner.' }
         $global:RuntimeRollbackFixture.events.Add('check-services')
         if ($scenario -eq 'failed-service' -and !$global:RuntimeRollbackFixture.events.Contains('restore')) {
             throw 'fixture post-start service failure'
@@ -515,8 +562,8 @@ switch ($Mode) {
     $previousSupervisorTaskXml='<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><RegistrationInfo><Description>original</Description></RegistrationInfo><Actions><Exec><Command>original.exe</Command></Exec></Actions></Task>'
     $candidateXml=$previousSupervisorTaskXml.Replace('original.exe','candidate.exe')
     $foreignXml=$candidateXml.Replace('>original<','>user edit<')
-    foreach ($scenario in @('healthy','failed-service','failed-restored-service','retry-edit','restore-retry-edit','record-retry-edit','retry-unchanged','readiness-failure','partial-start-failure','copy-failure','stop-failure','check-failure','rollback-readiness-failure','corrupt-record-backup','corrupt-later-backup','changed-source','addition-rollback','addition-conflict','existing-file-conflict','receipt-conflict','task-rollback-conflict','task-rollback-owned','copied-payload-edited','published-receipt-edited')) {
-        $global:RuntimeRollbackFixture = @{events=[Collections.Generic.List[string]]::new(); running=$false; ready=$scenario -in @('healthy','failed-service','failed-restored-service','retry-unchanged'); startFails=$scenario -eq 'partial-start-failure'; copyFails=$scenario -eq 'copy-failure'; stopFails=$scenario -eq 'stop-failure'; checkFails=$scenario -eq 'check-failure'}
+    foreach ($scenario in @('healthy','router-refused','router-absent','router-foreign','failed-service','failed-restored-service','retry-edit','restore-retry-edit','record-retry-edit','retry-unchanged','readiness-failure','partial-start-failure','copy-failure','stop-failure','check-failure','rollback-readiness-failure','corrupt-record-backup','corrupt-later-backup','changed-source','addition-rollback','addition-conflict','existing-file-conflict','receipt-conflict','task-rollback-conflict','task-rollback-owned','copied-payload-edited','published-receipt-edited')) {
+        $global:RuntimeRollbackFixture = @{events=[Collections.Generic.List[string]]::new(); running=$false; ready=$scenario -in @('healthy','router-refused','router-absent','router-foreign','failed-service','failed-restored-service','retry-unchanged'); startFails=$scenario -eq 'partial-start-failure'; copyFails=$scenario -eq 'copy-failure'; stopFails=$scenario -eq 'stop-failure'; checkFails=$scenario -eq 'check-failure'}
         $configPath = Join-Path $InstallDir 'fixture.json'; $config=@{}; $record=@{}; $recordPath=Join-Path $InstallDir 'record.json'
         $payloadFiles=@('payload.ps1')
         $installedMap=@{'payload.ps1'=@{sha256='old'}}; $supervisorSpec=@{name='fixture-supervisor'}
@@ -553,6 +600,7 @@ switch ($Mode) {
             $backupFiles += @{name='second.ps1';existed=$true;path=$later;sha256=(Get-WatchdogFileSha256 $later)}
             [IO.File]::WriteAllText($later,'damaged')
         }
+        $routerChanged=$scenario -like 'router-*'
         $lease='fixture-lease'; $rolesStopped=$false; $failureMessage=''
         try { . $transactionBlock } catch { $failureMessage=$_.Exception.Message }
         $events=$global:RuntimeRollbackFixture.events
@@ -567,7 +615,13 @@ switch ($Mode) {
             if ($scenario -eq 'retry-unchanged' -and -not $events.Contains('retry')) { throw 'Expected a sharing violation and retry.' }
             if ($failureMessage -or $events.Contains('restore')) { throw "Healthy update failed: $failureMessage" }
             if ([IO.File]::ReadAllText((Join-Path $InstallDir 'payload.ps1')) -ne 'new payload') { throw 'Successful update did not copy its payload.' }
-        } elseif ($scenario -in @('failed-service','failed-restored-service')) {
+        } elseif ($scenario -eq 'router-foreign') {
+            if ($events.Contains('restore') -or $events.Contains('old-router') -or $failureMessage -notlike '*different Router*') {
+                throw 'Unknown Router must not be overwritten or stopped.'
+            }
+        } elseif ($scenario -in @('failed-service','failed-restored-service','router-refused','router-absent')) {
+            if ($scenario -like 'router-*' -and ($failureMessage -notlike '*payload was restored*fixture switch failed*' -or
+                $events.Contains('old-router') -ne ($scenario -eq 'router-absent'))) { throw "Wrong recovery after $scenario $failureMessage" }
             if ([IO.File]::ReadAllText((Join-Path $InstallDir 'payload.ps1')) -cne 'old payload' -or
                 [IO.File]::ReadAllText($recordPath) -cne 'old record' -or
                 @($events | Where-Object { $_ -eq 'check-services' }).Count -ne 2) {

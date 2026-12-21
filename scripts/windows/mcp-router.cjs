@@ -45,6 +45,7 @@ const idleSocketCleanupMs = Math.max(15_000, Number(config.routerIdleSocketClean
 const cleanupSweepMs = Math.min(30_000, Math.max(5_000, Math.floor(idleSocketCleanupMs / 4)));
 const clientSockets = new Map();
 const activeRequests = new Map();
+let shutdownId, closing = false;
 let nextClientId = 1;
 let nextRequestId = 1;
 const connectionCounters = {
@@ -219,6 +220,7 @@ function connectionSnapshot() {
     openClientSockets,
     idleClientSockets,
     activeRequests: activeRequests.size,
+    shutdownId,
     services,
     thresholds: {
       warnCount: connectionWarnCount,
@@ -320,6 +322,10 @@ function status(res) {
 }
 
 const server = http.createServer((req, res) => {
+  if (closing) {
+    res.writeHead(503, {connection:"close", "retry-after":"1"});
+    return res.end();
+  }
   const { route, path } = pickRoute(req.url || "/");
   recordUsage(req, route, path);
   if (req.url === "/__router/status") return status(res);
@@ -518,6 +524,50 @@ server.on("error", (error) => {
   process.exitCode = 1;
 });
 
+function watchShutdown(directory) {
+  // The managed launcher restricts this directory to the local account. The
+  // public instance id prevents stale requests, it does not grant access.
+  const id = require("node:crypto").randomBytes(16).toString("hex");
+  const original = fs.lstatSync(directory, {bigint:true});
+  if (!original.isDirectory()) throw Error("Invalid Router control directory.");
+  const pattern = new RegExp("^stop-" + id + "-(\\d{13})-[a-f0-9]{32}$");
+  const watcher = fs.watch(directory, {persistent:false}, (_, name) => {
+    const match = pattern.exec(name);
+    if (!match || closing) return;
+    const request = path.join(directory, name);
+    const refuse = activeRequests.size > 0 || Math.abs(Date.now() - Number(match[1])) > 2000;
+    try {
+      const current = fs.lstatSync(directory, {bigint:true});
+      if (current.dev !== original.dev || current.ino !== original.ino || !current.isDirectory()) {
+        shutdownId = undefined;
+        watcher.close();
+        return;
+      }
+      if (!fs.lstatSync(request).isDirectory()) return;
+      // Claim exactly one request. A cancelled or duplicate notification cannot stop us.
+      fs.renameSync(request, request + (refuse ? ".refused" : ".accepted"));
+    } catch { return; }
+    if (refuse) return;
+    closing = true;
+    watcher.close();
+    server.close();
+  });
+  watcher.on("error", error => {
+    shutdownId = undefined;
+    console.error("Router control unavailable:", error.code);
+  });
+  shutdownId = id;
+}
+
 server.listen(listenPort, listenHost, () => {
-  console.log(`mcp-router listening on http://${listenHost}:${listenPort}`);
+  if (process.platform === "win32" && configPath && process.argv[3] === "--managed-shutdown") {
+    try { watchShutdown(path.join(config.stateDir, "router-control")); }
+    catch (error) {
+      console.error("Router control unavailable:", error.code);
+      process.exitCode = 1;
+      server.close();
+      return;
+    }
+  }
+  console.log("mcp-router listening on http://" + listenHost + ":" + listenPort);
 });

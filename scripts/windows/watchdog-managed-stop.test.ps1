@@ -43,7 +43,7 @@ function Assert-Stop([bool]$Value, [string]$Message) { if (-not $Value) { throw 
     }
     Reset-StopFixture
     $fixture.handles[42001].Born = $fixture.handles[42001].Born.AddTicks(7)
-    $result = Stop-WatchdogManagedService 'router' $config
+    $result = Stop-WatchdogManagedService 'hermes' $config
     Assert-Stop $result.success "Expected safe stop: $($result.error)"
     Assert-Stop (($fixture.actions -join ',') -eq 'kill:42002,wait:42002,kill:42001,wait:42001') 'Children must exit before parents.'
     Assert-Stop (@($fixture.handles.Values | Where-Object { -not $_.Disposed }).Count -eq 0) 'Handles were not disposed.'
@@ -57,27 +57,27 @@ function Assert-Stop([bool]$Value, [string]$Message) { if (-not $Value) { throw 
             'denied' { $fixture.handles[42001].Denied=$true }
             'inventory' { $fixture.inventoryFailure=$true }
         }
-        $result = Stop-WatchdogManagedService 'router' $config
+        $result = Stop-WatchdogManagedService 'hermes' $config
         Assert-Stop (-not $result.success) "$scenario must reject termination."
         Assert-Stop ($fixture.actions.Count -eq 0) "$scenario stopped a process before validating the entire plan."
         Assert-Stop (@($fixture.handles.Values | Where-Object { $_.Pinned -and -not $_.Disposed }).Count -eq 0) "$scenario leaked a process handle."
     }
     Reset-StopFixture
     $fixture.handles[42002].Exits=$false
-    $result = Restart-WatchdogManagedService 'router' 'C:\unused\config.json' $config
+    $result = Restart-WatchdogManagedService 'hermes' 'C:\unused\config.json' $config
     Assert-Stop (-not $result.success -and $fixture.starts -eq 0) 'An unconfirmed exit must block restart.'
     Assert-Stop (($fixture.actions -join ',') -eq 'kill:42002,wait:42002') 'Stop must abort when the child has not exited.'
     Reset-StopFixture
     $fixture.handles[42002].HasExited=$true
-    $result = Stop-WatchdogManagedService 'router' $config
+    $result = Stop-WatchdogManagedService 'hermes' $config
     Assert-Stop ($result.success -and ($fixture.actions -join ',') -eq 'wait:42002,kill:42001,wait:42001') 'An already exited identity must not be killed again.'
     Reset-StopFixture
     $fixture.handles.Remove(42002)
-    $result = Stop-WatchdogManagedService 'router' $config
+    $result = Stop-WatchdogManagedService 'hermes' $config
     Assert-Stop ($result.success -and ($fixture.actions -join ',') -eq 'kill:42001,wait:42001') 'A child gone before opening its handle must not be retargeted.'
     Reset-StopFixture
     $fixture.handles[42002].Born=$fixture.handles[42002].Born.AddSeconds(1)
-    $result = Invoke-WatchdogServiceRecovery 'router' 'C:\unused\config.json' $config @{}
+    $result = Invoke-WatchdogServiceRecovery 'hermes' 'C:\unused\config.json' $config @{}
     Assert-Stop (-not $result.success -and $fixture.starts -eq 0) 'A changed identity must block automatic recovery.'
     foreach ($birth in @("99", $null, "100")) {
         Reset-StopFixture
@@ -91,14 +91,19 @@ function Assert-Stop([bool]$Value, [string]$Message) { if (-not $Value) { throw 
     }
 
     function Get-WatchdogServiceHealth { return $fixture.router }
+    function Request-WatchdogRouterExit($Root,$ShutdownId) {
+        if ($Root.ProcessId -ne 42001 -or $ShutdownId -cne ('a' * 32)) { throw 'Wrong shutdown identity.' }
+        $fixture.actions.Add("close:$($Root.ProcessId)")
+        if ($scenario -eq 'refused') { throw 'No confirmed exit.' }
+    }
     function Get-WatchdogFileSha256 { return $fixture.hash }
     $config.routerPath = 'C:\unused\router.cjs'
-    $plan = @{configPath='C:\unused\config.json';configHash='original';identity='transport/42001/100/8766'}
-    foreach ($scenario in @('active','missing','string','array','fraction','inconsistent','replaced','different-port','other-config','ambiguous','drift','unhealthy','idle')) {
+    $plan = @{configPath='C:\unused\config.json';configHash='original';identity=('transport/42001/100/8766/' + ('a' * 32))}
+    foreach ($scenario in @('active','missing','string','array','fraction','inconsistent','replaced','different-port','other-config','ambiguous','drift','unhealthy','old-router','different-channel','refused','idle')) {
         Reset-StopFixture
         $fixture.hash = 'original'
         $fixture.processes[0] | Add-Member NoteProperty CommandLine 'node.exe C:\unused\router.cjs C:\unused\config.json'
-        $metrics = [pscustomobject]@{activeRequests=[long]0;openClientSockets=2;services=[pscustomobject]@{devspace=[pscustomobject]@{activeRequests=0}}}
+        $metrics = [pscustomobject]@{shutdownId=('a' * 32);activeRequests=[long]0;openClientSockets=2;services=[pscustomobject]@{devspace=[pscustomobject]@{activeRequests=0}}}
         $fixture.router = @{healthy=$true;enabled=$true;pid=42001;processStartTicks='100';port=8766;connections=$metrics}
         switch ($scenario) {
             'active' { $metrics.activeRequests=1 }
@@ -113,16 +118,47 @@ function Assert-Stop([bool]$Value, [string]$Message) { if (-not $Value) { throw 
             'ambiguous' { $fixture.processes += $fixture.processes[0] }
             'drift' { $fixture.hash='changed' }
             'unhealthy' { $fixture.router.healthy=$false }
+            'old-router' { $metrics.shutdownId=$null }
+            'different-channel' { $metrics.shutdownId='b' * 32 }
         }
         $result = Restart-WatchdogManagedService 'router' $plan.configPath $config -RouterPlan $plan
-        if ($scenario -eq 'idle') {
+        if ($scenario -eq 'refused') {
+            Assert-Stop (-not $result.success -and $fixture.starts -eq 0 -and ($fixture.actions -join ',') -ceq 'close:42001') 'Refused exit must not kill or restart.'
+        } elseif ($scenario -eq 'idle') {
+            Assert-Stop (($fixture.actions -join ',') -ceq 'close:42001') 'Idle router must be asked to exit normally.'
             Assert-Stop ($result.success -and $fixture.starts -eq 1) "Idle sockets alone must not prevent update: $($result.error)"
         } else {
             Assert-Stop (-not $result.success -and $fixture.actions.Count -eq 0 -and $fixture.starts -eq 0) "Router update must defer before any stop or start: $scenario"
         }
     }
+    $fixture.actions.Clear()
+    $config.configPath = $plan.configPath
+    $outcome = Invoke-WatchdogServiceRecovery 'router' $plan.configPath $config @{pid=42001;processStartTicks='100'}
+    Assert-Stop (-not $outcome.success -and !$fixture.actions.Count -and $fixture.starts -eq 1) 'Stale failure must not restart a now healthy Router.'
 }
 Write-Output 'PASS managed stop identity, complete preflight, tree order, exit proof and restart refusal.'
+
+& {
+    $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'devspace-watchdog-tray.ps1'),[ref]$null,[ref]$null)
+    $action = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-ManualServiceAction'},$true)
+    . ([scriptblock]::Create($action.Extent.Text))
+    $calls = [Collections.Generic.List[string]]::new()
+    function Assert-ControlMutationAvailable {}
+    function Refresh-ManualActionConfig {}
+    function Assert-WatchdogRouterCanStop {}
+    function Test-WatchdogServiceEnabled { return $true }
+    function Get-ServiceFromSnapshot {}
+    function Write-WatchdogEvent {}
+    function Save-WatchdogState {}
+    function Set-WatchdogDesiredState { throw 'Changed desired state despite refusal.' }
+    function Stop-WatchdogManagedService($service) {
+        $calls.Add($service)
+        return @{success=$false;error='Busy'}
+    }
+    $result = Invoke-ManualServiceAction 'stop' 'all'
+    Assert-Stop (-not $result.success -and ($calls -join ',') -eq 'router') 'Stop All must preserve dependencies if a stream arrives during shutdown.'
+}
+Write-Output 'PASS a busy Router preserved dependencies and their desired state.'
 
 if ($Native) {
     $work = Join-Path $env:RUNNER_TEMP ('watchdog-managed-stop-' + [Guid]::NewGuid().ToString('N'))
@@ -132,27 +168,27 @@ if ($Native) {
     $report = @{head=$env:GITHUB_SHA; startedAt=[DateTimeOffset]::UtcNow.ToString('o'); passed=$false; processes=@();
         scope='Disposable Windows runner, inert Node processes and a loopback listener; injected identity mismatches. No TYO or real backend data.'}
     try {
-        foreach ($name in @('router.cjs','unrelated.cjs')) {
+        foreach ($name in @('cli.cjs','unrelated.cjs')) {
             $path = Join-Path $work $name
             [IO.File]::WriteAllText($path, 'setInterval(() => {}, 1000);')
-            $child = Start-Process -FilePath $node -ArgumentList ('"' + $path + '"') -WindowStyle Hidden -PassThru
+            $child = Start-Process -FilePath $node -ArgumentList ('"' + $path + '" serve') -WindowStyle Hidden -PassThru
             $children.Add($child)
             [void]$child.Handle
             $report.processes += @{pid=$child.Id; startedUtc=$child.StartTime.ToUniversalTime().ToString('o'); name=$name}
         }
-        $config = @{stateDir=$work; nodePath=$node; routerPath=(Join-Path $work 'router.cjs'); routerPort=0}
+        $config = @{stateDir=$work; nodePath=$node; cliPath=(Join-Path $work 'cli.cjs'); port=0}
         & {
             function Get-CimInstance {
                 $items = @(CimCmdlets\Get-CimInstance Win32_Process -ErrorAction Stop | Select-Object ProcessId,ParentProcessId,CreationDate,ExecutablePath,Name,CommandLine)
                 foreach ($item in $items) { if ($item.ProcessId -eq $children[0].Id) { $item.CreationDate=$item.CreationDate.AddSeconds(-1) } }
                 return $items
             }
-            $result = Stop-WatchdogManagedService 'router' $config
+            $result = Stop-WatchdogManagedService 'devspace' $config
             Assert-Stop (-not $result.success -and $result.error -like 'Process identity changed for PID*' -and
                 -not $children[0].HasExited -and -not $children[1].HasExited) "Identity mismatch must preserve both native processes: $($result.error)"
             $report.mismatchRejected=$true
         }
-        $result = Stop-WatchdogManagedService 'router' $config
+        $result = Stop-WatchdogManagedService 'devspace' $config
         Assert-Stop ($result.success -and $children[0].WaitForExit(0)) "Native managed process did not exit: $($result.error)"
         Assert-Stop (-not $children[1].HasExited) 'The unrelated native process was stopped.'
         $report.managedExited=$true

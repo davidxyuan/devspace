@@ -2179,6 +2179,7 @@ function Invoke-WatchdogNgrokAccountSwitch([string]$ConfigPath, $Payload, $Desir
     }
     $editable = ConvertTo-WatchdogEditableConfig $editable $oldConfig
     $impact = New-WatchdogConfigImpact $oldConfig $editable
+    Assert-WatchdogRouterCanStop $oldConfig $ConfigPath
     $credentialPath = Get-WatchdogNgrokCredentialPath $oldConfig
     $oldCredential = if ([System.IO.File]::Exists($credentialPath)) { [System.IO.File]::ReadAllText($credentialPath, [System.Text.Encoding]::UTF8) } else { $null }
     $applied = $null
@@ -2349,7 +2350,8 @@ function Start-WatchdogManagedService([string]$Service, [string]$ConfigPath, $Co
             "router" {
                 $node = [string]$Config.nodePath; $router = [string]$Config.routerPath
                 if (-not [System.IO.File]::Exists($router)) { throw "Router is missing: $router" }
-                $process = Start-WatchdogHiddenProcess $node @($router, $ConfigPath) (Split-Path -Parent $router) $outPath $errPath
+                [void](Get-WatchdogRouterControlDirectory $stateDir -Create)
+                $process = Start-WatchdogHiddenProcess $node @($router, $ConfigPath, '--managed-shutdown') (Split-Path -Parent $router) $outPath $errPath
             }
             "ngrok" {
                 $ngrok = [string]$Config.ngrokPath
@@ -2472,7 +2474,76 @@ function Get-WatchdogIdleRouterIdentity($Config, [string]$ConfigPath, [object[]]
             throw 'Router has active requests or unverified request counts. Update deferred.'
         }
     }
-    return "$identity/$($health.port)"
+    $channel = $metrics.PSObject.Properties['shutdownId']
+    if (-not $channel -or $channel.Value -isnot [string] -or $channel.Value -cnotmatch '\A[a-f0-9]{32}\z') {
+        throw 'The running Router does not support confirmed graceful shutdown. Leave it running until a normal maintenance shutdown.'
+    }
+    return "$identity/$($health.port)/$($channel.Value)"
+}
+
+function Assert-WatchdogRouterCanStop($Config, [string]$ConfigPath) {
+    if (-not (Test-WatchdogServiceEnabled 'router' $Config)) { return }
+    $inventory = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+    $layer = Get-WatchdogProcessLayer 'router' $Config $inventory
+    if ($layer.identityConflict) { throw 'Router listener changed. No services were stopped.' }
+    if ($layer.processFound) {
+        [void](Get-WatchdogIdleRouterIdentity $Config $ConfigPath $inventory)
+        [void](Get-WatchdogRouterControlDirectory $Config.stateDir)
+    }
+}
+
+function Get-WatchdogRouterControlDirectory([string]$StateDir, [switch]$Create) {
+    $path = Join-Path ([IO.Path]::GetFullPath($StateDir)) 'router-control'
+    if ($path.StartsWith('\\') -or ([IO.File]::GetAttributes($StateDir) -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Router control requires a local state directory.'
+    }
+    $account = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $network = [Security.Principal.SecurityIdentifier]::new('S-1-5-2')
+    $security = [Security.AccessControl.DirectorySecurity]::new()
+    $security.SetAccessRuleProtection($true,$false)
+    $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($network,'FullControl','ContainerInherit, ObjectInherit','None','Deny'))
+    $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($account,'FullControl','ContainerInherit, ObjectInherit','None','Allow'))
+    $dir = [IO.DirectoryInfo]::new($path)
+    if ($Create -and -not $dir.Exists) {
+        if ($PSVersionTable.PSEdition -eq 'Desktop') { $dir.Create($security) }
+        else { [IO.FileSystemAclExtensions]::Create($dir, $security) }
+    }
+    $actual = Get-Acl -LiteralPath $path -ErrorAction Stop
+    if (([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) -or
+        $actual.GetOwner([Security.Principal.SecurityIdentifier]) -ne $account -or
+        $actual.GetSecurityDescriptorSddlForm('Access') -cne $security.GetSecurityDescriptorSddlForm('Access')) {
+        throw 'Router control directory has an unexpected owner or permissions.'
+    }
+    return $path
+}
+
+function Request-WatchdogRouterExit($Root, [string]$ShutdownId, [string]$StateDir) {
+    $directory = Get-WatchdogRouterControlDirectory $StateDir
+    $process = Get-Process -Id $Root.ProcessId -ErrorAction Stop
+    try {
+        if ($process.Handle -eq [IntPtr]::Zero -or -not $Root.CreationDate -or
+            [Math]::Abs(($process.StartTime.ToUniversalTime() - ([datetime]$Root.CreationDate).ToUniversalTime()).Ticks) -ge 10) {
+            throw 'Router process changed before shutdown.'
+        }
+        $request = Join-Path $directory "stop-$ShutdownId-$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())-$([guid]::NewGuid().ToString('N'))"
+        [void][IO.Directory]::CreateDirectory($request)
+        try {
+            $timeout = [Diagnostics.Stopwatch]::StartNew()
+            while (-not $process.WaitForExit(50)) {
+                if ([IO.Directory]::Exists("$request.refused")) { throw 'Router refused shutdown. Active requests were preserved.' }
+                if ($timeout.ElapsedMilliseconds -ge 5000) { throw 'Router shutdown timed out. Restart cancelled.' }
+            }
+            if ($process.ExitCode -ne 0 -or -not [IO.Directory]::Exists("$request.accepted")) {
+                throw 'Router did not confirm a clean exit.'
+            }
+            [IO.Directory]::Delete("$request.accepted")
+        } finally {
+            # Leave an unconfirmed acceptance on disk so rollback will not race a pending exit.
+            foreach ($name in @($request,"$request.refused")) {
+                if ([IO.Directory]::Exists($name)) { [IO.Directory]::Delete($name) }
+            }
+        }
+    } finally { $process.Dispose() }
 }
 
 function Stop-WatchdogManagedService([string]$Service, $Config, $RecoveryHealth = $null, $RouterPlan = $null) {
@@ -2490,14 +2561,24 @@ function Stop-WatchdogManagedService([string]$Service, $Config, $RecoveryHealth 
             }
         }
         $roots = @($processes | Where-Object { Test-WatchdogManagedProcess $_ $Service $Config })
-        if ($null -ne $RouterPlan) {
-            if ($Service -ne 'router' -or -not $RouterPlan.configHash -or
-                (Get-WatchdogFileSha256 $RouterPlan.configPath) -cne $RouterPlan.configHash -or
-                (Get-WatchdogIdleRouterIdentity $Config $RouterPlan.configPath $processes) -cne $RouterPlan.identity) {
+        if ($null -ne $RouterPlan -and $Service -ne 'router') { throw 'Unexpected Router plan.' }
+        if ($Service -eq 'router') {
+            if (-not $roots.Count -and $null -eq $RouterPlan) {
+                return [pscustomobject]@{ success=$true; stopped=@(); error='' }
+            }
+            $routerConfig = if ($null -ne $RouterPlan) { $RouterPlan.configPath }
+                else { Get-WatchdogProperty $Config 'configPath' (Join-Path $serviceInstallDir 'devspace-watchdog.config.json') }
+            $identity = Get-WatchdogIdleRouterIdentity $Config $routerConfig $processes
+            if ($null -ne $RecoveryHealth) {
+                # The fresh probe just proved this listener is healthy. An old failure cannot authorize a restart.
+                throw 'Router is healthy again or was replaced. Stale recovery cancelled.'
+            }
+            if ($null -ne $RouterPlan -and (-not $RouterPlan.configHash -or
+                (Get-WatchdogFileSha256 $routerConfig) -cne $RouterPlan.configHash -or $identity -cne $RouterPlan.identity)) {
                 throw 'Router or configuration changed during update. Restart cancelled.'
             }
-        }
-        Stop-WatchdogProcessTree $roots $processes
+            Request-WatchdogRouterExit $roots[0] ($identity.Split('/')[-1]) $Config.stateDir
+        } else { Stop-WatchdogProcessTree $roots $processes }
         return [pscustomobject]@{ success=$true; stopped=@($roots | ForEach-Object { [int]$_.ProcessId }); error='' }
     } catch {
         return [pscustomobject]@{ success=$false; stopped=@(); error=(Protect-WatchdogText $_.Exception.Message) }
