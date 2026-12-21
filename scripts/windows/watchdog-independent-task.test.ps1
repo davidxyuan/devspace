@@ -229,7 +229,22 @@ $stateDir=[IO.Path]::GetFullPath((Join-Path $env:TEMP ('devspace-dispatch-test-'
 $spec=Get-InstallSupervisorTaskSpec $stateDir
 $script:task=[pscustomobject]@{TaskName=$spec.name;TaskPath='\';Actions=@([pscustomobject]@{Execute=$spec.executable;Arguments=$spec.arguments});Principal=[pscustomobject]@{UserId=$spec.user;LogonType='Interactive';RunLevel='Limited'};Triggers=@();Settings=[pscustomobject]@{Enabled=$true;AllowDemandStart=$true;MultipleInstances='IgnoreNew';ExecutionTimeLimit='PT0S'}}
 $script:starts=0
-function Start-ScheduledTask { param($TaskName,$TaskPath) if ($TaskName -ne $spec.name -or $TaskPath -ne '\') { throw 'Wrong task started' }; $script:starts++ }
+function Start-ScheduledTask {
+    param($TaskName,$TaskPath)
+    if ($TaskName -ne $spec.name -or $TaskPath -ne '\') { throw 'Wrong task started' }
+    $script:starts++
+    # Simulate task acceptance separately from the real readiness tests in the runtime suite.
+    function script:Wait-WatchdogRolesReady {
+        param($StateDir,$ConfigPath,$DashboardPort,$TimeoutSeconds)
+        if ($ConfigPath -cne (Join-Path $StateDir 'devspace-watchdog.config.json') -or $DashboardPort -ne 18777 -or $TimeoutSeconds -ne 120) { throw 'Wrong readiness target' }
+        $script:waits++
+        return $script:ready
+    }
+}
+$configPath=Join-Path $stateDir 'devspace-watchdog.config.json'
+$config=[pscustomobject]@{controlCenter=[pscustomobject]@{dashboardPort=18777}}
+$script:waits=0
+$script:ready=$true
 $Mode='Watch'; $ScheduledSupervisor=$false
 try {
     [IO.File]::WriteAllText((Join-Path $stateDir 'watchdog-tray-install.json'), (@{installDir=$stateDir;supervisorTask=$spec.name} | ConvertTo-Json))
@@ -241,11 +256,25 @@ try {
     } catch { if ($_.Exception.Message -notlike 'Supervisor scheduled task identity/settings changed*') { throw } }
     if ($script:starts -or -not [IO.File]::Exists((Join-Path $stateDir 'watchdog-manual-stop.flag'))) { throw 'Rejected resume changed pause state' }
     $script:task.Settings.AllowDemandStart=$true
+    $config.controlCenter.dashboardPort=0
+    try {
+        Invoke-Expression ($dispatch.Extent.Text.Replace('$PSScriptRoot', ("'" + $PSScriptRoot.Replace("'", "''") + "'")))
+        throw 'Watch accepted invalid dashboard settings'
+    } catch { if ($_.Exception.Message -notlike 'Dashboard Port must be*') { throw } }
+    if ($script:starts -or -not [IO.File]::Exists((Join-Path $stateDir 'watchdog-manual-stop.flag'))) { throw 'Invalid settings changed pause state' }
+    $config.controlCenter.dashboardPort=18777
     Invoke-Expression ($dispatch.Extent.Text.Replace('$PSScriptRoot', ("'" + $PSScriptRoot.Replace("'", "''") + "'")))
     if ($script:starts -ne 1 -or [IO.File]::Exists((Join-Path $stateDir 'watchdog-manual-stop.flag'))) { throw 'Watch did not resume independent task' }
     $ScheduledSupervisor=$true
     Invoke-Expression ($dispatch.Extent.Text.Replace('$PSScriptRoot', ("'" + $PSScriptRoot.Replace("'", "''") + "'")))
     if ($script:starts -ne 1) { throw 'Scheduled Watch recursively dispatched itself' }
+    $ScheduledSupervisor=$false
+    $script:ready=$false
+    try {
+        Invoke-Expression ($dispatch.Extent.Text.Replace('$PSScriptRoot', ("'" + $PSScriptRoot.Replace("'", "''") + "'")))
+        throw 'Watch reported success after dispatch without ready services'
+    } catch { if ($_.Exception.Message -notlike 'Supervisor task accepted*') { throw } }
+    if ($script:starts -ne 2 -or $script:waits -ne 2) { throw 'Unexpected readiness checks or retries' }
 } finally {
     [IO.File]::Delete((Join-Path $stateDir 'watchdog-tray-install.json'))
     [IO.File]::Delete((Join-Path $stateDir 'watchdog-manual-stop.flag'))

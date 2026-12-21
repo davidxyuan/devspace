@@ -204,7 +204,7 @@ async function delegationChecks() {
     if (scenario === "preview") config.controlCenter = {dashboardPort: "18777"};
     if (scenario === "invalid-port") config.controlCenter = {dashboardPort: 0};
     const fixture = {
-      plan: () => ({installDir, sourceDir, config, changes: [{name: "mcp-router.cjs"}],
+      plan: () => ({installDir, sourceDir, config, changes: [{name: "mcp-router.cjs"}], preserveHistoricalLogin: scenario === "preview",
         autostartRestriction: scenario.startsWith("drift") || scenario === "guarded-preview" ? "Tray autostart mismatch." : null}),
       health: async port => {
         assert.equal(port, scenario === "preview" ? 18777 : 8777);
@@ -250,7 +250,10 @@ async function delegationChecks() {
         if (scenario === "guarded-preview") assert.match(messages.at(-1), /Kaspersky.*disabled.*graceful shutdown/);
         assert.match(messages.at(-1), /autostart mismatch/);
         assert.doesNotMatch(messages.join("\n"), /Re-run with --apply/i);
-      } else assert.match(messages.at(-1), /Re-run with --apply/);
+      } else {
+        assert.match(messages.at(-1), /Re-run with --apply/);
+        assert.match(messages.join("\n"), /Login startup was not tested/);
+      }
       continue;
     }
     if (scenario === "drift") {

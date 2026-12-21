@@ -272,7 +272,7 @@ async function main(argv = process.argv.slice(2)) {
   console.log(`InstallDir: ${plan.installDir}`);
   console.log(`Changed runtime files: ${plan.changes.length}`);
   for (const change of plan.changes) console.log(` - ${change.name}`);
-  if (plan.preserveHistoricalLogin) console.log("Verified historical Tray launcher. Preserve login for runtime updates only. Uninstall and legacy restore still require review.");
+  if (plan.preserveHistoricalLogin) console.log("Historical Tray login entry and file match. Login startup was not tested. Preserve the entry for runtime updates only. Uninstall and legacy restore still require review.");
   const restrictions = [];
   if (kasperskyEndpointSecurityActive()) restrictions.push("Kaspersky Endpoint Security detected. Batch updates are disabled without an approved signed runtime catalog. DevSpace requires this for batch changes. No file verdict was queried.");
   const router = health?.services?.router;

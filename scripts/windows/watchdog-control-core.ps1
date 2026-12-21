@@ -1200,7 +1200,7 @@ function Test-WatchdogDashboardReady($Heartbeat, [int]$Port, [string]$ConfigPath
     } catch { return $false }
 }
 
-function Test-WatchdogHeartbeatProcess($Heartbeat, [string]$Role, [string]$ConfigPath) {
+function Test-WatchdogHeartbeatProcess($Heartbeat, [string]$Role, [string]$ConfigPath, [switch]$ForStartup) {
     try {
         $rolePid = [int]$Heartbeat.pid
         if ($rolePid -le 0) { return $false }
@@ -1215,6 +1215,11 @@ function Test-WatchdogHeartbeatProcess($Heartbeat, [string]$Role, [string]$Confi
             [Math]::Abs(($born - ([DateTimeOffset]$Heartbeat.processStartUtc).UtcDateTime).Ticks) -ge 10) { return $false }
         $root = Split-Path -Parent $ConfigPath
         $hostScript = Join-Path $root 'devspace-watchdog-tray.ps1'
+        if ($ForStartup -and $Role -eq 'supervisor' -and -not (Test-WatchdogCommandToken $worker.CommandLine '-ScheduledSupervisor')) { return $false }
+        if ($ForStartup -and $Role -eq 'tray-ui') {
+            $activeSession = Get-WatchdogActiveConsoleSessionId
+            if ($activeSession -ge 0 -and $worker.SessionId -ne $activeSession) { return $false }
+        }
         switch ($Role) {
             'supervisor' { return (Test-WatchdogCommandToken $worker.CommandLine (Join-Path $root 'devspace-watchdog-bootstrap.ps1')) -and (Test-WatchdogCommandToken $worker.CommandLine 'Watch') }
             'host' { return (Test-WatchdogCommandToken $worker.CommandLine $hostScript) -and (Test-WatchdogCommandToken $worker.CommandLine 'Host') }
@@ -1224,6 +1229,45 @@ function Test-WatchdogHeartbeatProcess($Heartbeat, [string]$Role, [string]$Confi
         }
         return (Test-WatchdogCommandToken $worker.CommandLine $hostScript) -and $worker.CommandLine -notmatch '(?i)\s"?-Mode"?\s+"?(?:Host|Stop|StopHost)"?(?=\s|$)'
     } catch { return $false }
+}
+
+function Test-WatchdogRoleHeartbeat($Heartbeat, [string]$Role, [string]$ConfigPath, [int]$MaxAgeSeconds = 15) {
+    if (-not $Heartbeat -or [string]$Heartbeat.role -ne $Role) { return $false }
+    if ($Role -eq 'tray-ui' -and -not (Test-WatchdogTrayStatusReady $Heartbeat.status)) { return $false }
+    $stamp = [DateTimeOffset]::MinValue
+    if (-not [DateTimeOffset]::TryParse([string]$Heartbeat.timestamp, [ref]$stamp)) { return $false }
+    $age = ([DateTimeOffset]::UtcNow - $stamp.ToUniversalTime()).TotalSeconds
+    if ($age -lt -5 -or $age -gt $MaxAgeSeconds) { return $false }
+    return Test-WatchdogHeartbeatProcess $Heartbeat $Role $ConfigPath -ForStartup
+}
+
+function Wait-WatchdogRolesReady([string]$StateDir, [string]$ConfigPath, [int]$DashboardPort, [int]$TimeoutSeconds = 30) {
+    # Task acceptance alone does not prove readiness. Never hold a new operation lease here.
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        try {
+            $hostHeartbeat = Read-WatchdogJson (Join-Path $StateDir 'watchdog-host-heartbeat.json')
+            $trayHeartbeat = Read-WatchdogJson (Join-Path $StateDir 'watchdog-tray-heartbeat.json')
+            $supervisor = Read-WatchdogJson (Join-Path $StateDir 'watchdog-supervisor-heartbeat.json')
+        } catch {
+            # Files can be missing or incomplete during startup. Never reuse a previous sample.
+            $hostHeartbeat = $null
+        }
+        if ($hostHeartbeat -and $trayHeartbeat.dashboard -ceq "http://127.0.0.1:$DashboardPort/" -and
+            (Test-WatchdogRoleHeartbeat $hostHeartbeat 'host' $ConfigPath) -and
+            (Test-WatchdogRoleHeartbeat $trayHeartbeat 'tray-ui' $ConfigPath) -and
+            (Test-WatchdogRoleHeartbeat $supervisor 'supervisor' $ConfigPath 30) -and
+            (Test-WatchdogDashboardReady $hostHeartbeat $DashboardPort $ConfigPath) -and
+            # The dashboard probe rechecks its Host. Recheck the other two workers too.
+            (Test-WatchdogRoleHeartbeat $trayHeartbeat 'tray-ui' $ConfigPath) -and
+            (Test-WatchdogRoleHeartbeat $supervisor 'supervisor' $ConfigPath 30)) {
+            # Zero requests one sample without retrying.
+            return ($TimeoutSeconds -eq 0 -or $timer.Elapsed.TotalSeconds -lt $TimeoutSeconds)
+        }
+        if ($timer.Elapsed.TotalSeconds -ge $TimeoutSeconds) { break }
+        Start-Sleep -Milliseconds 300
+    } while ($timer.Elapsed.TotalSeconds -lt $TimeoutSeconds)
+    return $false
 }
 
 function Test-WatchdogManagedProcess($Process, [string]$Service, $Config) {

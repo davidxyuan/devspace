@@ -37,8 +37,13 @@ if ($Mode -eq 'Watch' -and -not $ScheduledSupervisor) {
             if ($record.supervisorTask -ne $spec.name -or [IO.Path]::GetFullPath([string]$record.installDir) -ne $stateDir) { throw 'Supervisor installation identity mismatch.' }
             $task = Get-ScheduledTask -TaskName $spec.name -TaskPath '\' -ErrorAction Stop
             Assert-InstallSupervisorTask $task $spec
+            $port = [int](Get-WatchdogControlSettings $config).dashboardPort
             [IO.File]::Delete((Join-Path $stateDir 'watchdog-manual-stop.flag'))
             Start-ScheduledTask -TaskName $spec.name -TaskPath '\' -ErrorAction Stop
+            # Supervisor ownership may take 20 seconds and each role has a 45-second startup window.
+            if (-not (Wait-WatchdogRolesReady $stateDir $ConfigPath $port 120)) {
+                throw 'Supervisor task accepted the request, but Host, Tray, Supervisor or dashboard readiness was not confirmed.'
+            }
             return
         }
     }

@@ -123,36 +123,41 @@ Assert-NotContains 'does not stop ngrok service' "Stop-WatchdogManagedService 'n
 
 & {
     . (Join-Path $PSScriptRoot 'watchdog-control-core.ps1')
-    $check = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-UpdateHeartbeat'}, $true)
-    . ([scriptblock]::Create($check.Extent.Text))
     $configPath = 'C:\test instance\devspace-watchdog.config.json'
     $born = [DateTime]::UtcNow.AddMinutes(-1)
     $worker = [pscustomobject]@{CreationDate=$born; ExecutablePath=(Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'); CommandLine='powershell -File "C:\test instance\devspace-watchdog-bootstrap.ps1" -Mode Watch -ScheduledSupervisor -ConfigPath "C:\test instance\devspace-watchdog.config.json"'}
     $sample = [pscustomobject]@{pid=42;role='supervisor';timestamp=[DateTimeOffset]::UtcNow.ToString('o');processStartUtc=$born.ToString('o')}
     function Get-CimInstance { [CmdletBinding()]param($ClassName,$Filter) if ($Filter -eq 'ProcessId=42') { $worker } }
-    function Read-UpdateHeartbeat { $sample }
-    if (-not (Test-UpdateHeartbeat 'fixture' 'supervisor')) { throw 'Matching worker was rejected.' }
+    function Get-WatchdogActiveConsoleSessionId { 7 }
+    if (-not (Test-WatchdogRoleHeartbeat $sample 'supervisor' $configPath)) { throw 'Matching worker was rejected.' }
+    $savedCommand = $worker.CommandLine
+    $worker.CommandLine = $savedCommand.Replace('-ScheduledSupervisor','')
+    if (Test-WatchdogRoleHeartbeat $sample 'supervisor' $configPath) { throw 'Unscheduled supervisor was accepted.' }
+    $worker.CommandLine = $savedCommand
     $sample.processStartUtc = $born.AddSeconds(-1).ToString('o')
-    if (Test-UpdateHeartbeat 'fixture' 'supervisor') { throw 'Reused PID was accepted.' }
+    if (Test-WatchdogRoleHeartbeat $sample 'supervisor' $configPath) { throw 'Reused PID was accepted.' }
     $sample.PSObject.Properties.Remove('processStartUtc')
-    if (-not (Test-UpdateHeartbeat 'fixture' 'supervisor')) { throw 'Verified legacy worker was rejected.' }
+    if (-not (Test-WatchdogRoleHeartbeat $sample 'supervisor' $configPath)) { throw 'Verified legacy worker was rejected.' }
     $worker.CreationDate = [DateTime]::UtcNow.AddSeconds(1)
-    if (Test-UpdateHeartbeat 'fixture' 'supervisor') { throw 'Legacy heartbeat predating its worker was accepted.' }
+    if (Test-WatchdogRoleHeartbeat $sample 'supervisor' $configPath) { throw 'Legacy heartbeat predating its worker was accepted.' }
     $worker.CreationDate = $born
     $worker.CommandLine = $worker.CommandLine.Replace('C:\test instance\devspace-watchdog.config.json', 'C:\other\devspace-watchdog.config.json')
-    if (Test-UpdateHeartbeat 'fixture' 'supervisor') { throw 'Another installation was accepted.' }
+    if (Test-WatchdogRoleHeartbeat $sample 'supervisor' $configPath) { throw 'Another installation was accepted.' }
 
     $worker.CommandLine = 'powershell -File "C:\test instance\devspace-watchdog-tray-ui.ps1" -ConfigPath "C:\test instance\devspace-watchdog.config.json"'
     $sample = [pscustomobject]@{pid=42;role='tray-ui';timestamp=[DateTimeOffset]::UtcNow.ToString('o');processStartUtc=$born.ToString('o');status='Healthy'}
-    if (-not (Test-UpdateHeartbeat 'fixture' 'tray-ui')) { throw 'Connected Tray was rejected.' }
+    $worker | Add-Member -NotePropertyName SessionId -NotePropertyValue 8
+    if (Test-WatchdogRoleHeartbeat $sample 'tray-ui' $configPath) { throw 'Tray in wrong session accepted.' }
+    $worker.SessionId = 7
+    if (-not (Test-WatchdogRoleHeartbeat $sample 'tray-ui' $configPath)) { throw 'Connected Tray was rejected.' }
     foreach ($status in @('Host unavailable', 'Checking', ' ', $null, $false)) {
         $sample.status = $status
-        if (Test-UpdateHeartbeat 'fixture' 'tray-ui') { throw "Tray with status '$status' was accepted as ready." }
+        if (Test-WatchdogRoleHeartbeat $sample 'tray-ui' $configPath) { throw "Tray with status '$status' was accepted as ready." }
     }
     $sample.status = 'Healthy (public verification pending)'
-    if (-not (Test-UpdateHeartbeat 'fixture' 'tray-ui')) { throw 'Connected Tray was rejected after recovery.' }
+    if (-not (Test-WatchdogRoleHeartbeat $sample 'tray-ui' $configPath)) { throw 'Connected Tray was rejected after recovery.' }
     $sample.processStartUtc = $born.AddSeconds(-1).ToString('o')
-    if (Test-UpdateHeartbeat 'fixture' 'tray-ui') { throw 'A healthy label masked a reused Tray PID.' }
+    if (Test-WatchdogRoleHeartbeat $sample 'tray-ui' $configPath) { throw 'A healthy label masked a reused Tray PID.' }
 }
 
 & {
@@ -265,24 +270,23 @@ Assert-NotContains 'does not stop ngrok service' "Stop-WatchdogManagedService 'n
 
 & {
     . (Join-Path $PSScriptRoot 'watchdog-control-core.ps1')
-    foreach ($name in @('Wait-UpdateRolesReady','Test-UpdateHeartbeat')) {
-        $fn = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name}, $true)
-        . ([scriptblock]::Create($fn.Extent.Text))
-    }
-    $StartupTimeoutSeconds = 0
     $configPath = 'C:\fixture\devspace-watchdog.config.json'
     $fixture = @{ owner=42; requests=0; port=18777; replace=$false; worker=$true; response=@{} }
     function Start-Sleep { param($Milliseconds) }
-    function Read-UpdateHeartbeat($Name) {
+    function Read-WatchdogJson($Path) {
+        $Name = Split-Path $Path -Leaf
         $role = switch ($Name) {
             'watchdog-host-heartbeat.json' { 'host' }
             'watchdog-tray-heartbeat.json' { 'tray-ui' }
             'watchdog-supervisor-heartbeat.json' { 'supervisor' }
         }
         if ($role -eq $missingRole) { return $null }
-        return [pscustomobject]@{role=$role;pid=42;timestamp=[DateTimeOffset]::UtcNow.ToString('o');status='Healthy';dashboard="http://127.0.0.1:$($fixture.port)/"}
+        $port = if ($role -eq 'tray-ui' -and $fixture.otherTray) { 18778 } else { $fixture.port }
+        return [pscustomobject]@{role=$role;pid=42;timestamp=[DateTimeOffset]::UtcNow.ToString('o');status='Healthy';dashboard="http://127.0.0.1:$port/"}
     }
-    function Test-WatchdogHeartbeatProcess { $fixture.worker }
+    function Test-WatchdogHeartbeatProcess($Heartbeat,$Role) {
+        return $fixture.worker -and ($fixture.exitRole -ne $Role -or !$fixture.exited)
+    }
     function Get-NetTCPConnection {
         [CmdletBinding()]param($LocalAddress,$LocalPort,$State)
         if ($LocalAddress -ne '127.0.0.1' -or $LocalPort -ne 18777 -or $State -ne 'Listen') { throw 'Unexpected owner query.' }
@@ -294,6 +298,8 @@ Assert-NotContains 'does not stop ngrok service' "Stop-WatchdogManagedService 'n
         $fixture.requests++
         if ($fixture.replace) { $fixture.owner = 43 }
         if ($fixture.exit) { $fixture.worker = $false }
+        if ($fixture.exitRole) { $fixture.exited=$true }
+        if ($fixture.slow) { Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds 1100 }
         return $fixture.response
     }
     $status = @{overall=@{label='Degraded'};timestamp=[DateTimeOffset]::UtcNow.ToString('o');services=@{};stopping=$false}
@@ -301,35 +307,46 @@ Assert-NotContains 'does not stop ngrok service' "Stop-WatchdogManagedService 'n
     $valid = @{reachable=$true;status=200;body=($status | ConvertTo-Json -Depth 5 -Compress)}
     $fixture.response = $valid
     foreach ($missingRole in @('host','tray-ui','supervisor')) {
-        if (Wait-UpdateRolesReady 18777) { throw "Missing $missingRole was accepted as ready." }
+        if (Wait-WatchdogRolesReady 'C:\fixture' $configPath 18777 0) { throw "Missing $missingRole was accepted as ready." }
     }
     $missingRole = ''
     $fixture.port = 18778
-    if (Wait-UpdateRolesReady 18777) { throw 'Dashboard URL mismatch was accepted.' }
+    if (Wait-WatchdogRolesReady 'C:\fixture' $configPath 18777 0) { throw 'Dashboard URL mismatch was accepted.' }
     $fixture.port = 18777
+    $fixture.otherTray=$true
+    if (Wait-WatchdogRolesReady 'C:\fixture' $configPath 18777 0) { throw 'Tray attached to another dashboard was accepted.' }
+    $fixture.otherTray=$false
     foreach ($other in @($null,43,@(42,43))) {
         $fixture.owner = $other
-        if (Wait-UpdateRolesReady 18777) { throw 'Missing, foreign or ambiguous listener was accepted.' }
+        if (Wait-WatchdogRolesReady 'C:\fixture' $configPath 18777 0) { throw 'Missing, foreign or ambiguous listener was accepted.' }
     }
     if ($fixture.requests) { throw 'Unverified listener received a status probe.' }
     $fixture.owner = 42
-    if (-not (Wait-UpdateRolesReady 18777)) { throw 'Valid dashboard rejected. Service health is verified separately.' }
+    if (-not (Wait-WatchdogRolesReady 'C:\fixture' $configPath 18777 0)) { throw 'Valid dashboard rejected. Service health is verified separately.' }
+    foreach ($role in 'tray-ui','supervisor') {
+        $fixture.exitRole=$role; $fixture.exited=$false
+        if (Wait-WatchdogRolesReady 'C:\fixture' $configPath 18777 0) { throw "$role exited during dashboard probe." }
+    }
+    $fixture.exitRole=$null
+    $fixture.slow=$true
+    if (Wait-WatchdogRolesReady 'C:\fixture' $configPath 18777 1) { throw 'Readiness after timeout was accepted.' }
+    $fixture.slow=$false
     $fixture.replace = $true
-    if (Wait-UpdateRolesReady 18777) { throw 'Listener changed during dashboard probe.' }
+    if (Wait-WatchdogRolesReady 'C:\fixture' $configPath 18777 0) { throw 'Listener changed during dashboard probe.' }
     $fixture.replace = $false
     $fixture.owner = 42
     $fixture.exit = $true
-    if (Wait-UpdateRolesReady 18777) { throw 'Host process changed during dashboard probe.' }
+    if (Wait-WatchdogRolesReady 'C:\fixture' $configPath 18777 0) { throw 'Host process changed during dashboard probe.' }
     $fixture.exit = $false
     $fixture.worker = $true
     foreach ($body in @('<html>OK</html>', '{}', "[$($valid.body)]", '{"overall":{"label":"Healthy"},"services":{}}',
         $valid.body.Replace('"stopping":false','"stopping":true'), $valid.body.Replace($status.timestamp,'2000-01-01T00:00:00Z'),
         $valid.body.Replace('"healthy":false','"healthy":"false"'))) {
         $fixture.response = @{reachable=$true;status=200;body=$body}
-        if (Wait-UpdateRolesReady 18777) { throw 'Invalid, stale or stopping dashboard was accepted.' }
+        if (Wait-WatchdogRolesReady 'C:\fixture' $configPath 18777 0) { throw 'Invalid, stale or stopping dashboard was accepted.' }
     }
     $fixture.response = @{reachable=$true;status=302;body=$valid.body}
-    if (Wait-UpdateRolesReady 18777) { throw 'Dashboard redirect was accepted.' }
+    if (Wait-WatchdogRolesReady 'C:\fixture' $configPath 18777 0) { throw 'Dashboard redirect was accepted.' }
 }
 
 # A failed task query is not proof that the supervisor exited.
@@ -516,8 +533,10 @@ switch ($Mode) {
         }
         if ($scenario -eq 'failed-restored-service') { throw 'fixture unhealthy after restore' }
     }
-    function Wait-UpdateRolesReady {
-        param($Port)
+    function Wait-WatchdogRolesReady {
+        param($StateDir,$ConfigPath,$DashboardPort,$TimeoutSeconds)
+        if ($StateDir -cne $InstallDir -or $ConfigPath -cne (Join-Path $InstallDir 'fixture.json') -or
+            $DashboardPort -ne 18777 -or $TimeoutSeconds -ne 17) { throw 'Unexpected update or recovery readiness target' }
         $global:RuntimeRollbackFixture.events.Add('readiness')
         if ($global:RuntimeRollbackFixture.events.Contains('restore')) { return $scenario -ne 'rollback-readiness-failure' }
         if ($scenario -eq 'task-rollback-conflict') { $global:RuntimeRollbackFixture.taskXml=$foreignXml }
@@ -565,6 +584,7 @@ switch ($Mode) {
     foreach ($scenario in @('healthy','router-refused','router-absent','router-foreign','failed-service','failed-restored-service','retry-edit','restore-retry-edit','record-retry-edit','retry-unchanged','readiness-failure','partial-start-failure','copy-failure','stop-failure','check-failure','rollback-readiness-failure','corrupt-record-backup','corrupt-later-backup','changed-source','addition-rollback','addition-conflict','existing-file-conflict','receipt-conflict','task-rollback-conflict','task-rollback-owned','copied-payload-edited','published-receipt-edited')) {
         $global:RuntimeRollbackFixture = @{events=[Collections.Generic.List[string]]::new(); running=$false; ready=$scenario -in @('healthy','router-refused','router-absent','router-foreign','failed-service','failed-restored-service','retry-unchanged'); startFails=$scenario -eq 'partial-start-failure'; copyFails=$scenario -eq 'copy-failure'; stopFails=$scenario -eq 'stop-failure'; checkFails=$scenario -eq 'check-failure'}
         $configPath = Join-Path $InstallDir 'fixture.json'; $config=@{}; $record=@{}; $recordPath=Join-Path $InstallDir 'record.json'
+        $StartupTimeoutSeconds=17
         $payloadFiles=@('payload.ps1')
         $installedMap=@{'payload.ps1'=@{sha256='old'}}; $supervisorSpec=@{name='fixture-supervisor'}
         $backupDir=Join-Path $fixtureRoot "backup-$scenario"

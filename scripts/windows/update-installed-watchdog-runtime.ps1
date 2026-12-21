@@ -239,33 +239,6 @@ function New-UpdateBackup([string]$InstallDir, [string]$SourceDir, [object[]]$Ch
     return [pscustomobject]@{directory=$backupDir;files=$backupFiles;recordPath=$recordBackup;recordHash=$recordBackupHash}
 }
 
-function Read-UpdateHeartbeat([string]$Name) {
-    $path = Join-Path $InstallDir $Name
-    if (-not [IO.File]::Exists($path)) { return $null }
-    try { return Read-WatchdogJson $path } catch { return $null }
-}
-function Test-UpdateHeartbeat([string]$Name, [string]$Role, [int]$MaxAgeSeconds = 15, $Heartbeat = (Read-UpdateHeartbeat $Name)) {
-    if (-not $heartbeat -or [string]$heartbeat.role -ne $Role) { return $false }
-    if ($Role -eq 'tray-ui' -and -not (Test-WatchdogTrayStatusReady $heartbeat.status)) { return $false }
-    $stamp = [DateTimeOffset]::MinValue
-    if (-not [DateTimeOffset]::TryParse([string]$heartbeat.timestamp, [ref]$stamp)) { return $false }
-    $age = ([DateTimeOffset]::UtcNow - $stamp.ToUniversalTime()).TotalSeconds
-    if ($age -lt -5 -or $age -gt $MaxAgeSeconds) { return $false }
-    return Test-WatchdogHeartbeatProcess $heartbeat $Role $configPath
-}
-function Wait-UpdateRolesReady([int]$DashboardPort) {
-    $deadline = [DateTimeOffset]::UtcNow.AddSeconds($StartupTimeoutSeconds)
-    do {
-        $hostHeartbeat = Read-UpdateHeartbeat 'watchdog-host-heartbeat.json'
-        $hostReady = Test-UpdateHeartbeat 'watchdog-host-heartbeat.json' 'host' -Heartbeat $hostHeartbeat
-        $trayReady = Test-UpdateHeartbeat 'watchdog-tray-heartbeat.json' 'tray-ui'
-        $supervisorReady = Test-UpdateHeartbeat 'watchdog-supervisor-heartbeat.json' 'supervisor' 30
-        if ($hostReady -and $trayReady -and $supervisorReady -and
-            (Test-WatchdogDashboardReady $hostHeartbeat $DashboardPort $configPath)) { return $true }
-        Start-Sleep -Milliseconds 300
-    } while ([DateTimeOffset]::UtcNow -lt $deadline)
-    return $false
-}
 function Test-UpdateServiceAcceptable([string]$Name, $Service) {
     if (-not $Service -or $Service.enabled -isnot [bool]) { return $false }
     if (-not $Service.enabled) { return $true }
@@ -442,7 +415,7 @@ $loginSnapshot = $null
 if ($null -ne $plannedLogin -and -not [object]::Equals($plannedLogin,$record.runValue)) {
     if ('run-devspace-watchdog-tray-hidden.vbs' -in @($changes.name)) { throw 'Cannot replace the preserved Tray launcher.' }
     $loginSnapshot = [pscustomobject]@{ name=$record.runName; kind='String'; current=$plannedLogin; recorded=$record.runValue; action='preserve' }
-    Write-Host 'Verified historical Tray launcher. Preserve login for runtime updates only. Uninstall and legacy restore still require review.'
+    Write-Host 'Historical Tray login entry and file match. Login startup was not tested. Preserve the entry for runtime updates only. Uninstall and legacy restore still require review.'
 }
 if (-not $changes.Count) {
     Write-Host 'Installed Watchdog runtime already matches this source.'
@@ -516,7 +489,7 @@ try {
     $rolesStopped = $false
     & (Join-Path $InstallDir 'devspace-watchdog-bootstrap.ps1') -Mode Run -ConfigPath $configPath
     Start-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction Stop
-    if (-not (Wait-UpdateRolesReady ([int](Get-WatchdogControlSettings $config).dashboardPort))) { throw 'Updated Host/Tray/Supervisor did not become ready in time.' }
+    if (-not (Wait-WatchdogRolesReady $InstallDir $configPath ([int](Get-WatchdogControlSettings $config).dashboardPort) $StartupTimeoutSeconds)) { throw 'Updated Host/Tray/Supervisor did not become ready in time.' }
     # Check the services while the previous Router is still available for rollback.
     Wait-UpdateServiceHealth
     if ($routerChanged) {
@@ -575,7 +548,7 @@ try {
         }
         & (Join-Path $InstallDir 'devspace-watchdog-bootstrap.ps1') -Mode Run -ConfigPath $configPath
         Start-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction Stop
-        if (-not (Wait-UpdateRolesReady ([int](Get-WatchdogControlSettings $config).dashboardPort))) {
+        if (-not (Wait-WatchdogRolesReady $InstallDir $configPath ([int](Get-WatchdogControlSettings $config).dashboardPort) $StartupTimeoutSeconds)) {
             throw 'Restored Host, Tray, Supervisor or dashboard did not become ready.'
         }
         Wait-UpdateServiceHealth -ExpectedRouterPid $restoredOwner
@@ -583,7 +556,7 @@ try {
     throw "Runtime update failed and payload was restored: $failure. Backup: $backupDir"
 }
 
-Write-Host "Watchdog runtime update complete. Backup: $backupDir" -ForegroundColor Green
+Write-Host "Watchdog runtime update complete. Login startup was not tested. Backup: $backupDir" -ForegroundColor Green
 } finally {
     try { if ($lease) { Exit-StackOperation $lease } }
     finally { foreach ($handle in $releaseHandles) { $handle.Dispose() } }

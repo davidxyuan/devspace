@@ -510,6 +510,19 @@ receipt and match a pinned checkout of the historical file. The private
 runtime backup records both commands for review. The updater checks again
 before downtime and never writes the login entry or changes its ownership.
 
+Matching the entry and file proves configuration identity only. When the
+login bootstrap hands Watch to the scheduled supervisor, it now waits for
+fresh Host, Tray and scheduled Supervisor heartbeats, the Tray connection
+in the active console session (when present), and a dashboard response
+from the verified Host. If readiness is still unconfirmed after the
+two-minute login wait, it reports a failure without issuing another start request.
+An already running, verified supervisor can satisfy this check.
+
+The updater uses the same readiness checks after updating and after
+restoring the runtime. These checks cannot prove that Windows will invoke
+the login launcher or that endpoint protection allowed it. Verify the
+login event separately before declaring a rollout successful.
+
 Any other mismatch requires review. Keep the current entry, receipt and
 original backup manifest together. Uninstallation, return to the legacy
 poller and reinstallation still reject a changed login entry. Do not edit
