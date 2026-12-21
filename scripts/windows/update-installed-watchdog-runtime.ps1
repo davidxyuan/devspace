@@ -120,7 +120,7 @@ function Copy-UpdateFile([string]$Source, [string]$Destination, [string]$Expecte
     } finally { $sha.Dispose() }
 }
 function New-UpdateBackup([string]$InstallDir, [string]$SourceDir, [object[]]$Changes, [string]$MachineSlug,
-    [string]$PlannedRecordHash, [string]$SupervisorName, [string]$SupervisorXml, $LoginSnapshot) {
+    [string]$PlannedRecordHash, [string]$PlannedConfigHash, [string]$SupervisorName, [string]$SupervisorXml, $LoginSnapshot) {
     if ([string]::IsNullOrWhiteSpace($SupervisorXml)) { throw 'Cannot back up an empty supervisor task definition.' }
     $backupDir = New-InstallBackupDirectory $InstallDir 'runtime-update'
     $recordPath = Join-Path $InstallDir 'watchdog-tray-install.json'
@@ -163,6 +163,22 @@ function New-UpdateBackup([string]$InstallDir, [string]$SourceDir, [object[]]$Ch
     }
     if (-not [string]::Equals([IO.File]::ReadAllText($taskBackup), $SupervisorXml, [StringComparison]::Ordinal)) {
         throw 'Supervisor task backup differs from the exported definition.'
+    }
+    # A valid backup can already be stale. Abort before Stop, where a conflict would block rollback.
+    foreach ($change in $Changes) {
+        $source = Join-Path $SourceDir $change.name
+        $target = Join-Path $InstallDir $change.name
+        if (-not (Test-InstallTransactionFile $source) -or (Get-WatchdogFileSha256 $source) -ne $change.sourceHash) {
+            throw "Update source changed during backup: $source"
+        }
+        if ((Test-InstallTransactionFile $target) -ne $change.targetExisted -or
+            ($change.targetExisted -and (Get-WatchdogFileSha256 $target) -ne $change.targetHash)) {
+            throw "Installed file changed during backup: $target"
+        }
+    }
+    $settings = Join-Path $InstallDir 'devspace-watchdog.config.json'
+    if (-not (Test-InstallTransactionFile $settings) -or (Get-WatchdogFileSha256 $settings) -ne $PlannedConfigHash) {
+        throw "Configuration changed during backup: $settings"
     }
     return [pscustomobject]@{directory=$backupDir;files=$backupFiles;recordPath=$recordBackup;recordHash=$recordBackupHash}
 }
@@ -368,7 +384,7 @@ if ($routerChanged) {
     }
 }
 if (-not $plannedConfigHash -or (Get-WatchdogFileSha256 $configPath) -cne $plannedConfigHash) { throw 'Configuration changed before backup.' }
-$backupSet = New-UpdateBackup -InstallDir $InstallDir -SourceDir $SourceDir -Changes $changes -MachineSlug $config.machineSlug `
+$backupSet = New-UpdateBackup -InstallDir $InstallDir -SourceDir $SourceDir -Changes $changes -MachineSlug $config.machineSlug -PlannedConfigHash $plannedConfigHash `
     -PlannedRecordHash $plannedRecordHash -SupervisorName $supervisorSpec.name -SupervisorXml $previousSupervisorTaskXml -LoginSnapshot $loginSnapshot
 $backupDir = $backupSet.directory
 $backupFiles = $backupSet.files

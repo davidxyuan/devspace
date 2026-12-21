@@ -310,6 +310,7 @@ Assert-NotContains 'does not stop ngrok service' "Stop-WatchdogManagedService 'n
 
 # Exercise backup creation on NTFS without invoking a service or registering a task.
 & {
+    Assert-Contains 'backs up against the planned configuration' '-PlannedConfigHash $plannedConfigHash'
     . (Join-Path $PSScriptRoot 'watchdog-install-transaction.ps1')
     $definition = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'New-UpdateBackup'}, $true)
     if (-not $definition) { throw 'Missing runtime backup preflight.' }
@@ -320,17 +321,31 @@ Assert-NotContains 'does not stop ngrok service' "Stop-WatchdogManagedService 'n
     function Write-WatchdogAtomicJson($Path,$Value,[switch]$PassThruHash) {
         & $writeJson $Path $Value -PassThruHash:$PassThruHash
         if ($damage) { [IO.File]::WriteAllText((Join-Path (Split-Path $Path -Parent) $damage),'changed') }
+        if ($edit) {
+            if ($edit -eq 'remove') { [IO.File]::Delete($payload) }
+            else { [IO.File]::WriteAllText($edit,'independent change') }
+        }
     }
     try {
         [void][IO.Directory]::CreateDirectory($root)
         $payload = Join-Path $root 'payload.txt'
+        $settings = Join-Path $root 'devspace-watchdog.config.json'
+        $incoming = [IO.Directory]::CreateDirectory((Join-Path $root 'source')).FullName
+        $staged = Join-Path $incoming 'payload.txt'
+        $addition = Join-Path $root 'addition.txt'
+        [IO.File]::WriteAllText($settings,'{}')
+        [IO.File]::WriteAllText($staged,'candidate')
+        [IO.File]::WriteAllText((Join-Path $incoming 'addition.txt'),'new')
         $receipt = Join-Path $root 'watchdog-tray-install.json'
         [IO.File]::WriteAllText($payload,'installed')
         [IO.File]::WriteAllText($receipt,'{}')
-        $change = @{name='payload.txt';targetExisted=$true;targetHash=(Get-WatchdogFileSha256 $payload);sourceHash=('a' * 64)}
-        $inputArgs = @{InstallDir=$root; SourceDir=$root; Changes=@($change); MachineSlug='fixture'
+        $change = @{name='payload.txt';targetExisted=$true;targetHash=(Get-WatchdogFileSha256 $payload);sourceHash=(Get-WatchdogFileSha256 $staged)}
+        $new = @{name='addition.txt';targetExisted=$false;sourceHash=(Get-WatchdogFileSha256 (Join-Path $incoming 'addition.txt'))}
+        $inputArgs = @{InstallDir=$root; SourceDir=$incoming; Changes=@($change,$new); MachineSlug='fixture'
+            PlannedConfigHash=(Get-WatchdogFileSha256 $settings)
             PlannedRecordHash=(Get-WatchdogFileSha256 $receipt); SupervisorName='fixture'; SupervisorXml='<Task />'}
         $artifacts = @('payload.txt','watchdog-tray-install.json','previous-supervisor-task.xml','runtime-update-manifest.json')
+        $edit = ''
         $damage = ''
         $verified = New-UpdateBackup @inputArgs
         if (-not (Get-Acl -LiteralPath $verified.directory).AreAccessRulesProtected) { throw 'Runtime backup inherited parent access.' }
@@ -343,6 +358,21 @@ Assert-NotContains 'does not stop ngrok service' "Stop-WatchdogManagedService 'n
             try { New-UpdateBackup @inputArgs; throw "Accepted damaged backup: $damage" }
             catch { if ($_.Exception.Message -notlike "*Backup verification failed: $damage*") { throw } }
         }
+        $damage = ''
+        $accepted = @()
+        foreach ($edit in @($payload,'remove',$addition,$settings,$staged)) {
+            try { [void](New-UpdateBackup @inputArgs); $accepted += $edit }
+            catch { if ($_.Exception.Message -notlike '*changed during backup:*') { throw } }
+            if ($edit -eq 'remove') {
+                if ([IO.File]::Exists($payload)) { throw 'Recreated an independently removed target.' }
+            } elseif ([IO.File]::ReadAllText($edit) -cne 'independent change') { throw "Lost edit to $edit" }
+            [IO.File]::WriteAllText($payload,'installed')
+            [IO.File]::WriteAllText($settings,'{}')
+            [IO.File]::WriteAllText($staged,'candidate')
+            [IO.File]::Delete($addition)
+        }
+        if ($accepted.Count) { throw "Backup allowed downtime with changed inputs: $accepted" }
+        Write-Output 'PASS: backup rejected target edit, deletion, unexpected addition, settings drift and source drift before downtime.'
     } finally {
         if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($root)) -ne [IO.Path]::GetTempPath().TrimEnd('\') -or
             [IO.Path]::GetFileName($root) -notmatch '^watchdog-update-backup-[a-f0-9]{32}$') { throw 'Unexpected fixture path.' }

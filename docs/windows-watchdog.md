@@ -500,6 +500,13 @@ that existed, install receipt, supervisor XML and manifest. A redirected
 `configuration-backups` directory or unverifiable permissions stop the update.
 Existing backups retain their original permissions.
 
+After reading back the backup, the updater checks the watchdog configuration,
+each source file selected for replacement and its installed destination again.
+If a file changed, disappeared or appeared at a previously empty destination,
+the update stops before requesting downtime. Keep the edit and run a new
+preview. A later edit can still interrupt replacement or rollback, so check
+the reported backup and service status before retrying.
+
 When the Router script changes and the Router is enabled, the runtime updater
 checks for a single matching listener with zero active requests before backup.
 It checks again under the service lock before stopping that Router. A new
