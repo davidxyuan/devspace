@@ -73,6 +73,35 @@ if ($loginCheck -lt 0 -or $loginCheck -ge $source.IndexOf('if (-not $Apply)') -o
     throw 'Login must be checked before preview and rechecked after backup outside the stop/rollback block.'
 }
 if ($source.IndexOf('throw $applyRestriction') -gt $source.IndexOf('$lease = Enter-StackOperation')) { throw 'Restricted Apply must stop before acquiring the lease.' }
+if ($source.IndexOf('throw $applyRestriction') -gt $source.IndexOf('. (Join-Path $PSScriptRoot')) { throw 'Restricted Apply must stop before loading helpers.' }
+& {
+    # Real Windows catalogs. A matching SHA-256 set alone never constitutes publisher approval.
+    $fn = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-UpdateCatalog'}, $true)
+    . ([scriptblock]::Create($fn.Extent.Text))
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ('tray-catalog-' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($dir)
+    $data = Join-Path $dir 'payload.txt'
+    $cat = Join-Path $dir 'devspace-watchdog-runtime.cat'
+    try {
+        [IO.File]::WriteAllText($data, 'original')
+        [void](New-FileCatalog -Path $data -CatalogFilePath $cat -CatalogVersion 2.0 -ErrorAction Stop)
+        foreach ($case in @('unsigned','modified')) {
+            if ($case -eq 'modified') { [IO.File]::WriteAllText($data, 'edited') }
+            $handles = [Collections.Generic.List[IO.FileStream]]::new()
+            $errorText = ''
+            try { Assert-UpdateCatalog $dir @('payload.txt') $handles }
+            catch { $errorText = $_.Exception.Message }
+            finally { foreach ($h in $handles) { $h.Dispose() } }
+            $expectedError = if ($case -eq 'unsigned') { '*signature is missing or invalid*' } else { '*does not match the release*' }
+            if ($errorText -notlike $expectedError) { throw "Catalog case $case failed: $errorText" }
+        }
+        Write-Host 'PASS: machine trust required even with matching hashes. Changed catalog payload rejected.'
+    } finally {
+        [IO.File]::Delete($cat)
+        [IO.File]::Delete($data)
+        [IO.Directory]::Delete($dir)
+    }
+}
 & {
     $preview = $ast.Find({param($node) $node -is [Management.Automation.Language.IfStatementAst] -and $node.Clauses[0].Item1.Extent.Text -eq '-not $Apply'}, $true)
     $Apply = $false
@@ -433,6 +462,13 @@ switch ($Mode) {
         $global:RuntimeRollbackFixture.taskXml=$Xml
         $global:RuntimeRollbackFixture.events.Add('restore-task')
     }
+    function Wait-UpdateServiceHealth {
+        $global:RuntimeRollbackFixture.events.Add('check-services')
+        if ($scenario -eq 'failed-service' -and !$global:RuntimeRollbackFixture.events.Contains('restore')) {
+            throw 'fixture post-start service failure'
+        }
+        if ($scenario -eq 'failed-restored-service') { throw 'fixture unhealthy after restore' }
+    }
     function Wait-UpdateRolesReady {
         param($Port)
         $global:RuntimeRollbackFixture.events.Add('readiness')
@@ -456,8 +492,8 @@ switch ($Mode) {
     function Copy-UpdateFile {
         param($Source,$Destination,$ExpectedHash,[switch]$CreateNew,$DestinationHash)
         if ($global:RuntimeRollbackFixture.running) { throw 'attempted overwrite while fixture role was running' }
-        $global:RuntimeRollbackFixture.events.Add($(if ($Source -like '*backup*') {'restore'} else {'copy-new'}))
-        $isRestore = $Source -like '*backup*'
+        $isRestore = [IO.Path]::GetDirectoryName($Source) -eq $backupDir
+        $global:RuntimeRollbackFixture.events.Add($(if ($isRestore) {'restore'} else {'copy-new'}))
         $lockCopy = ($scenario -in @('retry-edit','retry-unchanged') -and -not $isRestore) -or
             ($scenario -eq 'restore-retry-edit' -and $isRestore -and $Destination -like '*payload.ps1') -or
             ($scenario -eq 'record-retry-edit' -and $isRestore -and $Destination -like '*record.json')
@@ -473,14 +509,14 @@ switch ($Mode) {
         }
         try { & $copyFile $Source $Destination $ExpectedHash -CreateNew:$CreateNew -DestinationHash $DestinationHash }
         finally { if ($lockCopy) { $reader.Dispose() } }
-        if ($scenario -eq 'copied-payload-edited' -and $Source -notlike '*backup*') { [IO.File]::WriteAllText($Destination, 'user edit') }
-        if ($global:RuntimeRollbackFixture.copyFails -and $Source -notlike '*backup*') { throw 'fixture copy failed after replacing its destination' }
+        if ($scenario -eq 'copied-payload-edited' -and !$isRestore) { [IO.File]::WriteAllText($Destination, 'user edit') }
+        if ($global:RuntimeRollbackFixture.copyFails -and !$isRestore) { throw 'fixture copy failed after replacing its destination' }
     }
     $previousSupervisorTaskXml='<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><RegistrationInfo><Description>original</Description></RegistrationInfo><Actions><Exec><Command>original.exe</Command></Exec></Actions></Task>'
     $candidateXml=$previousSupervisorTaskXml.Replace('original.exe','candidate.exe')
     $foreignXml=$candidateXml.Replace('>original<','>user edit<')
-    foreach ($scenario in @('healthy','retry-edit','restore-retry-edit','record-retry-edit','retry-unchanged','readiness-failure','partial-start-failure','copy-failure','stop-failure','check-failure','rollback-readiness-failure','corrupt-record-backup','corrupt-later-backup','changed-source','addition-rollback','addition-conflict','existing-file-conflict','receipt-conflict','task-rollback-conflict','task-rollback-owned','copied-payload-edited','published-receipt-edited')) {
-        $global:RuntimeRollbackFixture = @{events=[Collections.Generic.List[string]]::new(); running=$false; ready=$scenario -in @('healthy','retry-unchanged'); startFails=$scenario -eq 'partial-start-failure'; copyFails=$scenario -eq 'copy-failure'; stopFails=$scenario -eq 'stop-failure'; checkFails=$scenario -eq 'check-failure'}
+    foreach ($scenario in @('healthy','failed-service','failed-restored-service','retry-edit','restore-retry-edit','record-retry-edit','retry-unchanged','readiness-failure','partial-start-failure','copy-failure','stop-failure','check-failure','rollback-readiness-failure','corrupt-record-backup','corrupt-later-backup','changed-source','addition-rollback','addition-conflict','existing-file-conflict','receipt-conflict','task-rollback-conflict','task-rollback-owned','copied-payload-edited','published-receipt-edited')) {
+        $global:RuntimeRollbackFixture = @{events=[Collections.Generic.List[string]]::new(); running=$false; ready=$scenario -in @('healthy','failed-service','failed-restored-service','retry-unchanged'); startFails=$scenario -eq 'partial-start-failure'; copyFails=$scenario -eq 'copy-failure'; stopFails=$scenario -eq 'stop-failure'; checkFails=$scenario -eq 'check-failure'}
         $configPath = Join-Path $InstallDir 'fixture.json'; $config=@{}; $record=@{}; $recordPath=Join-Path $InstallDir 'record.json'
         $payloadFiles=@('payload.ps1')
         $installedMap=@{'payload.ps1'=@{sha256='old'}}; $supervisorSpec=@{name='fixture-supervisor'}
@@ -531,6 +567,14 @@ switch ($Mode) {
             if ($scenario -eq 'retry-unchanged' -and -not $events.Contains('retry')) { throw 'Expected a sharing violation and retry.' }
             if ($failureMessage -or $events.Contains('restore')) { throw "Healthy update failed: $failureMessage" }
             if ([IO.File]::ReadAllText((Join-Path $InstallDir 'payload.ps1')) -ne 'new payload') { throw 'Successful update did not copy its payload.' }
+        } elseif ($scenario -in @('failed-service','failed-restored-service')) {
+            if ([IO.File]::ReadAllText((Join-Path $InstallDir 'payload.ps1')) -cne 'old payload' -or
+                [IO.File]::ReadAllText($recordPath) -cne 'old record' -or
+                @($events | Where-Object { $_ -eq 'check-services' }).Count -ne 2) {
+                throw "Post-start failure must restore and recheck services: $scenario $failureMessage"
+            }
+            if ($scenario -eq 'failed-service' -and $failureMessage -notlike '*payload was restored*fixture post-start service failure*') { throw $failureMessage }
+            if ($scenario -eq 'failed-restored-service' -and $failureMessage -notlike '*Rollback also needs attention*fixture unhealthy after restore*') { throw $failureMessage }
         } elseif ($scenario -eq 'task-rollback-conflict') {
             if ($failureMessage -notlike '*Rollback also needs attention*Supervisor task definition changed*' -or $events.Contains('restore-task') -or $events.Contains('restore') -or $global:RuntimeRollbackFixture.taskXml -cne $foreignXml) {
                 throw "Task conflict was mishandled during rollback: $failureMessage"

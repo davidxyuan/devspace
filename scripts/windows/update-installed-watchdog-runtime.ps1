@@ -5,6 +5,7 @@ param(
     [string]$ExpectedMachineSlug = "",
     [int]$StartupTimeoutSeconds = 30,
     [switch]$AllowHermesBusyTransport,
+    [switch]$RequireSignedCatalog,
     [switch]$Apply
 )
 
@@ -35,13 +36,71 @@ $allFiles = @($payloadFiles + $backendFiles)
 $configPath = Join-Path $InstallDir 'devspace-watchdog.config.json'
 $recordPath = Join-Path $InstallDir 'watchdog-tray-install.json'
 
+function Test-UpdateKasperskyEndpointSecurity {
+    if (Get-Process -Name 'avp' -ErrorAction SilentlyContinue) { return $true }
+    foreach ($root in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
+        if ($root -and [IO.Directory]::Exists((Join-Path $root 'Kaspersky Lab'))) { return $true }
+    }
+    return $false
+}
+
+function Assert-UpdateCatalog([string]$Directory, [string[]]$Names, $Handles) {
+    $catalog = Join-Path $Directory 'devspace-watchdog-runtime.cat'
+    $paths = @($Names | ForEach-Object { Join-Path $Directory $_ })
+    # Windows opens the payload exclusively during catalog verification. Pin the catalog first.
+    if ([IO.File]::GetAttributes($catalog) -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked runtime catalog.' }
+    $Handles.Add([IO.File]::OpenRead($catalog))
+    $info = Microsoft.PowerShell.Security\Test-FileCatalog -CatalogFilePath $catalog -Path $paths -Detailed -ErrorAction Stop
+    if ($info.Status -ne 'Valid' -or $info.HashAlgorithm -ne 'SHA256' -or $info.CatalogItems.Count -ne $Names.Count) {
+        throw 'Runtime catalog does not match the release.'
+    }
+    foreach ($name in $Names) {
+        # Compare again through the handle kept open until the transaction finishes.
+        $path = Join-Path $Directory $name
+        if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked release file.' }
+        $stream = [IO.File]::OpenRead($path)
+        $Handles.Add($stream)
+        $hash = (Get-FileHash -InputStream $stream -Algorithm SHA256 -ErrorAction Stop).Hash
+        if (!$hash -or $info.CatalogItems[$name] -ne $hash) { throw "Runtime catalog hash mismatch: $name" }
+    }
+    $cert = $info.Signature.SignerCertificate
+    if (!$cert -or $info.Signature.Status -ne 'Valid') { throw 'Runtime catalog signature is missing or invalid.' }
+    $publisher = Get-Item -LiteralPath "Cert:\LocalMachine\TrustedPublisher\$($cert.Thumbprint)" -ErrorAction Stop
+    if (!$publisher -or $publisher.GetRawCertDataString() -cne $cert.GetRawCertDataString()) { throw 'Runtime signer is not a machine-trusted publisher.' }
+
+    # Trust in a publisher does not approve every release. Only read the machine policy.
+    $approved = [Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\SOFTWARE\Policies\DevSpace\Watchdog', 'ApprovedRuntimeCatalogSHA256', $null)
+    if ($approved -isnot [string] -or $approved -notmatch '^[a-fA-F0-9]{64}$' -or
+        (Get-FileHash -LiteralPath $catalog -Algorithm SHA256 -ErrorAction Stop).Hash -ne $approved) {
+        throw 'No matching machine approval for this signed release.'
+    }
+}
+
+$lease = $null
+$releaseHandles = [Collections.Generic.List[IO.FileStream]]::new()
+try {
+$applyRestriction = if (Test-UpdateKasperskyEndpointSecurity) {
+    'Kaspersky Endpoint Security detected. Batch updates are disabled without an approved signed runtime catalog. This is a DevSpace policy check.'
+}
+if ($RequireSignedCatalog -or [IO.File]::Exists((Join-Path $PSScriptRoot 'devspace-watchdog-runtime.cat'))) {
+    try {
+        if ($SourceDir -cne $PSScriptRoot) { throw 'The signed updater and runtime must share one directory.' }
+        Assert-UpdateCatalog $PSScriptRoot ($allFiles + @('update-installed-watchdog-runtime.ps1','update-installed-watchdog-runtime.cjs')) $releaseHandles
+        $applyRestriction = $null
+    } catch {
+        throw "Batch updates are disabled. Runtime release verification failed: $($_.Exception.Message)"
+    }
+}
+if ($Apply) {
+    if ($applyRestriction) { throw $applyRestriction }
+}
 foreach ($name in @('watchdog-control-core.ps1','watchdog-install-transaction.ps1','stack-operation.ps1','devspace-watchdog-bootstrap.ps1')) {
     $required = Join-Path $SourceDir $name
     if (-not [IO.File]::Exists($required)) { throw "Update source is incomplete: $required" }
 }
-. (Join-Path $SourceDir 'watchdog-control-core.ps1')
-. (Join-Path $SourceDir 'watchdog-install-transaction.ps1')
-. (Join-Path $SourceDir 'stack-operation.ps1')
+. (Join-Path $PSScriptRoot 'watchdog-control-core.ps1')
+. (Join-Path $PSScriptRoot 'watchdog-install-transaction.ps1')
+. (Join-Path $PSScriptRoot 'stack-operation.ps1')
 
 function Assert-UpdatePowerShellSyntax([string]$Path) {
     $tokens = $null; $errors = $null
@@ -73,13 +132,6 @@ function Test-UpdateBackendBaseline([string]$Name, [string]$Target, [string]$Act
     if ($Actual -ieq $expected) { return $true }
     $original = Join-Path $root $relative
     return [IO.File]::Exists($original) -and (Get-WatchdogFileSha256 $original) -ieq $expected -and (Test-UpdateContentEqual $Target $original)
-}
-function Test-UpdateKasperskyEndpointSecurity {
-    if (Get-Process -Name 'avp' -ErrorAction SilentlyContinue) { return $true }
-    foreach ($root in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
-        if ($root -and [IO.Directory]::Exists((Join-Path $root 'Kaspersky Lab'))) { return $true }
-    }
-    return $false
 }
 function Copy-UpdateFile([string]$Source, [string]$Destination, [string]$ExpectedHash, [switch]$CreateNew, [string]$DestinationHash) {
     if (-not $CreateNew -and $DestinationHash -notmatch '^[0-9a-f]{64}$') { throw "Missing destination hash: $Destination" }
@@ -280,13 +332,7 @@ function Get-UpdateStableHealth([int]$Attempts = 8, [int]$DelayMilliseconds = 75
     throw 'Watchdog services did not remain healthy for two consecutive preflight checks.'
 }
 
-$lease = $null
-$applyRestriction = if (Test-UpdateKasperskyEndpointSecurity) {
-    'Kaspersky Endpoint Security detected. Batch updates are disabled by the DevSpace updater. This check does not report a detection verdict.'
-}
-try {
 if ($Apply) {
-    if ($applyRestriction) { throw $applyRestriction }
     if ([IO.File]::Exists((Join-Path $InstallDir 'stack-management\node-runtime-update.lock'))) {
         throw 'An older Node runtime update is running or needs recovery; inspect its lock and backup before continuing.'
     }
@@ -429,6 +475,8 @@ try {
     & (Join-Path $InstallDir 'devspace-watchdog-bootstrap.ps1') -Mode Run -ConfigPath $configPath
     Start-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction Stop
     if (-not (Wait-UpdateRolesReady ([int](Get-WatchdogControlSettings $config).dashboardPort))) { throw 'Updated Host/Tray/Supervisor did not become ready in time.' }
+    # Check the services while the previous Router is still available for rollback.
+    Wait-UpdateServiceHealth
 } catch {
     if (-not $lease) { throw }
     $failure = $_.Exception.Message
@@ -476,10 +524,16 @@ try {
         if (-not (Wait-UpdateRolesReady ([int](Get-WatchdogControlSettings $config).dashboardPort))) {
             throw 'Restored Host, Tray, Supervisor or dashboard did not become ready.'
         }
+        Wait-UpdateServiceHealth
     } catch { throw "Runtime update failed: $failure. Rollback also needs attention: $($_.Exception.Message). Backup: $backupDir" }
     throw "Runtime update failed and payload was restored: $failure. Backup: $backupDir"
 }
 
-Confirm-UpdatedServices -RouterChanged $routerChanged -BackupDirectory $backupDir -RouterPlan $routerPlan
+if ($routerChanged) {
+    Confirm-UpdatedServices -RouterChanged $true -BackupDirectory $backupDir -RouterPlan $routerPlan
+}
 Write-Host "Watchdog runtime update complete. Backup: $backupDir" -ForegroundColor Green
-} finally { Exit-StackOperation $lease }
+} finally {
+    try { if ($lease) { Exit-StackOperation $lease } }
+    finally { foreach ($handle in $releaseHandles) { $handle.Dispose() } }
+}

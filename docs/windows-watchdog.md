@@ -461,13 +461,26 @@ channels first, then run the installer with `-UserMode`.
 
 Run `scripts/windows/update-installed-watchdog-runtime.ps1` without `-Apply`
 to check the machine, installed receipt, supervisor, and proposed file changes.
-Preview leaves the running installation in place and creates no backup. Both
-updaters disable batch changes when they detect Kaspersky Endpoint Security.
-This is a DevSpace policy check. It cannot tell whether endpoint protection
-has examined a particular release. Keep the current installation if the
-preview reports this restriction. Check the local protection report separately
-and use an approved distribution channel for a reviewed build. A successful
-test exit code cannot resolve a security event.
+Preview leaves the running installation in place and creates no backup.
+On machines with Kaspersky Endpoint Security, DevSpace requires a reviewed
+release with a signed Windows file catalog for batch updates. This policy
+does not change endpoint protection or establish a verdict on any file.
+Keep the current installation if the preview reports a restriction or a
+security event needs review.
+
+For an approved distribution, put `devspace-watchdog-runtime.cat` beside the
+two updater scripts in the released `scripts/windows` directory. The catalog
+must cover exactly the 14 runtime files listed by the updater and both
+updater scripts, using their final bytes. The native updater checks the
+[Windows SHA-256 file catalog and its signature](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/test-filecatalog?view=powershell-7.5)
+and requires the signing certificate in the existing [local machine](https://learn.microsoft.com/windows-hardware/drivers/install/local-machine-and-current-user-certificate-stores)
+Trusted Publishers store. DevSpace separately checks the signed catalog's
+SHA-256 against the machine's DevSpace policy (`ApprovedRuntimeCatalogSHA256`
+at `HKLM\SOFTWARE\Policies\DevSpace\Watchdog`). A trusted publisher alone
+cannot authorize a release. The updater never writes that policy or adds a
+certificate. It verifies any supplied catalog even on machines without
+Kaspersky. This check covers only the Tray runtime. Obtain and verify the
+updater itself through an approved channel before starting it.
 
 Developer test suites and the three retired Tray launchers stay in the
 source checkout. Run tests there. The npm package and OneClick archive
@@ -510,6 +523,11 @@ If a file changed, disappeared or appeared at a previously empty destination,
 the update stops before requesting downtime. Keep the edit and run a new
 preview. A later edit can still interrupt replacement or rollback, so check
 the reported backup and service status before retrying.
+
+The updater checks service health after the Tray starts, while rollback can
+still use the original Router process. A failure at this point triggers the
+existing file, receipt and task rollback. It rechecks service health after
+restoration. A failed recheck requires attention even if file recovery succeeded.
 
 When the Router script changes and the Router is enabled, the runtime updater
 checks for a single matching listener with zero active requests before backup.

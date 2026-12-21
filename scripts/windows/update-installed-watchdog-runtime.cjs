@@ -242,7 +242,9 @@ function parseArgs(argv) {
 function applyWithPowerShell(args) {
   const powershell = path.join(process.env.WINDIR || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const parameters = ["-NoProfile", "-File", path.join(__dirname, "update-installed-watchdog-runtime.ps1"),
-    "-InstallDir", path.resolve(args.installDir), "-SourceDir", path.resolve(args.sourceDir), "-Apply"];
+    "-InstallDir", path.resolve(args.installDir), "-SourceDir", path.resolve(args.sourceDir)];
+  if (args.apply) parameters.push("-Apply");
+  if (args.requireSignedCatalog) parameters.push("-RequireSignedCatalog");
   if (args.expectedMachineSlug) parameters.push("-ExpectedMachineSlug", args.expectedMachineSlug);
   if (args.allowHermesBusy) parameters.push("-AllowHermesBusyTransport");
   // The shared transaction owns its OS-held lease through validation and rollback.
@@ -260,13 +262,19 @@ async function main(argv = process.argv.slice(2)) {
     throw new Error("Dashboard Port must be an integer from 1 through 65535.");
   }
   await stableHealth(port, args.allowHermesBusy);
+  // Only the native transaction can verify Windows publisher trust and hold the files open.
+  const catalog = fs.existsSync(path.join(__dirname, "devspace-watchdog-runtime.cat"));
+  if (catalog && !plan.autostartRestriction) {
+    applyWithPowerShell({ ...args, requireSignedCatalog: true });
+    return { changed: plan.changes.length, routerRestartRequired: !args.apply && plan.changes.some(x => x.name === "mcp-router.cjs") };
+  }
   console.log(`Machine: ${plan.config.machineSlug}`);
   console.log(`InstallDir: ${plan.installDir}`);
   console.log(`Changed runtime files: ${plan.changes.length}`);
   for (const change of plan.changes) console.log(` - ${change.name}`);
   if (plan.preserveHistoricalLogin) console.log("Verified historical Tray launcher. Preserve login for runtime updates only. Uninstall and legacy restore still require review.");
   const restrictions = [];
-  if (kasperskyEndpointSecurityActive()) restrictions.push("Kaspersky Endpoint Security detected. Batch updates are disabled by the DevSpace updater. This check does not report a detection verdict.");
+  if (kasperskyEndpointSecurityActive()) restrictions.push("Kaspersky Endpoint Security detected. Batch updates are disabled without an approved signed runtime catalog. This is a DevSpace policy check.");
   if (plan.autostartRestriction) restrictions.push(plan.autostartRestriction);
   const applyRestriction = restrictions.join(" ");
   if (args.apply && applyRestriction) throw new Error(applyRestriction);

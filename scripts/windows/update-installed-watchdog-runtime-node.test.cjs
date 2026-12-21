@@ -196,7 +196,7 @@ async function delegationChecks() {
   const vm = require("node:vm");
   const installDir = path.resolve(os.tmpdir(), "runtime fixture-'$();-測試");
   const sourceDir = path.resolve(__dirname);
-  for (const scenario of ["preview", "guarded-preview", "drift-preview", "drift", "healthy", "invalid-port", "guard", "health", "child-failure", "spawn-failure"]) {
+  for (const scenario of ["catalog-preview", "catalog-rejected", "preview", "guarded-preview", "drift-preview", "drift", "healthy", "invalid-port", "guard", "health", "child-failure", "spawn-failure"]) {
     const invocations = [];
     const messages = [];
     const preview = scenario.endsWith("preview");
@@ -210,19 +210,31 @@ async function delegationChecks() {
         assert.equal(port, scenario === "preview" ? 18777 : 8777);
         if (scenario === "health") throw new Error("fixture unhealthy");
       },
-      guarded: () => scenario === "guard" || scenario === "guarded-preview",
+      guarded: () => scenario.startsWith("catalog-") || scenario === "guard" || scenario === "guarded-preview",
     };
     const context = vm.createContext({module: {exports: {}}, __dirname, process, Buffer, console: {log: message => messages.push(message)}, fixture,
-      require: name => name === "node:child_process" ? {spawnSync(command, args, options) {
+      require: name => name === "node:fs" ? { ...fs, existsSync: file => {
+        assert.equal(file, path.join(__dirname, "devspace-watchdog-runtime.cat"));
+        return scenario.startsWith("catalog-");
+      }} : name === "node:child_process" ? {spawnSync(command, args, options) {
         invocations.push({command, args: Array.from(args), options});
         return scenario === "spawn-failure" ? {error: new Error("fixture cannot spawn")}
-          : {status: scenario === "child-failure" ? 7 : 0};
+          : {status: ["child-failure", "catalog-rejected"].includes(scenario) ? 7 : 0};
       }} : require(name)});
     vm.runInContext(updaterSource + "\nbuildPlan=fixture.plan; stableHealth=fixture.health; kasperskyEndpointSecurityActive=fixture.guarded; module.exports.main=main;", context);
     const argv = ["--install-dir", installDir, "--source-dir", sourceDir, "--expected-machine-slug", "fixture", "--allow-hermes-busy"];
     if (!preview) argv.push("--apply");
     let failure, result;
     try { result = await context.module.exports.main(argv); } catch (error) { failure = error; }
+    if (scenario.startsWith("catalog-")) {
+      assert.equal(invocations.length, 1);
+      const {args} = invocations[0];
+      assert.ok(args.includes("-RequireSignedCatalog"));
+      assert.equal(args.includes("-Apply"), !preview);
+      if (preview) assert.ifError(failure);
+      else assert.match(failure?.message || "", /exit 7/);
+      continue;
+    }
     if (scenario === "invalid-port") {
       assert.match(failure?.message || "", /Dashboard Port/);
       assert.equal(invocations.length, 0);

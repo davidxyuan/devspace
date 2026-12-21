@@ -413,6 +413,7 @@ if ($Once -and (Test-Path -LiteralPath $disableMarker)) { exit 0 }
             catch { if ($_.Exception.Message -notmatch 'No pending configuration replacements') { throw } }
         } finally { $lock.Dispose() }
         Assert-InstallTest ([IO.File]::ReadAllText("$safe\failed-$($names[0])") -ceq 'previous') 'First replacement was not exercised.'
+        Assert-InstallTest (-not [IO.Directory]::GetFiles($instance, '*.tmp').Length) 'Partial restore left a sibling configuration behind.'
         foreach ($item in $plan) {
             Assert-InstallTest ((Get-WatchdogFileSha256 $item.target) -eq $item.sha256) 'Partial restore left a mixed configuration.'
             Assert-InstallFileAccess $item.target $item.accessSddl

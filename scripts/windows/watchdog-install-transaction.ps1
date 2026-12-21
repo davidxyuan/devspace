@@ -773,7 +773,9 @@ function Restore-InstallConfigSet($Plan, [string]$Directory) {
             $change = [pscustomobject]@{item=$item;original=$null;published=$false}
             if ($item.existed) {
                 # Claim the actual file, retain its ACL and never overwrite a new arrival.
-                $held = Join-Path $Directory "held-$($item.name)"
+                # Moving the original into the private directory can turn inherited permissions
+                # into explicit grants. Verify and replace it under its original parent.
+                $held = "$($item.target).$([guid]::NewGuid().ToString('N')).tmp"
                 $previous = Join-Path $Directory "displaced-$($item.name)"
                 if (Test-InstallTransactionFile $previous) { throw "Restore directory already used: $Directory" }
                 [IO.File]::Move($item.target, $held)
@@ -783,16 +785,17 @@ function Restore-InstallConfigSet($Plan, [string]$Directory) {
                 if (-not (Test-InstallTransactionFile $held) -or (Get-WatchdogFileSha256 $held) -ne $item.sha256) {
                     throw "Configuration changed: $($item.name)"
                 }
-                # Windows recalculates inherited rules in the replacement file's parent.
                 $local = "$($item.target).$([guid]::NewGuid().ToString('N')).tmp"
                 [IO.File]::Move($stage, $local)
                 try { [IO.File]::Replace($local, $held, $previous) }
                 finally {
-                    if ([IO.File]::Exists($previous)) { $change.original = $previous }
+                    if ([IO.File]::Exists($previous)) {
+                        $change.original = $previous
+                        if ([IO.File]::Exists($held)) { [IO.File]::Move($held, $stage) }
+                    }
                     if ([IO.File]::Exists($local)) { [IO.File]::Move($local, $stage) }
                 }
                 if ((Get-WatchdogFileSha256 $previous) -ne $item.sha256) { throw "Concurrent edit: $($item.name)" }
-                $stage = $held
             } else { $changes = @($change) + $changes }
             Assert-InstallFileAccess $stage $item.accessSddl
             if ((Get-WatchdogFileSha256 $stage) -ne $item.expected) { throw "Staged configuration changed: $($item.name)" }
