@@ -45,6 +45,10 @@ function Test-UpdateKasperskyEndpointSecurity {
 }
 
 function Assert-UpdateCatalog([string]$Directory, [string[]]$Names, $Handles) {
+    # A Node parent can pass a module search path for a different PowerShell edition.
+    foreach ($module in 'Microsoft.PowerShell.Security','Microsoft.PowerShell.Utility') {
+        Import-Module (Join-Path $PSHOME "Modules\$module\$module.psd1") -ErrorAction Stop
+    }
     $catalog = Join-Path $Directory 'devspace-watchdog-runtime.cat'
     $paths = @($Names | ForEach-Object { Join-Path $Directory $_ })
     # Windows opens the payload exclusively during catalog verification. Pin the catalog first.
