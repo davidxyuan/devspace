@@ -15,6 +15,7 @@ const {
   serviceAcceptable,
   stableHealth,
   parseArgs,
+  trayPlanSha256,
 } = require("./update-installed-watchdog-runtime.cjs");
 const updaterSource = fs.readFileSync(path.join(__dirname, "update-installed-watchdog-runtime.cjs"), "utf8");
 
@@ -200,6 +201,19 @@ try {
   assert.equal(parsed.expectedMachineSlug, "fixture");
   const requiredPaths = ["--install-dir", installDir, "--source-dir", sourceDir];
   assert.equal(parseArgs(requiredPaths).expectedMachineSlug, undefined);
+  const review = ["--review-archive", "release.zip", "--commit", "a".repeat(40), "--sha256", "0".repeat(64)];
+  const file = {name: "watchdog-control-core.ps1", targetHash: "A".repeat(64), sourceHash: "B".repeat(64)};
+  const reviewPlan = {config: {machineSlug: "fixture"}, installDir: "C:\\Tray", changes: [file]};
+  const hashes = {[file.name]: file.sourceHash.toLowerCase()};
+  const digest = trayPlanSha256(reviewPlan, hashes);
+  assert.equal(digest, "3b41afa21a04c6c1fcbbe05c987168ab99e8467e3bef8517bd8d818a639dc222");
+  assert.notEqual(trayPlanSha256({...reviewPlan, installDir: "D:\\Tray"}, hashes), digest);
+  assert.throws(() => trayPlanSha256(reviewPlan, {}), /Source changed/);
+  assert.equal(parseArgs([...requiredPaths, "--tray-only", ...review]).reviewArchive, "release.zip");
+  for (const options of [review, ["--tray-only", ...review, "--apply"], ["--tray-only", ...review.slice(0, 4)],
+    ["--tray-only", ...review.slice(2)], ["--tray-only", ...review, "--commit", "b".repeat(40)]]) {
+    assert.throws(() => parseArgs([...requiredPaths, ...options]), /archive review/i);
+  }
   for (const option of ["--expected-machine-slug", "--install-dir", "--source-dir"]) {
     for (const suffix of [[], [""], ["   "], ["--apply"]]) {
       assert.throws(() => parseArgs([...requiredPaths, option, ...suffix]),

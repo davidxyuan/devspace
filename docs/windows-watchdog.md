@@ -490,6 +490,23 @@ lacks any fixes absent from its installed version, including changes to
 resource discovery and cooperative shutdown. Schedule a separate full update
 for those changes.
 
+For a personal review, run the Node updater from a trusted Windows Git
+checkout with the usual install directory, extracted `scripts/windows`
+source directory and machine slug. Supply `--tray-only --review-archive ZIP
+--commit FULL_COMMIT --sha256 ZIP_SHA256` with the separately recorded
+build digest and commit. This read-only mode needs Git and the Windows
+Python 3 launcher in the Windows directory. It checks ZIP inventory,
+compares 17 files to Git and the extracted files to the ZIP, and prints
+the local changes. It cannot run with `--apply`.
+
+Review the old and new hashes before retaining `trayPlanSha256`. The
+native updater's optional `-ReviewedTrayPlanSHA256` with `-TrayOnly`
+rechecks the machine slug, install path, ordered file names and before/after
+hashes before backup. A mismatch stops the operation. This value only
+identifies the changes. It cannot authenticate a reviewer or authorize
+a release. Run the native preview separately to check service health,
+the Router and startup settings. Older updaters lack this option.
+
 For an approved distribution, put `devspace-watchdog-runtime.cat` beside the
 two updater scripts in the released `scripts/windows` directory. The catalog
 must cover exactly the 14 runtime files listed by the updater and both

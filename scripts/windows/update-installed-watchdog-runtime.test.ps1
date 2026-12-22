@@ -65,6 +65,18 @@ Assert-Contains 'requires explicit apply' 'if (-not $Apply)'
 Assert-Contains 'detects Kaspersky before batch mutation' 'function Test-UpdateKasperskyEndpointSecurity'
 Assert-Contains 'checks protection for preview and apply' '$applyRestriction = if (Test-UpdateKasperskyEndpointSecurity)'
 Assert-Contains 'blocks restricted Apply' 'if ($applyRestriction) { throw $applyRestriction }'
+& {
+    $fn = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-ReviewedTrayPlan'}, $true)
+    . ([scriptblock]::Create($fn.Extent.Text))
+    $digest = '3b41afa21a04c6c1fcbbe05c987168ab99e8467e3bef8517bd8d818a639dc222'
+    $change = @{name='watchdog-control-core.ps1';targetHash=('A'*64);sourceHash=('B'*64)}
+    Assert-ReviewedTrayPlan $digest 'fixture' 'C:\Tray' @($change)
+    $change.targetHash = 'C'*64
+    try {
+        Assert-ReviewedTrayPlan $digest 'fixture' 'C:\Tray' @($change)
+        throw 'Accepted a changed installation after review.'
+    } catch { if ($_.Exception.Message -ne 'Tray changes differ from the reviewed plan.') { throw } }
+}
 $loginCheck = $source.IndexOf('$plannedLogin = Get-InstallUpdateAutostart')
 $loginRecheck = $source.IndexOf('Get-InstallUpdateAutostart $record $InstallDir $runPath -Expected $plannedLogin')
 if ($loginCheck -lt 0 -or $loginCheck -ge $source.IndexOf('if (-not $Apply)') -or

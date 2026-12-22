@@ -240,6 +240,7 @@ function kasperskyEndpointSecurityActive() {
 }
 function parseArgs(argv) {
   const args = { apply: false, allowHermesBusy: false };
+  const reviewOptions = new Map([["--review-archive", "reviewArchive"], ["--commit", "commit"], ["--sha256", "sha256"]]);
   const valueFor = index => {
     const value = argv[index];
     if (!value?.trim() || value.startsWith("--")) throw new Error(`Missing value for ${argv[index - 1]}.`);
@@ -253,10 +254,47 @@ function parseArgs(argv) {
     else if (key === "--install-dir") args.installDir = valueFor(++i);
     else if (key === "--source-dir") args.sourceDir = valueFor(++i);
     else if (key === "--expected-machine-slug") args.expectedMachineSlug = valueFor(++i);
-    else throw new Error(`Unknown argument: ${key}`);
+    else if (reviewOptions.has(key)) {
+      const name = reviewOptions.get(key);
+      if (args[name]) throw new Error(`Duplicate archive review option: ${key}`);
+      args[name] = valueFor(++i);
+    } else throw new Error(`Unknown argument: ${key}`);
   }
   if (!args.installDir || !args.sourceDir) throw new Error("--install-dir and --source-dir are required.");
+  if (args.reviewArchive || args.commit || args.sha256) {
+    if (args.apply || !args.trayOnly || !args.reviewArchive || !/^[a-f0-9]{40}$/.test(args.commit) || !/^[a-f0-9]{64}$/i.test(args.sha256)) {
+      throw new Error("Archive review requires --tray-only --review-archive ZIP --commit FULL_ID --sha256 DIGEST and cannot use --apply.");
+    }
+  }
   return args;
+}
+function reviewArchive(args) {
+  // Run only the checkout's verifier. The extracted scripts are inputs, never commands.
+  const root = path.resolve(__dirname, "../..");
+  const checker = path.join(root, ".github", "tests", "verify_tray_archive.py");
+  if (!fs.existsSync(path.join(root, ".git")) || !fs.existsSync(checker)) {
+    throw new Error("Run archive review from a trusted Git checkout.");
+  }
+  const launcher = path.join(process.env.SystemRoot || "C:\\Windows", "py.exe");
+  const result = spawnSync(launcher, ["-3", "-I", "-B", checker, path.resolve(args.reviewArchive),
+    "--commit", args.commit, "--sha256", args.sha256, "--source-dir", path.resolve(args.sourceDir)],
+    { cwd: root, encoding: "utf8", windowsHide: true, timeout: 60000 });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(result.stderr.trim() || "Archive review failed.");
+  const review = JSON.parse(result.stdout);
+  if (review.commit !== args.commit || review.archiveSha256 !== args.sha256.toLowerCase() || review.extractedFilesMatch !== true) {
+    throw new Error("Incomplete archive review.");
+  }
+  return review;
+}
+function trayPlanSha256(plan, sourceHashes) {
+  // Match the native pre-backup check. NUL separates Windows paths and fixed file names.
+  const fields = ["TrayOnly/v1", plan.config.machineSlug, plan.installDir];
+  for (const { name, targetHash, sourceHash } of plan.changes) {
+    if (sourceHashes[name]?.toUpperCase() !== sourceHash) throw new Error(`Source changed after review: ${name}`);
+    fields.push(name, targetHash, sourceHash);
+  }
+  return crypto.createHash("sha256").update(fields.join("\0"), "utf8").digest("hex");
 }
 function applyWithPowerShell(args) {
   const powershell = path.join(process.env.WINDIR || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
@@ -275,6 +313,15 @@ function applyWithPowerShell(args) {
 }
 async function main(argv = process.argv.slice(2)) {
   const args = parseArgs(argv);
+  if (args.reviewArchive) {
+    const review = reviewArchive(args);
+    const plan = buildPlan(args);
+    console.log(JSON.stringify({ ...review, machine: plan.config.machineSlug, installDir: plan.installDir,
+      trayPlanSha256: trayPlanSha256(plan, review.sourceHashes),
+      trayOnly: true, changes: plan.changes, autostartRestriction: plan.autostartRestriction,
+      requiresApprovedCatalog: kasperskyEndpointSecurityActive(), nativeChecks: "not run" }, null, 2));
+    return;
+  }
   const plan = buildPlan(args);
   const setting = plan.config.controlCenter?.dashboardPort ?? 8777;
   const port = Number(setting);
@@ -322,4 +369,4 @@ async function main(argv = process.argv.slice(2)) {
 if (require.main === module) {
   main().catch(error => { console.error(error?.stack || String(error)); process.exitCode = 1; });
 }
-module.exports = { PAYLOAD_FILES, BACKEND_FILES, ALL_FILES, sha256File, contentEqual, supervisorTaskName, autostartRestriction, buildPlan, serviceAcceptable, stableHealth, parseArgs, kasperskyEndpointSecurityActive, applyWithPowerShell };
+module.exports = { PAYLOAD_FILES, BACKEND_FILES, ALL_FILES, sha256File, contentEqual, supervisorTaskName, autostartRestriction, buildPlan, serviceAcceptable, stableHealth, parseArgs, trayPlanSha256, kasperskyEndpointSecurityActive, applyWithPowerShell };

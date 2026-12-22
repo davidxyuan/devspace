@@ -3,6 +3,8 @@
 import hashlib
 import io
 import json
+from pathlib import Path
+import tempfile
 import unittest
 import zipfile
 
@@ -35,6 +37,17 @@ class ArchiveCheck(unittest.TestCase):
 
     def test_consistent(self):
         self.assertEqual(len(check_archive(*self.package())["gitSourceMatches"]), 17)
+
+    def test_verified_zip_must_also_match_extracted_files(self):
+        package = self.package()
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp)
+            for name, data in self.source.items():
+                (source / Path(name).name).write_bytes(data)
+            self.assertTrue(check_archive(*package, source)["extractedFilesMatch"])
+            (source / "devspace-watchdog-tray.ps1").write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "Extracted file mismatch"):
+                check_archive(*package, source)
 
     def test_changed_file_and_updated_manifest(self):
         with self.assertRaisesRegex(ValueError, "Git source mismatch"):

@@ -7,10 +7,15 @@ param(
     [switch]$AllowHermesBusyTransport,
     [switch]$TrayOnly,
     [switch]$RequireSignedCatalog,
-    [switch]$Apply
+    [switch]$Apply,
+    [string]$ReviewedTrayPlanSHA256
 )
 
 $ErrorActionPreference = 'Stop'
+if ($PSBoundParameters.ContainsKey('ReviewedTrayPlanSHA256') -and
+    (-not $TrayOnly -or $ReviewedTrayPlanSHA256 -notmatch '\A[0-9a-fA-F]{64}\z')) {
+    throw 'ReviewedTrayPlanSHA256 requires a full SHA-256 and TrayOnly.'
+}
 if ($PSBoundParameters.ContainsKey('ExpectedMachineSlug') -and [string]::IsNullOrWhiteSpace($ExpectedMachineSlug)) {
     throw 'ExpectedMachineSlug requires a nonblank value.'
 }
@@ -458,6 +463,21 @@ foreach ($name in $allFiles) {
         $unchangedHashes[$target] = $targetHash
         if ($name -in $backendFiles) { $backendHashes[$name] = $targetHash }
     }
+}
+function Assert-ReviewedTrayPlan([string]$Expected, [string]$MachineSlug, [string]$Directory, [object[]]$Changes) {
+    $fields = @('TrayOnly/v1', $MachineSlug, $Directory)
+    foreach ($change in $Changes) { $fields += @($change.name, $change.targetHash, $change.sourceHash) }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes(($fields -join [char]0))
+        $actualPlan = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')
+    } finally { $sha.Dispose() }
+    if ($actualPlan -ne $Expected) { throw 'Tray changes differ from the reviewed plan.' }
+}
+# Additional owner check only. The release checks above still run before any apply.
+if ($ReviewedTrayPlanSHA256) {
+    Assert-ReviewedTrayPlan $ReviewedTrayPlanSHA256 $config.machineSlug $InstallDir $changes
+    Write-Host 'Tray changes match the reviewed plan. Release authorization is separate.'
 }
 Write-Host "Machine: $($config.machineSlug)"
 Write-Host "InstallDir: $InstallDir"
