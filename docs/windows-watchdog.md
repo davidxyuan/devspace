@@ -598,9 +598,13 @@ deployment confirmation still apply.
 3. Use `-TrayPlanSignature VALUE` instead of `-SignTrayPlan` for a preview
    or to check the signature before backup in an otherwise authorized update.
    Verification uses the existing account key and creates no new identity.
-   A change to the machine, account, reviewed file changes, installed receipt
-   or configuration invalidates the signature. Review the new plan before
-   signing again. This optional proof can be reused for an unchanged plan.
+   The signature covers the machine, account, reviewed changes, installation
+   receipt and configuration. When a verified release catalog is present,
+   the updater also shows its SHA-256 digest and includes it in the signature.
+   A plan-only signature cannot serve as a signature for a verified release.
+   If any of these inputs change, review the new plan before signing again.
+   The updater still checks the publisher, machine approval and interactive
+   owner confirmation independently for a signed Tray deployment.
 
 Developer test suites and the three retired Tray launchers stay in the
 source checkout. Run tests there. The npm package and OneClick archive

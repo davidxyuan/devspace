@@ -81,9 +81,13 @@ function Confirm-TrayOwnerAction([string]$Phrase) {
     }
     if ((Read-Host "Type $Phrase to confirm") -cne $Phrase) { throw 'Owner action cancelled.' }
 }
-function Get-TrayPlanProof([Security.Cryptography.CngKey]$Key, [string]$PlanHash, [string]$ReceiptHash, [string]$ConfigHash, [string]$Signature) {
+function Get-TrayPlanProof([Security.Cryptography.CngKey]$Key, [string]$PlanHash, [string]$ReceiptHash, [string]$ConfigHash, [string]$Signature, [string]$CatalogHash) {
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $fields = @('DevSpace.Tray.PlanApproval.v1', [Environment]::MachineName, $sid, $PlanHash.ToUpperInvariant(), $ReceiptHash, $ConfigHash)
+    if ($CatalogHash) {
+        if ($CatalogHash -notmatch '\A[0-9a-fA-F]{64}\z') { throw 'Invalid verified release digest.' }
+        $fields += @('VerifiedCatalogSHA256', $CatalogHash.ToUpperInvariant())
+    }
     $message = [Text.Encoding]::UTF8.GetBytes(($fields -join [char]0))
     $signer = [Security.Cryptography.ECDsaCng]::new($Key)
     try {
@@ -95,10 +99,11 @@ function Get-TrayPlanProof([Security.Cryptography.CngKey]$Key, [string]$PlanHash
         return $Signature
     } finally { $signer.Dispose() }
 }
-function Invoke-TrayPlanApproval([string]$PlanHash, [string]$ReceiptHash, [string]$ConfigHash, [string]$Signature) {
-    # A user signature covers only the reviewed local changes. It grants no publisher trust.
+function Invoke-TrayPlanApproval([string]$PlanHash, [string]$ReceiptHash, [string]$ConfigHash, [string]$Signature, [string]$CatalogHash) {
     $computer = [Environment]::MachineName
     $keyName = 'DevSpace.Tray.PlanApproval.v1'
+    if ($CatalogHash) { Write-Host "Verified release catalog SHA-256 $CatalogHash" }
+    else { Write-Host 'Plan only. A signed release requires a separate approval for its exact catalog.' }
     if (!$Signature) {
         Write-Host "Sign your approval of Tray plan $PlanHash on $computer for this account only."
         Write-Host 'First use creates a personal non-exportable signing key. No certificate trust or release permission is granted.'
@@ -119,7 +124,7 @@ function Invoke-TrayPlanApproval([string]$PlanHash, [string]$ReceiptHash, [strin
         }
         if ($key.IsMachineKey -or $key.Algorithm.Algorithm -cne 'ECDSA_P256' -or
             $key.ExportPolicy -ne 0 -or !$key.UIPolicy.ProtectionLevel) { throw 'Unexpected personal Tray key properties.' }
-        $proof = Get-TrayPlanProof $key $PlanHash $ReceiptHash $ConfigHash $Signature
+        $proof = Get-TrayPlanProof $key $PlanHash $ReceiptHash $ConfigHash $Signature -CatalogHash $CatalogHash
         if (!$Signature) { Write-Host "TrayPlanSignature $proof" }
         Write-Host 'Personal plan signature verified. Release authorization is separate.'
     } finally {
@@ -228,10 +233,11 @@ function Assert-UpdateCatalog([string]$Directory, [string[]]$Names, $Handles) {
 
     # Trust in a publisher does not approve every release. Only read the machine policy.
     $approved = [Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\SOFTWARE\Policies\DevSpace\Watchdog', 'ApprovedRuntimeCatalogSHA256', $null)
-    if ($approved -isnot [string] -or $approved -notmatch '^[a-fA-F0-9]{64}$' -or
-        (Get-FileHash -LiteralPath $catalog -Algorithm SHA256 -ErrorAction Stop).Hash -ne $approved) {
+    $digest = (Get-FileHash -LiteralPath $catalog -Algorithm SHA256 -ErrorAction Stop).Hash
+    if ($approved -isnot [string] -or $approved -notmatch '\A[a-fA-F0-9]{64}\z' -or $digest -ne $approved) {
         throw 'No matching machine approval for this signed release.'
     }
+    return $digest
 }
 
 $lease = $null
@@ -240,12 +246,14 @@ try {
 $applyRestriction = if (Test-UpdateKasperskyEndpointSecurity) {
     'DevSpace updater rule triggered by Kaspersky installation indicators. Batch updates are disabled without an approved signed runtime catalog. No file verdict was queried. Company signing policy was not assessed.'
 }
+$verifiedCatalogHash = $null
 if ($RequireSignedCatalog -or [IO.File]::Exists((Join-Path $PSScriptRoot 'devspace-watchdog-runtime.cat'))) {
     try {
         if ($SourceDir -cne $PSScriptRoot) { throw 'The signed updater and runtime must share one directory.' }
-        Assert-UpdateCatalog $PSScriptRoot $catalogNames $releaseHandles
+        $verifiedCatalogHash = Assert-UpdateCatalog $PSScriptRoot $catalogNames $releaseHandles
+        if ($verifiedCatalogHash -isnot [string] -or $verifiedCatalogHash -cnotmatch '\A[A-F0-9]{64}\z') { throw 'Missing verified release digest.' }
         if ($Apply -and $TrayOnly -and !$approving) { throw 'Signed Tray deployment requires explicit owner approval.' }
-        if ($approving -and (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'devspace-watchdog-runtime.cat')).Hash -ne $ApproveTrayCatalogSHA256) {
+        if ($approving -and $verifiedCatalogHash -ne $ApproveTrayCatalogSHA256) {
             throw 'The signed catalog is not the one selected by the owner.'
         }
         $applyRestriction = $null
@@ -667,7 +675,7 @@ if ($SignTrayPlan -or $verifyPlan) {
         if ($applyRestriction) { Write-Host "Signing will not clear this restriction. $applyRestriction" }
     }
     Write-Host "Account $([Security.Principal.WindowsIdentity]::GetCurrent().Name). Receipt $plannedRecordHash. Configuration $plannedConfigHash."
-    Invoke-TrayPlanApproval $ReviewedTrayPlanSHA256 $plannedRecordHash $plannedConfigHash $TrayPlanSignature
+    Invoke-TrayPlanApproval $ReviewedTrayPlanSHA256 $plannedRecordHash $plannedConfigHash $TrayPlanSignature -CatalogHash $verifiedCatalogHash
     if ($SignTrayPlan) { return }
 }
 if (-not $changes.Count) {

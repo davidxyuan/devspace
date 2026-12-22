@@ -62,6 +62,18 @@ $source = [IO.File]::ReadAllText($path)
         $values = @{Key=$key; PlanHash=('A'*64); ReceiptHash=('B'*64); ConfigHash=('C'*64)}
         $signed = Get-TrayPlanProof @values
         if ((Get-TrayPlanProof @values -Signature $signed) -cne $signed) { throw 'Lost personal plan signature.' }
+        $release = Get-TrayPlanProof @values -CatalogHash ('D'*64)
+        if ((Get-TrayPlanProof @values -Signature $release -CatalogHash ('d'*64)) -cne $release) { throw 'Lost release-bound signature.' }
+        foreach ($otherScope in @(
+            @{Signature=$release; CatalogHash=('E'*64)},
+            @{Signature=$release},
+            @{Signature=$signed; CatalogHash=('D'*64)}
+        )) {
+            try { [void](Get-TrayPlanProof @values @otherScope); throw 'Accepted an approval from a different release or an unsigned preview.' }
+            catch { if ($_.Exception.Message -notlike 'Personal Tray approval does not match*') { throw } }
+        }
+        try { [void](Get-TrayPlanProof @values -CatalogHash 'bad'); throw 'Accepted an invalid catalog digest.' }
+        catch { if ($_.Exception.Message -ne 'Invalid verified release digest.') { throw } }
         foreach ($field in @('PlanHash','ReceiptHash','ConfigHash','Key','Signature')) {
             $changed = $values.Clone()
             $changed.Signature = $signed
@@ -70,7 +82,7 @@ $source = [IO.File]::ReadAllText($path)
             catch { if ($_.Exception.Message -notlike 'Personal Tray approval does not match*') { throw } }
         }
     } finally { $key.Dispose(); $other.Dispose() }
-    Write-Host 'PASS: Windows plan signatures bind the account key, plan, installation receipt and configuration.'
+    Write-Host 'PASS: Windows plan signatures bind the account key, plan, receipt, configuration and verified catalog when present.'
 }
 $legacyLauncher = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'devspace-watchdog.ps1'))
 if ($legacyLauncher.Length -gt 4096) { throw 'legacy watchdog launcher must remain tiny so ACL-protected pollers exit before parsing the full implementation.' }
