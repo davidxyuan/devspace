@@ -544,7 +544,10 @@ that existed, install receipt, supervisor XML and manifest. A redirected
 Existing backups retain their original permissions.
 
 After reading back the backup, the updater checks the watchdog configuration,
-each source file selected for replacement and its installed destination again.
+each source file selected for replacement and all installed runtime files again.
+Before stopping anything, it verifies the supervisor's identity, usable state
+and required recovery policy again. Its exported definition must still match
+the backup exactly. A changed task is left in place for review.
 If a file changed, disappeared or appeared at a previously empty destination,
 the update stops before requesting downtime. Keep the edit and run a new
 preview. A later edit can still interrupt replacement or rollback, so check

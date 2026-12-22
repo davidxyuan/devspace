@@ -426,6 +426,52 @@ Assert-NotContains 'does not stop ngrok service' "Stop-WatchdogManagedService 'n
         $edit = ''
         $damage = ''
         $verified = New-UpdateBackup @inputArgs
+        & {
+            $start = $source.IndexOf('# Fail outside the stop/rollback block.')
+            $end = $source.IndexOf('$rolesStopped = $false',$start)
+            $recheck = [scriptblock]::Create($source.Substring($start,$end-$start))
+            $fn = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-UpdateSupervisor'},$true)
+            . ([scriptblock]::Create($fn.Extent.Text))
+            $InstallDir = $root
+            $recordPath = $receipt
+            $plannedRecordHash = $inputArgs.PlannedRecordHash
+            $record = @{schemaVersion=1}
+            $supervisorSpec = Get-InstallSupervisorTaskSpec $root
+            $previousSupervisorTaskXml = $inputArgs.SupervisorXml
+            $taskXml = $previousSupervisorTaskXml
+            $task = @{TaskName=$supervisorSpec.name; TaskPath='\'; State='Running'; Triggers=@()
+                Actions=@(@{Execute=$supervisorSpec.executable; Arguments=$supervisorSpec.arguments})
+                Principal=@{UserId=$supervisorSpec.user; LogonType='Interactive'; RunLevel='Limited'}
+                Settings=@{Enabled=$true; AllowDemandStart=$true; MultipleInstances='IgnoreNew'; ExecutionTimeLimit='PT0S'}}
+            function Get-ScheduledTask { [CmdletBinding()]param($TaskName,$TaskPath) $task }
+            function Export-ScheduledTask { [CmdletBinding()]param($TaskName,$TaskPath) $taskXml }
+            function Get-InstallUpdateAutostart {}
+            $retained = Join-Path $root 'retained.txt'
+            [IO.File]::WriteAllText($retained,'unchanged')
+            $unchangedHashes = @{}
+            $unchangedHashes[$retained] = Get-WatchdogFileSha256 $retained
+            function Assert-RecheckRefused($reason) {
+                try { & $recheck }
+                catch { if ($_.Exception.Message -like $reason) { return }; throw }
+                throw "Allowed downtime after backup despite $reason"
+            }
+            & $recheck
+            $taskXml = '<Task changed="true" />'
+            Assert-RecheckRefused '*task definition changed*'
+            $taskXml = $previousSupervisorTaskXml
+            $task.State = 'Disabled'
+            Assert-RecheckRefused '*not in a usable state*'
+            $task.State = 'Ready'
+            & $recheck
+            $record.schemaVersion = 2
+            Assert-RecheckRefused '*recovery policy is missing*'
+            $record.schemaVersion = 1
+            $task.Actions[0].Arguments = 'changed'
+            Assert-RecheckRefused '*identity/settings changed*'
+            $task.Actions[0].Arguments = $supervisorSpec.arguments
+            [IO.File]::WriteAllText($retained,'independent change')
+            Assert-RecheckRefused '*installed file changed during backup*'
+        }
         if (-not (Get-Acl -LiteralPath $verified.directory).AreAccessRulesProtected) { throw 'Runtime backup inherited parent access.' }
         foreach ($path in @($verified.directory) + @($artifacts | ForEach-Object { Join-Path $verified.directory $_ })) {
             $rules = (Get-Acl -LiteralPath $path).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])

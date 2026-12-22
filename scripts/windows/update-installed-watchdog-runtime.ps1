@@ -175,6 +175,18 @@ function Copy-UpdateFile([string]$Source, [string]$Destination, [string]$Expecte
         if ((Get-WatchdogFileSha256 $Destination) -ne $ExpectedHash) { throw "Installed file hash mismatch after copy: $Destination" }
     } finally { $sha.Dispose() }
 }
+function Assert-UpdateSupervisor($Spec, $Record, [string]$ExpectedXml) {
+    $task = Get-ScheduledTask -TaskName $Spec.name -TaskPath '\' -ErrorAction Stop
+    Assert-InstallSupervisorTask $task $Spec -AllowLegacyAction
+    if ($Record.schemaVersion -eq 2 -and -not (Test-InstallSupervisorRecoveryPolicy $task)) {
+        throw 'Tray has no login entry and its supervisor recovery policy is missing.'
+    }
+    if ([string]$task.State -notin @('Running','Ready')) { throw "Supervisor task is not in a usable state: $($task.State)" }
+    if ($PSBoundParameters.ContainsKey('ExpectedXml') -and -not [object]::Equals((Get-InstallSupervisorTaskXml $Spec.name),$ExpectedXml)) {
+        throw 'Supervisor task definition changed during backup.'
+    }
+}
+
 function New-UpdateBackup([string]$InstallDir, [string]$SourceDir, [object[]]$Changes, [string]$MachineSlug,
     [string]$PlannedRecordHash, [string]$PlannedConfigHash, [string]$SupervisorName, [string]$SupervisorXml, $LoginSnapshot) {
     if ([string]::IsNullOrWhiteSpace($SupervisorXml)) { throw 'Cannot back up an empty supervisor task definition.' }
@@ -362,14 +374,9 @@ $plannedRecordHash = Get-WatchdogFileSha256 $recordPath
 $record = Read-WatchdogJson $recordPath
 if ([IO.Path]::GetFullPath([string]$record.installDir) -ne $InstallDir) { throw 'Tray install record belongs to another installation directory.' }
 $supervisorSpec = Get-InstallSupervisorTaskSpec $InstallDir
-$supervisorTask = Get-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction Stop
-Assert-InstallSupervisorTask $supervisorTask $supervisorSpec -AllowLegacyAction
-if ($record.schemaVersion -eq 2 -and -not (Test-InstallSupervisorRecoveryPolicy $supervisorTask)) {
-    throw 'Tray has no login entry and its supervisor recovery policy is missing.'
-}
 $previousSupervisorTaskXml = Export-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction Stop
+Assert-UpdateSupervisor $supervisorSpec $record
 $supervisorChange = @{ expectedXml=$previousSupervisorTaskXml; changed=$false }
-if ([string]$supervisorTask.State -notin @('Running','Ready')) { throw "Supervisor task is not in a usable state: $($supervisorTask.State)" }
 
 $installedMap = @{}
 foreach ($item in @($record.installedFiles)) { $installedMap[[string]$item.name] = $item }
@@ -386,6 +393,7 @@ $preflight = Get-UpdateStableHealth
 
 $changes = @()
 $backendHashes = @{}
+$unchangedHashes = @{}
 foreach ($name in $allFiles) {
     $source = Join-Path $SourceDir $name
     $target = Join-Path $InstallDir $name
@@ -399,8 +407,9 @@ foreach ($name in $allFiles) {
         }
         $changes += [pscustomobject]@{name=$name;sourceHash=$sourceHash;targetHash=$targetHash;targetExisted=$targetExists}
         if ($name -in $backendFiles) { $backendHashes[$name] = $sourceHash }
-    } elseif ($name -in $backendFiles) {
-        $backendHashes[$name] = $targetHash
+    } else {
+        $unchangedHashes[$target] = $targetHash
+        if ($name -in $backendFiles) { $backendHashes[$name] = $targetHash }
     }
 }
 Write-Host "Machine: $($config.machineSlug)"
@@ -457,6 +466,12 @@ $recordBackupHash = $backupSet.recordHash
 # Fail outside the stop/rollback block. A rollback would itself stop the roles.
 if ((Get-WatchdogFileSha256 $recordPath) -cne $plannedRecordHash) { throw 'Install record changed after backup.' }
 [void](Get-InstallUpdateAutostart $record $InstallDir $runPath -Expected $plannedLogin -SourceDir $SourceDir)
+foreach ($target in $unchangedHashes.Keys) {
+    if (-not (Test-InstallTransactionFile $target) -or (Get-WatchdogFileSha256 $target) -ne $unchangedHashes[$target]) {
+        throw "Installed file changed during backup: $target"
+    }
+}
+Assert-UpdateSupervisor $supervisorSpec $record -ExpectedXml $previousSupervisorTaskXml
 
 $rolesStopped = $false
 try {
