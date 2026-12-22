@@ -8,10 +8,32 @@ param(
     [switch]$TrayOnly,
     [switch]$RequireSignedCatalog,
     [switch]$Apply,
-    [string]$ReviewedTrayPlanSHA256
+    [string]$ReviewedTrayPlanSHA256,
+    [switch]$PrepareTrayCatalog,
+    [string]$SignTrayCatalogWith,
+    [string]$UnsignedCatalogSHA256,
+    [string]$ApproveTrayCatalogSHA256
 )
 
 $ErrorActionPreference = 'Stop'
+$signing = $PSBoundParameters.ContainsKey('SignTrayCatalogWith') -or $PSBoundParameters.ContainsKey('UnsignedCatalogSHA256')
+$approving = $PSBoundParameters.ContainsKey('ApproveTrayCatalogSHA256')
+if ($PrepareTrayCatalog -or $signing) {
+    $allowed = if ($PrepareTrayCatalog) { @('SourceDir','PrepareTrayCatalog') } else { @('SourceDir','SignTrayCatalogWith','UnsignedCatalogSHA256') }
+    if (!$SourceDir -or $PSBoundParameters.Count -ne $allowed.Count -or @($PSBoundParameters.Keys | Where-Object { $_ -notin $allowed }).Count) {
+        throw 'Catalog preparation and signing are separate actions. Supply only the source directory and one action.'
+    }
+    if ($signing -and ($SignTrayCatalogWith -notmatch '\A[a-f0-9]{40}\z' -or $UnsignedCatalogSHA256 -notmatch '\A[a-f0-9]{64}\z')) {
+        throw 'Signing requires the personal code signing certificate thumbprint and unsigned catalog SHA-256.'
+    }
+}
+if ($approving) {
+    if (!$Apply -or !$TrayOnly -or !$ExpectedMachineSlug -or !$ReviewedTrayPlanSHA256 -or $AllowHermesBusyTransport -or
+        $ApproveTrayCatalogSHA256 -notmatch '\A[a-f0-9]{64}\z') {
+        throw 'Owner approval requires a signed catalog digest, reviewed Tray plan, expected machine, TrayOnly and Apply.'
+    }
+    $RequireSignedCatalog = $true
+}
 if ($PSBoundParameters.ContainsKey('ReviewedTrayPlanSHA256') -and
     (-not $TrayOnly -or $ReviewedTrayPlanSHA256 -notmatch '\A[0-9a-fA-F]{64}\z')) {
     throw 'ReviewedTrayPlanSHA256 requires a full SHA-256 and TrayOnly.'
@@ -39,8 +61,79 @@ $payloadFiles = @(
 )
 $backendFiles = @('devspace-watchdog.ps1','devspace-watchdog-legacy.ps1','mcp-router.cjs')
 $allFiles = @($payloadFiles + $backendFiles)
+$catalogNames = $allFiles + @('update-installed-watchdog-runtime.ps1','update-installed-watchdog-runtime.cjs')
 $configPath = Join-Path $InstallDir 'devspace-watchdog.config.json'
 $recordPath = Join-Path $InstallDir 'watchdog-tray-install.json'
+
+function Confirm-TrayOwnerAction([string]$Phrase) {
+    if (![Environment]::UserInteractive -or [Console]::IsInputRedirected) {
+        throw 'Personal signing and approval require an interactive console.'
+    }
+    if ((Read-Host "Type $Phrase to confirm") -cne $Phrase) { throw 'Owner action cancelled.' }
+}
+function Invoke-TrayCatalogAction {
+    Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
+    Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1') -ErrorAction Stop
+    if ([Management.Automation.WildcardPattern]::ContainsWildcardCharacters($SourceDir)) { throw 'Use a literal signing directory.' }
+    $catalog = Join-Path $SourceDir 'devspace-watchdog-runtime.unsigned.cat'
+    $published = Join-Path $SourceDir 'devspace-watchdog-runtime.cat'
+    if (Test-Path -LiteralPath $published) { throw 'A release catalog already exists here.' }
+    $paths = @($catalogNames | ForEach-Object { Join-Path $SourceDir $_ })
+    foreach ($itemPath in @($SourceDir) + $paths) {
+        if ([IO.File]::GetAttributes($itemPath) -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked signing input.' }
+    }
+    if ($PrepareTrayCatalog) {
+        if (Test-Path -LiteralPath $catalog) { throw 'Use a new directory for each unsigned catalog.' }
+        $newPath = Join-Path $SourceDir ([guid]::NewGuid().ToString('N') + '.cat')
+        [void](Microsoft.PowerShell.Security\New-FileCatalog -Path $paths -CatalogFilePath $newPath -CatalogVersion 2.0 -ErrorAction Stop)
+        [IO.File]::Move($newPath, $catalog)
+    }
+    if ([IO.File]::GetAttributes($catalog) -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked signing catalog.' }
+    $info = Microsoft.PowerShell.Security\Test-FileCatalog -Path $paths -CatalogFilePath $catalog -Detailed -ErrorAction Stop
+    if ($info.Status -ne 'Valid' -or $info.HashAlgorithm -ne 'SHA256' -or $info.CatalogItems.Count -ne $paths.Count -or
+        $info.Signature.Status -ne 'NotSigned') { throw 'Expected an exact, unsigned SHA-256 catalog.' }
+    foreach ($name in $catalogNames) {
+        if ($info.CatalogItems[$name] -ne (Get-FileHash -LiteralPath (Join-Path $SourceDir $name) -Algorithm SHA256).Hash) {
+            throw "Unexpected signing input: $name"
+        }
+    }
+    $digest = (Get-FileHash -LiteralPath $catalog -Algorithm SHA256).Hash
+    if ($PrepareTrayCatalog) { return $digest }
+    if ($digest -ne $UnsignedCatalogSHA256) { throw 'Unsigned catalog differs from the reviewed digest.' }
+    $now = [DateTime]::Now
+    $keys = @(Get-ChildItem -LiteralPath Cert:\CurrentUser\My -CodeSigningCert | Where-Object {
+        $_.Thumbprint -eq $SignTrayCatalogWith -and $_.HasPrivateKey -and $_.NotBefore -le $now -and $_.NotAfter -gt $now
+    })
+    if ($keys.Count -ne 1) { throw 'No matching current personal code signing certificate with a private key.' }
+    Write-Host "Sign the 16-file Tray catalog in $SourceDir with $($keys[0].Subject) ($SignTrayCatalogWith)."
+    Write-Host "Unsigned catalog SHA-256 $digest"
+    Confirm-TrayOwnerAction 'SIGN'
+    # Sign a fresh copy of the reviewed bytes, never a file in the package.
+    $bytes = [IO.File]::ReadAllBytes($catalog)
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        if ([BitConverter]::ToString($hash.ComputeHash($bytes)).Replace('-', '') -ne $digest) { throw 'Catalog changed before signing.' }
+    } finally { $hash.Dispose() }
+    $temp = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N') + '.cat')
+    $stream = [IO.File]::Open($temp, 'CreateNew', 'Write', 'None')
+    try {
+        try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+        $signature = Microsoft.PowerShell.Security\Set-AuthenticodeSignature -LiteralPath $temp -Certificate $keys[0] -HashAlgorithm SHA256 -ErrorAction Stop
+        $checked = Microsoft.PowerShell.Security\Test-FileCatalog -Path $paths -CatalogFilePath $temp -Detailed -ErrorAction Stop
+        if ($signature.Status -ne 'Valid' -or $checked.Status -ne 'Valid' -or $checked.Signature.Status -ne 'Valid' -or
+            $checked.Signature.SignerCertificate.Thumbprint -ne $SignTrayCatalogWith) { throw 'Windows did not validate the signed catalog and selected signer.' }
+        if ((Get-FileHash -LiteralPath $catalog).Hash -ne $digest) { throw 'Signing target changed.' }
+        $signed = (Get-FileHash -LiteralPath $temp).Hash
+        [IO.File]::Copy($temp, $published, $false)
+        if ((Get-FileHash -LiteralPath $published).Hash -ne $signed) { throw 'Signed copy changed.' }
+        Write-Host "Signed catalog SHA-256 $signed. No deployment was authorized or started."
+    } finally { [IO.File]::Delete($temp) }
+}
+if ($PrepareTrayCatalog -or $signing) { Invoke-TrayCatalogAction; return }
+if ([IO.File]::Exists((Join-Path $PSScriptRoot 'devspace-watchdog-runtime.unsigned.cat'))) {
+    if (!$TrayOnly) { throw 'Staged release requires TrayOnly.' }
+    $RequireSignedCatalog = $true
+}
 
 function Test-UpdateKasperskyEndpointSecurity {
     if (Get-Process -Name 'avp' -ErrorAction SilentlyContinue) { return $true }
@@ -95,7 +188,11 @@ $applyRestriction = if (Test-UpdateKasperskyEndpointSecurity) {
 if ($RequireSignedCatalog -or [IO.File]::Exists((Join-Path $PSScriptRoot 'devspace-watchdog-runtime.cat'))) {
     try {
         if ($SourceDir -cne $PSScriptRoot) { throw 'The signed updater and runtime must share one directory.' }
-        Assert-UpdateCatalog $PSScriptRoot ($allFiles + @('update-installed-watchdog-runtime.ps1','update-installed-watchdog-runtime.cjs')) $releaseHandles
+        Assert-UpdateCatalog $PSScriptRoot $catalogNames $releaseHandles
+        if ($Apply -and $TrayOnly -and !$approving) { throw 'Signed Tray deployment requires explicit owner approval.' }
+        if ($approving -and (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'devspace-watchdog-runtime.cat')).Hash -ne $ApproveTrayCatalogSHA256) {
+            throw 'The signed catalog is not the one selected by the owner.'
+        }
         $applyRestriction = $null
     } catch {
         throw "Batch updates are disabled. Runtime release verification failed: $($_.Exception.Message)"
@@ -103,6 +200,13 @@ if ($RequireSignedCatalog -or [IO.File]::Exists((Join-Path $PSScriptRoot 'devspa
 }
 if ($Apply) {
     if ($applyRestriction) { throw $applyRestriction }
+    if ($approving) {
+        $computer = [Environment]::MachineName
+        Write-Host "Tray only on $computer ($ExpectedMachineSlug) in $InstallDir"
+        Write-Host "Signed catalog $ApproveTrayCatalogSHA256"
+        Write-Host "Reviewed plan $ReviewedTrayPlanSHA256"
+        Confirm-TrayOwnerAction "APPROVE $computer"
+    }
 }
 foreach ($name in @('watchdog-control-core.ps1','watchdog-install-transaction.ps1','stack-operation.ps1','devspace-watchdog-bootstrap.ps1')) {
     $required = Join-Path $SourceDir $name

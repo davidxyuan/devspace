@@ -23,6 +23,23 @@ $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$errors)
 if ($errors.Count) { throw $errors[0].Message }
 $source = [IO.File]::ReadAllText($path)
+& {
+    $approval = @{ TrayOnly=$true; ExpectedMachineSlug='fixture'; ReviewedTrayPlanSHA256=('1'*64); ApproveTrayCatalogSHA256=('2'*64) }
+    $sign = @{SourceDir=$missingInstall; SignTrayCatalogWith=('A'*40); UnsignedCatalogSHA256=('B'*64)}
+    foreach ($params in @($approval, ($approval + @{Apply=$true;AllowHermesBusyTransport=$true}),
+        ($sign + @{Apply=$true}), ($sign + @{PrepareTrayCatalog=$true}))) {
+        try { & $path @params; throw 'Invalid owner options were accepted.' }
+        catch { if ($_.Exception.Message -notmatch '^(Owner approval requires|Catalog preparation and signing are separate)') { throw } }
+    }
+    if (Test-Path -LiteralPath $missingInstall) { throw 'Owner argument validation created a directory.' }
+    $publisher = $source.IndexOf('Assert-UpdateCatalog $PSScriptRoot $catalogNames')
+    $consent = $source.IndexOf('Confirm-TrayOwnerAction "APPROVE $computer"')
+    if ($publisher -lt 0 -or $consent -le $publisher -or $consent -ge $source.IndexOf('$lease = Enter-StackOperation') -or
+        $source.IndexOf('Assert-ReviewedTrayPlan $ReviewedTrayPlanSHA256') -ge $source.IndexOf('$backupSet = New-UpdateBackup')) {
+        throw 'Owner approval must follow signed release verification, with a plan check before backup.'
+    }
+    Write-Host 'PASS: signing cannot apply, approval requires reviewed scope and catalog verification.'
+}
 $legacyLauncher = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'devspace-watchdog.ps1'))
 if ($legacyLauncher.Length -gt 4096) { throw 'legacy watchdog launcher must remain tiny so ACL-protected pollers exit before parsing the full implementation.' }
 if (-not $legacyLauncher.Contains('legacy-watchdog-poller.disabled') -or -not $legacyLauncher.Contains('devspace-watchdog-legacy.ps1') -or -not $legacyLauncher.Contains('if ($Once -and (Test-Path -LiteralPath $disableMarker)) { exit 0 }')) { throw 'legacy watchdog launcher does not preserve fast logical quiesce.' }

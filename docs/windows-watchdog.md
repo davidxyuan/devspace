@@ -527,6 +527,42 @@ certificate. It verifies any supplied catalog even on machines without
 Kaspersky. This check covers only the Tray runtime. Obtain and verify the
 updater itself through an approved channel before starting it.
 
+### Personal signing and confirmation for a Tray-only update
+
+The owner can sign a Windows catalog with a personal code signing certificate
+and confirm the exact local update. Windows must validate the signature.
+The machine must already trust that publisher and approve the signed catalog
+as described above. Personal confirmation cannot grant either permission.
+No command here creates certificates, exports private keys, changes machine
+trust, edits policy or changes endpoint protection.
+
+1. Run the archive review above with `--expected-machine-slug SLUG` and
+   `--stage-signing NEW_DIRECTORY` from a trusted checkout. Use an empty
+   **new path** inside a private local folder. Review the diff, the 16
+   `signing.fileHashes`, `signing.unsignedCatalogSha256` and `trayPlanSha256`.
+   Fourteen runtime files come from the verified archive. Both updater files
+   come from the checkout and need separate review. The original archive stays
+   unchanged. Start over with a fresh path if any check fails.
+2. In an interactive console, run the trusted checkout's
+   `update-installed-watchdog-runtime.ps1` with `-SourceDir NEW_DIRECTORY`,
+   `-SignTrayCatalogWith CERTIFICATE_THUMBPRINT` and
+   `-UnsignedCatalogSHA256 REVIEWED_UNSIGNED_DIGEST`. Select a current
+   code signing identity in your personal Windows store. Check the signer
+   and digest before typing `SIGN`. The signed catalog is a separate file.
+   Retain its SHA-256 for the next step. Signing leaves the installation alone.
+3. After verifying the staged updater and confirming its signed catalog is
+   authorized on the target, use the **staged** native updater with
+   `-InstallDir INSTALL_DIRECTORY -ExpectedMachineSlug SLUG -TrayOnly`
+   and `-ReviewedTrayPlanSHA256 REVIEWED_PLAN_DIGEST` for a preview.
+   For this exact update add `-ApproveTrayCatalogSHA256 SIGNED_DIGEST -Apply`.
+   Check the computer and both digests in the console before confirming.
+   The Node entry point accepts the corresponding `--reviewed-tray-plan-sha256`
+   and `--approve-tray-catalog-sha256` together for interactive Tray-only
+   application. The native transaction rechecks the plan before backup and
+   keeps the rollback, startup and Router checks. Signed Tray-only updates
+   require interactive confirmation. Signing, preview and application are
+   separate operations.
+
 Developer test suites and the three retired Tray launchers stay in the
 source checkout. Run tests there. The npm package and OneClick archive
 carry the runtime checks used by Setup. Check the actual archive after

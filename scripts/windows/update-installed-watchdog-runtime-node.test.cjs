@@ -17,6 +17,7 @@ const {
   parseArgs,
   trayPlanSha256,
   catalogReview,
+  stageSigning,
 } = require("./update-installed-watchdog-runtime.cjs");
 const updaterSource = fs.readFileSync(path.join(__dirname, "update-installed-watchdog-runtime.cjs"), "utf8");
 
@@ -211,6 +212,44 @@ try {
   assert.equal(suppliedCatalog.sourceCatalogPresent, true);
   assert.equal(parseArgs(requiredPaths).expectedMachineSlug, undefined);
   const review = ["--review-archive", "release.zip", "--commit", "a".repeat(40), "--sha256", "0".repeat(64)];
+  const stage = ["--stage-signing", path.join(root, "prepared")];
+  const tray = [...requiredPaths, "--tray-only", "--expected-machine-slug", "fixture"];
+  assert.throws(() => parseArgs([...tray, ...stage]), /Archive review requires/);
+  assert.throws(() => parseArgs([...tray, ...review, ...stage, "--apply"]), /cannot use --apply/);
+  assert.throws(() => parseArgs([...requiredPaths, "--tray-only", ...review, ...stage]), /expected-machine-slug/);
+  assert.equal(parseArgs([...tray, ...review, ...stage]).stageSigning, stage[1]);
+  const consent = ["--approve-tray-catalog-sha256", "C".repeat(64), "--reviewed-tray-plan-sha256", "A".repeat(64)];
+  for (const invalid of [[...tray], [...requiredPaths, "--apply"], [...tray, "--apply", "--allow-hermes-busy"]]) {
+    assert.throws(() => parseArgs([...invalid, ...consent]), /Owner approval/);
+  }
+  assert.throws(() => parseArgs([...tray, "--apply", ...consent.slice(0, 2)]), /Owner approval/);
+  assert.equal(parseArgs([...tray, "--apply", ...consent]).reviewedPlan, consent[3]);
+  const personal = {sourceDir, changes: [{name: PAYLOAD_FILES[0]}]};
+  assert.throws(() => stageSigning(stage[1], {...personal, autostartRestriction: "drift"}, {}), /valid, nonempty/);
+  assert.throws(() => stageSigning(stage[1], personal, {sourceHashes:{}}), /Reviewed file changed/);
+  assert.equal(fs.existsSync(stage[1]), false);
+  if (process.platform === "win32") {
+    const sourceHashes = Object.fromEntries([...PAYLOAD_FILES, ...BACKEND_FILES].map(name => [name, sha256File(path.join(sourceDir, name))]));
+    const prepared = stageSigning(stage[1], personal, {sourceHashes});
+    assert.equal(Object.keys(prepared.fileHashes).length, 16);
+    assert.equal(prepared.unsignedCatalogSha256, sha256File(path.join(stage[1], "devspace-watchdog-runtime.unsigned.cat")));
+    assert.equal(fs.existsSync(path.join(stage[1], "devspace-watchdog-runtime.cat")), false);
+    assert.throws(() => stageSigning(stage[1], personal, {sourceHashes}), /EEXIST/);
+    const shell = path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const refuseSign = (digest, reason) => {
+      const result = require("node:child_process").spawnSync(shell, ["-NoProfile", "-NonInteractive", "-File",
+        path.join(__dirname, "update-installed-watchdog-runtime.ps1"), "-SourceDir", stage[1],
+        "-SignTrayCatalogWith", "0".repeat(40), "-UnsignedCatalogSHA256", digest], {encoding:"utf8", windowsHide:true});
+      assert.ifError(result.error);
+      assert.equal(result.status, 1);
+      assert.match(result.stderr.replace(/\s+/g, ""), reason);
+      assert.equal(fs.existsSync(path.join(stage[1], "devspace-watchdog-runtime.cat")), false);
+    };
+    refuseSign("0".repeat(64), /Unsignedcatalogdiffersfromtherevieweddigest/);
+    fs.appendFileSync(path.join(stage[1], PAYLOAD_FILES[0]), "changed");
+    refuseSign(prepared.unsignedCatalogSha256, /Expectedanexact,unsignedSHA-256catalog/);
+    console.log("PASS: staged a separate unsigned Windows catalog without signing, overwriting or applying.");
+  }
   const file = {name: "watchdog-control-core.ps1", targetHash: "A".repeat(64), sourceHash: "B".repeat(64)};
   const reviewPlan = {config: {machineSlug: "fixture"}, installDir: "C:\\Tray", changes: [file]};
   const hashes = {[file.name]: file.sourceHash.toLowerCase()};
@@ -245,7 +284,7 @@ async function delegationChecks() {
   const installDir = path.resolve(os.tmpdir(), "runtime fixture-'$();-測試");
   const sourceDir = path.resolve(__dirname);
   const cases = ["absent-preview", "absent-guard", "catalog-preview", "catalog-rejected", "preview", "guarded-preview", "drift-preview", "drift", "healthy", "invalid-port", "guard", "health", "child-failure", "spawn-failure"];
-  for (const [scenario, trayOnly] of [...cases.map(name => [name, false]), ["catalog-preview", true], ["catalog-rejected", true], ["guard", true]]) {
+  for (const [scenario, trayOnly] of [...cases.map(name => [name, false]), ["catalog-preview", true], ["catalog-rejected", true], ["guard", true], ["catalog-owner", true], ["missing-owner", true]]) {
     const invocations = [];
     const messages = [];
     const preview = scenario.endsWith("preview");
@@ -274,6 +313,10 @@ async function delegationChecks() {
       }} : require(name)});
     vm.runInContext(updaterSource + "\nbuildPlan=fixture.plan; stableHealth=fixture.health; kasperskyEndpointSecurityActive=fixture.guarded; module.exports.main=main;", context);
     const argv = ["--install-dir", installDir, "--source-dir", sourceDir, "--expected-machine-slug", "fixture", "--allow-hermes-busy"];
+    if (scenario.endsWith("-owner")) {
+      argv.pop();
+      argv.push("--approve-tray-catalog-sha256", "A".repeat(64), "--reviewed-tray-plan-sha256", "B".repeat(64));
+    }
     if (!preview) argv.push("--apply");
     if (trayOnly) argv.push("--tray-only");
     let failure, result;
@@ -289,13 +332,22 @@ async function delegationChecks() {
       assert.match(failure?.message || "", /Kaspersky.*disabled.*absence has not been verified/);
       continue;
     }
+    if (scenario === "missing-owner") {
+      assert.match(failure?.message || "", /requires a signed catalog/);
+      assert.equal(invocations.length, 0);
+      continue;
+    }
     if (scenario.startsWith("catalog-")) {
       assert.equal(invocations.length, 1);
       const {args} = invocations[0];
       assert.ok(args.includes("-RequireSignedCatalog"));
       assert.equal(args.includes("-TrayOnly"), trayOnly);
       assert.equal(args.includes("-Apply"), !preview);
-      if (preview) assert.ifError(failure);
+      if (scenario === "catalog-owner") {
+        assert.ifError(failure);
+        assert.equal(args[args.indexOf("-ApproveTrayCatalogSHA256") + 1], "A".repeat(64));
+        assert.equal(args[args.indexOf("-ReviewedTrayPlanSHA256") + 1], "B".repeat(64));
+      } else if (preview) assert.ifError(failure);
       else assert.match(failure?.message || "", /exit 7/);
       continue;
     }

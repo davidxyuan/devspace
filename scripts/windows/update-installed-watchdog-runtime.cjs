@@ -240,7 +240,9 @@ function kasperskyEndpointSecurityActive() {
 }
 function parseArgs(argv) {
   const args = { apply: false, allowHermesBusy: false };
-  const reviewOptions = new Map([["--review-archive", "reviewArchive"], ["--commit", "commit"], ["--sha256", "sha256"]]);
+  const reviewOptions = new Map([["--review-archive", "reviewArchive"], ["--commit", "commit"], ["--sha256", "sha256"],
+    ["--stage-signing", "stageSigning"], ["--approve-tray-catalog-sha256", "approveCatalog"],
+    ["--reviewed-tray-plan-sha256", "reviewedPlan"]]);
   const valueFor = index => {
     const value = argv[index];
     if (!value?.trim() || value.startsWith("--")) throw new Error(`Missing value for ${argv[index - 1]}.`);
@@ -261,7 +263,16 @@ function parseArgs(argv) {
     } else throw new Error(`Unknown argument: ${key}`);
   }
   if (!args.installDir || !args.sourceDir) throw new Error("--install-dir and --source-dir are required.");
-  if (args.reviewArchive || args.commit || args.sha256) {
+  if (args.approveCatalog || args.reviewedPlan) {
+    if (!args.trayOnly || !args.apply || !args.expectedMachineSlug || args.allowHermesBusy ||
+        !/^[a-f0-9]{64}$/i.test(args.approveCatalog) || !/^[a-f0-9]{64}$/i.test(args.reviewedPlan)) {
+      throw new Error("Owner approval requires --tray-only --apply, the machine slug and both catalog and plan SHA-256 digests.");
+    }
+  }
+  if (args.stageSigning && (!args.expectedMachineSlug || args.allowHermesBusy)) {
+    throw new Error("Signing preparation requires --expected-machine-slug and a normal Tray archive review.");
+  }
+  if (args.reviewArchive || args.commit || args.sha256 || args.stageSigning) {
     if (args.apply || !args.trayOnly || !args.reviewArchive || !/^[a-f0-9]{40}$/.test(args.commit) || !/^[a-f0-9]{64}$/i.test(args.sha256)) {
       throw new Error("Archive review requires --tray-only --review-archive ZIP --commit FULL_ID --sha256 DIGEST and cannot use --apply.");
     }
@@ -304,6 +315,38 @@ function trayPlanSha256(plan, sourceHashes) {
   }
   return crypto.createHash("sha256").update(fields.join("\0"), "utf8").digest("hex");
 }
+function stageSigning(directory, plan, review) {
+  // Use only the two updater programs from this trusted checkout. Never execute
+  // or sign an updater supplied by the archive during preparation.
+  if (plan.autostartRestriction || !plan.changes.length) throw new Error("Expected a valid, nonempty Tray plan.");
+  const dest = path.resolve(directory);
+  const names = [...ALL_FILES, "update-installed-watchdog-runtime.ps1", "update-installed-watchdog-runtime.cjs"];
+  const sources = names.map(name => {
+    const runtime = ALL_FILES.includes(name);
+    const file = path.join(runtime ? plan.sourceDir : __dirname, name);
+    if (!fs.lstatSync(file).isFile()) throw new Error("Expected a regular file: " + name);
+    const data = fs.readFileSync(file);
+    const sha256 = crypto.createHash("sha256").update(data).digest("hex");
+    if (runtime && sha256 !== review.sourceHashes[name]?.toLowerCase()) throw new Error("Reviewed file changed: " + name);
+    return {name, data, sha256};
+  });
+  fs.mkdirSync(dest, {mode: 0o700}); // exclusive, never replace a previous release
+  for (const {name, data} of sources) fs.writeFileSync(path.join(dest, name), data, {flag: "wx"});
+  const exe = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const proc = spawnSync(exe, ["-NoProfile", "-NonInteractive", "-File", path.join(__dirname, "update-installed-watchdog-runtime.ps1"),
+    "-PrepareTrayCatalog", "-SourceDir", dest], {encoding: "utf8", windowsHide: true});
+  if (proc.error) throw proc.error;
+  if (proc.status !== 0) throw new Error(proc.stderr.trim() || "Catalog preparation failed.");
+  const digest = proc.stdout.trim();
+  if (!/^[a-f0-9]{64}$/i.test(digest) || sha256File(path.join(dest, "devspace-watchdog-runtime.unsigned.cat")) !== digest.toUpperCase()) {
+    throw new Error("Prepared catalog changed.");
+  }
+  for (const {name, sha256} of sources) {
+    if (sha256File(path.join(dest, name)) !== sha256.toUpperCase()) throw new Error("Staged file changed: " + name);
+  }
+  return {directory: dest, unsignedCatalogSha256: digest, updaterSource: "trusted checkout",
+    fileHashes: Object.fromEntries(sources.map(({name, sha256}) => [name, sha256]))};
+}
 function applyWithPowerShell(args) {
   const powershell = path.join(process.env.WINDIR || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const parameters = ["-NoProfile", "-File", path.join(__dirname, "update-installed-watchdog-runtime.ps1"),
@@ -311,6 +354,7 @@ function applyWithPowerShell(args) {
   if (args.apply) parameters.push("-Apply");
   if (args.trayOnly) parameters.push("-TrayOnly");
   if (args.requireSignedCatalog) parameters.push("-RequireSignedCatalog");
+  if (args.approveCatalog) parameters.push("-ApproveTrayCatalogSHA256", args.approveCatalog, "-ReviewedTrayPlanSHA256", args.reviewedPlan);
   if (args.expectedMachineSlug) parameters.push("-ExpectedMachineSlug", args.expectedMachineSlug);
   if (args.allowHermesBusy) parameters.push("-AllowHermesBusyTransport");
   // The shared transaction owns its OS-held lease through validation and rollback.
@@ -324,8 +368,10 @@ async function main(argv = process.argv.slice(2)) {
   if (args.reviewArchive) {
     const review = reviewArchive(args);
     const plan = buildPlan(args);
+    const digest = trayPlanSha256(plan, review.sourceHashes);
+    const signing = args.stageSigning ? stageSigning(args.stageSigning, plan, review) : undefined;
     console.log(JSON.stringify({ ...review, machine: plan.config.machineSlug, installDir: plan.installDir,
-      trayPlanSha256: trayPlanSha256(plan, review.sourceHashes),
+      trayPlanSha256: digest, signing,
       trayOnly: true, changes: plan.changes, autostartRestriction: plan.autostartRestriction,
       ...catalogReview(plan.sourceDir, kasperskyEndpointSecurityActive()), nativeChecks: "not run" }, null, 2));
     return;
@@ -339,6 +385,7 @@ async function main(argv = process.argv.slice(2)) {
   const health = await stableHealth(port, args.allowHermesBusy);
   // Only the native transaction can verify Windows publisher trust and hold the files open.
   const catalog = fs.existsSync(path.join(__dirname, "devspace-watchdog-runtime.cat"));
+  if (args.approveCatalog && !catalog) throw new Error("Owner approval requires a signed catalog beside this updater.");
   const restricted = kasperskyEndpointSecurityActive();
   if ((catalog || ((plan.requireNativeLoginCheck || args.trayOnly) && !restricted)) && !plan.autostartRestriction) {
     applyWithPowerShell({ ...args, requireSignedCatalog: catalog });
@@ -377,4 +424,4 @@ async function main(argv = process.argv.slice(2)) {
 if (require.main === module) {
   main().catch(error => { console.error(error?.stack || String(error)); process.exitCode = 1; });
 }
-module.exports = { PAYLOAD_FILES, BACKEND_FILES, ALL_FILES, sha256File, contentEqual, supervisorTaskName, autostartRestriction, buildPlan, serviceAcceptable, stableHealth, parseArgs, trayPlanSha256, catalogReview, kasperskyEndpointSecurityActive, applyWithPowerShell };
+module.exports = { PAYLOAD_FILES, BACKEND_FILES, ALL_FILES, sha256File, contentEqual, supervisorTaskName, autostartRestriction, buildPlan, serviceAcceptable, stableHealth, parseArgs, trayPlanSha256, catalogReview, stageSigning, kasperskyEndpointSecurityActive, applyWithPowerShell };
