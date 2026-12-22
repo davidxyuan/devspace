@@ -12,12 +12,22 @@ param(
     [switch]$PrepareTrayCatalog,
     [string]$SignTrayCatalogWith,
     [string]$UnsignedCatalogSHA256,
-    [string]$ApproveTrayCatalogSHA256
+    [string]$ApproveTrayCatalogSHA256,
+    [switch]$SignTrayPlan,
+    [string]$TrayPlanSignature
 )
 
 $ErrorActionPreference = 'Stop'
 $signing = $PSBoundParameters.ContainsKey('SignTrayCatalogWith') -or $PSBoundParameters.ContainsKey('UnsignedCatalogSHA256')
 $approving = $PSBoundParameters.ContainsKey('ApproveTrayCatalogSHA256')
+$verifyPlan = $PSBoundParameters.ContainsKey('TrayPlanSignature')
+if ($SignTrayPlan -or $verifyPlan) {
+    if (!$TrayOnly -or !$ExpectedMachineSlug -or !$ReviewedTrayPlanSHA256 -or $AllowHermesBusyTransport -or
+        ($SignTrayPlan -and ($Apply -or $verifyPlan)) -or
+        ($verifyPlan -and $TrayPlanSignature -cnotmatch '\A[A-Za-z0-9+/]{86}==\z')) {
+        throw 'Personal plan approval needs a reviewed Tray-only plan and target. Sign only in preview, or supply one signature for verification.'
+    }
+}
 if ($PrepareTrayCatalog -or $signing) {
     $allowed = if ($PrepareTrayCatalog) { @('SourceDir','PrepareTrayCatalog') } else { @('SourceDir','SignTrayCatalogWith','UnsignedCatalogSHA256') }
     if (!$SourceDir -or $PSBoundParameters.Count -ne $allowed.Count -or @($PSBoundParameters.Keys | Where-Object { $_ -notin $allowed }).Count) {
@@ -70,6 +80,51 @@ function Confirm-TrayOwnerAction([string]$Phrase) {
         throw 'Personal signing and approval require an interactive console.'
     }
     if ((Read-Host "Type $Phrase to confirm") -cne $Phrase) { throw 'Owner action cancelled.' }
+}
+function Get-TrayPlanProof([Security.Cryptography.CngKey]$Key, [string]$PlanHash, [string]$ReceiptHash, [string]$ConfigHash, [string]$Signature) {
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $fields = @('DevSpace.Tray.PlanApproval.v1', [Environment]::MachineName, $sid, $PlanHash.ToUpperInvariant(), $ReceiptHash, $ConfigHash)
+    $message = [Text.Encoding]::UTF8.GetBytes(($fields -join [char]0))
+    $signer = [Security.Cryptography.ECDsaCng]::new($Key)
+    try {
+        $signer.HashAlgorithm = [Security.Cryptography.CngAlgorithm]::Sha256
+        if (!$Signature) { $Signature = [Convert]::ToBase64String($signer.SignData($message)) }
+        if (!$signer.VerifyData($message, [Convert]::FromBase64String($Signature))) {
+            throw 'Personal Tray approval does not match this account, computer or plan.'
+        }
+        return $Signature
+    } finally { $signer.Dispose() }
+}
+function Invoke-TrayPlanApproval([string]$PlanHash, [string]$ReceiptHash, [string]$ConfigHash, [string]$Signature) {
+    # A user signature covers only the reviewed local changes. It grants no publisher trust.
+    $computer = [Environment]::MachineName
+    $keyName = 'DevSpace.Tray.PlanApproval.v1'
+    if (!$Signature) {
+        Write-Host "Sign your approval of Tray plan $PlanHash on $computer for this account only."
+        Write-Host 'First use creates a personal non-exportable signing key. No certificate trust or release permission is granted.'
+        Confirm-TrayOwnerAction "SIGN PLAN $computer"
+    }
+    $key = $null
+    try {
+        if ([Security.Cryptography.CngKey]::Exists($keyName)) {
+            $key = [Security.Cryptography.CngKey]::Open($keyName)
+        } elseif ($Signature) {
+            throw 'This account has no Tray plan signing key.'
+        } else {
+            $options = [Security.Cryptography.CngKeyCreationParameters]::new()
+            $options.KeyUsage = [Security.Cryptography.CngKeyUsages]::Signing
+            $options.ExportPolicy = [Security.Cryptography.CngExportPolicies]::None
+            $options.UIPolicy = [Security.Cryptography.CngUIPolicy]::new([Security.Cryptography.CngUIProtectionLevels]::ProtectKey)
+            $key = [Security.Cryptography.CngKey]::Create([Security.Cryptography.CngAlgorithm]::ECDsaP256, $keyName, $options)
+        }
+        if ($key.IsMachineKey -or $key.Algorithm.Algorithm -cne 'ECDSA_P256' -or
+            $key.ExportPolicy -ne 0 -or !$key.UIPolicy.ProtectionLevel) { throw 'Unexpected personal Tray key properties.' }
+        $proof = Get-TrayPlanProof $key $PlanHash $ReceiptHash $ConfigHash $Signature
+        if (!$Signature) { Write-Host "TrayPlanSignature $proof" }
+        Write-Host 'Personal plan signature verified. Release authorization is separate.'
+    } finally {
+        if ($key) { $key.Dispose() }
+    }
 }
 function Invoke-TrayCatalogAction {
     Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
@@ -595,7 +650,7 @@ $runPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $plannedLogin = $null
 try { $plannedLogin = Get-InstallUpdateAutostart $record $InstallDir $runPath -SourceDir $SourceDir }
 catch {
-    if ($Apply) { throw }
+    if ($Apply -or $SignTrayPlan -or $verifyPlan) { throw }
     $applyRestriction = ("$applyRestriction Tray autostart could not be verified against the install record. Review recovery before updating.").Trim()
 }
 $loginSnapshot = $null
@@ -603,6 +658,17 @@ if ($null -ne $plannedLogin -and -not [object]::Equals($plannedLogin,$record.run
     if ('run-devspace-watchdog-tray-hidden.vbs' -in @($changes.name)) { throw 'Cannot replace the preserved Tray launcher.' }
     $loginSnapshot = [pscustomobject]@{ name=$record.runName; kind='String'; current=$plannedLogin; recorded=$record.runValue; action='preserve' }
     Write-Host 'Historical Tray login entry and file match. Login startup was not tested. Preserve the entry for runtime updates only. Uninstall and legacy restore still require review.'
+}
+if ($SignTrayPlan -or $verifyPlan) {
+    if (!$changes.Count) { throw 'No Tray changes to approve.' }
+    if ($SignTrayPlan) {
+        Write-Host "Source: $SourceDir"
+        foreach ($change in $changes) { Write-Host "$($change.name) $($change.targetHash) -> $($change.sourceHash)" }
+        if ($applyRestriction) { Write-Host "Signing will not clear this restriction. $applyRestriction" }
+    }
+    Write-Host "Account $([Security.Principal.WindowsIdentity]::GetCurrent().Name). Receipt $plannedRecordHash. Configuration $plannedConfigHash."
+    Invoke-TrayPlanApproval $ReviewedTrayPlanSHA256 $plannedRecordHash $plannedConfigHash $TrayPlanSignature
+    if ($SignTrayPlan) { return }
 }
 if (-not $changes.Count) {
     if ($TrayOnly) { Write-Host 'Tray files already match. Backend updates excluded.' }

@@ -578,6 +578,30 @@ trust, edits policy or changes endpoint protection.
    require interactive confirmation. Signing, preview and application are
    separate operations.
 
+### Sign a local Tray change plan as the current user
+
+The native updater supports a personal signature on the change plan. This
+records the account's consent to particular file replacements. It cannot
+sign executable code, authorize a publisher, write a machine policy, or
+activate an update. Windows release catalog checks and any required interactive
+deployment confirmation still apply.
+
+1. Review the archive and local changes above. Run a Tray-only native preview
+   from the trusted checkout with the reviewed source directory, install
+   directory, expected machine slug and `-ReviewedTrayPlanSHA256`.
+2. To approve that plan, repeat the preview with `-SignTrayPlan` in an
+   interactive console. Check the computer, account, paths and changes before
+   confirming. First use creates a [Windows CNG key](https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.cngkey.create)
+   named `DevSpace.Tray.PlanApproval.v1` for the current account with
+   [private key export disabled](https://learn.microsoft.com/en-us/dotnet/api/system.security.cryptography.cngexportpolicies).
+   Save the printed `TrayPlanSignature` value. Signing cannot run with `-Apply`.
+3. Use `-TrayPlanSignature VALUE` instead of `-SignTrayPlan` for a preview
+   or to check the signature before backup in an otherwise authorized update.
+   Verification uses the existing account key and creates no new identity.
+   A change to the machine, account, reviewed file changes, installed receipt
+   or configuration invalidates the signature. Review the new plan before
+   signing again. This optional proof can be reused for an unchanged plan.
+
 Developer test suites and the three retired Tray launchers stay in the
 source checkout. Run tests there. The npm package and OneClick archive
 carry the runtime checks used by Setup. Check the actual archive after

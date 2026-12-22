@@ -40,6 +40,38 @@ $source = [IO.File]::ReadAllText($path)
     }
     Write-Host 'PASS: signing cannot apply, approval requires reviewed scope and catalog verification.'
 }
+& {
+    $opts = @{TrayOnly=$true; ExpectedMachineSlug='fixture'; ReviewedTrayPlanSHA256=('A'*64)}
+    $signature = [Convert]::ToBase64String([byte[]]::new(64))
+    foreach ($invalid in @(@{SignTrayPlan=$true}, ($opts + @{SignTrayPlan=$true;Apply=$true}),
+        ($opts + @{SignTrayPlan=$true;TrayPlanSignature=$signature}), ($opts + @{TrayPlanSignature=''}),
+        ($opts + @{TrayPlanSignature=$signature;AllowHermesBusyTransport=$true}))) {
+        try { & $path -InstallDir $missingInstall @invalid; throw 'Unexpected plan options accepted.' }
+        catch { if ($_.Exception.Message -notlike 'Personal plan approval needs*') { throw } }
+    }
+    $approvalIndex = $source.IndexOf('Invoke-TrayPlanApproval $ReviewedTrayPlanSHA256')
+    if ($approvalIndex -le $source.IndexOf('Assert-ReviewedTrayPlan $ReviewedTrayPlanSHA256') -or
+        $approvalIndex -le $source.IndexOf('throw $applyRestriction') -or
+        $approvalIndex -ge $source.IndexOf('$backupSet = New-UpdateBackup')) { throw 'Unsafe personal approval order.' }
+    $proofFn = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-TrayPlanProof'}, $true)
+    . ([scriptblock]::Create($proofFn.Extent.Text))
+    # Real Windows signatures on ephemeral keys, never the current user's signing identity.
+    $key = [Security.Cryptography.CngKey]::Create([Security.Cryptography.CngAlgorithm]::ECDsaP256)
+    $other = [Security.Cryptography.CngKey]::Create([Security.Cryptography.CngAlgorithm]::ECDsaP256)
+    try {
+        $values = @{Key=$key; PlanHash=('A'*64); ReceiptHash=('B'*64); ConfigHash=('C'*64)}
+        $signed = Get-TrayPlanProof @values
+        if ((Get-TrayPlanProof @values -Signature $signed) -cne $signed) { throw 'Lost personal plan signature.' }
+        foreach ($field in @('PlanHash','ReceiptHash','ConfigHash','Key','Signature')) {
+            $changed = $values.Clone()
+            $changed.Signature = $signed
+            $changed[$field] = if ($field -eq 'Key') { $other } elseif ($field -eq 'Signature') { $signature } else { 'F'*64 }
+            try { Get-TrayPlanProof @changed; throw "Accepted changed $field" }
+            catch { if ($_.Exception.Message -notlike 'Personal Tray approval does not match*') { throw } }
+        }
+    } finally { $key.Dispose(); $other.Dispose() }
+    Write-Host 'PASS: Windows plan signatures bind the account key, plan, installation receipt and configuration.'
+}
 $legacyLauncher = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'devspace-watchdog.ps1'))
 if ($legacyLauncher.Length -gt 4096) { throw 'legacy watchdog launcher must remain tiny so ACL-protected pollers exit before parsing the full implementation.' }
 if (-not $legacyLauncher.Contains('legacy-watchdog-poller.disabled') -or -not $legacyLauncher.Contains('devspace-watchdog-legacy.ps1') -or -not $legacyLauncher.Contains('if ($Once -and (Test-Path -LiteralPath $disableMarker)) { exit 0 }')) { throw 'legacy watchdog launcher does not preserve fast logical quiesce.' }
