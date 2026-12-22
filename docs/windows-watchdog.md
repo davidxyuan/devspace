@@ -507,6 +507,12 @@ identifies the changes. It cannot authenticate a reviewer or authorize
 a release. Run the native preview separately to check service health,
 the Router and startup settings. Older updaters lack this option.
 
+The archive review reports whether it sees a catalog beside the extracted
+files. DevSpace requires verification if a catalog is supplied or it finds
+Kaspersky installation indicators. The updater does not query an antivirus
+verdict or determine whether the organization permits self-signing. Seeing
+a catalog does not establish that it is valid, trusted or approved.
+
 For an approved distribution, put `devspace-watchdog-runtime.cat` beside the
 two updater scripts in the released `scripts/windows` directory. The catalog
 must cover exactly the 14 runtime files listed by the updater and both

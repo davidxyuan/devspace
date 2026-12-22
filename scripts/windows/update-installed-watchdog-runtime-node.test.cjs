@@ -16,6 +16,7 @@ const {
   stableHealth,
   parseArgs,
   trayPlanSha256,
+  catalogReview,
 } = require("./update-installed-watchdog-runtime.cjs");
 const updaterSource = fs.readFileSync(path.join(__dirname, "update-installed-watchdog-runtime.cjs"), "utf8");
 
@@ -200,6 +201,14 @@ try {
   assert.equal(parsed.allowHermesBusy, true);
   assert.equal(parsed.expectedMachineSlug, "fixture");
   const requiredPaths = ["--install-dir", installDir, "--source-dir", sourceDir];
+  const missingCatalog = catalogReview(sourceDir, true);
+  assert.deepEqual(missingCatalog, { requiresApprovedCatalog: true, sourceCatalogPresent: false,
+    catalogRequirementSource: "DevSpace updater", endpointVerdict: "not queried", companySigningPolicy: "not assessed" });
+  assert.equal(catalogReview(sourceDir, false).requiresApprovedCatalog, false);
+  fs.writeFileSync(path.join(sourceDir, "devspace-watchdog-runtime.cat"), "fixture is not a signature");
+  const suppliedCatalog = catalogReview(sourceDir, false);
+  assert.equal(suppliedCatalog.requiresApprovedCatalog, true);
+  assert.equal(suppliedCatalog.sourceCatalogPresent, true);
   assert.equal(parseArgs(requiredPaths).expectedMachineSlug, undefined);
   const review = ["--review-archive", "release.zip", "--commit", "a".repeat(40), "--sha256", "0".repeat(64)];
   const file = {name: "watchdog-control-core.ps1", targetHash: "A".repeat(64), sourceHash: "B".repeat(64)};
@@ -318,6 +327,7 @@ async function delegationChecks() {
     if (["guard", "health"].includes(scenario)) {
       assert.equal(invocations.length, 0, `${scenario}: must not invoke a mutation`);
       assert.match(failure?.message || "", scenario === "guard" ? /Kaspersky.*disabled/ : /fixture unhealthy/);
+      if (scenario === "guard") assert.match(failure.message, /DevSpace updater rule.*No file verdict was queried.*Company signing policy was not assessed/);
       continue;
     }
     assert.equal(invocations.length, 1);

@@ -90,7 +90,7 @@ $lease = $null
 $releaseHandles = [Collections.Generic.List[IO.FileStream]]::new()
 try {
 $applyRestriction = if (Test-UpdateKasperskyEndpointSecurity) {
-    'Kaspersky Endpoint Security detected. Batch updates are disabled without an approved signed runtime catalog. DevSpace requires this for batch changes. No file verdict was queried.'
+    'DevSpace updater rule triggered by Kaspersky installation indicators. Batch updates are disabled without an approved signed runtime catalog. No file verdict was queried. Company signing policy was not assessed.'
 }
 if ($RequireSignedCatalog -or [IO.File]::Exists((Join-Path $PSScriptRoot 'devspace-watchdog-runtime.cat'))) {
     try {

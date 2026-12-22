@@ -65,6 +65,8 @@ Assert-Contains 'requires explicit apply' 'if (-not $Apply)'
 Assert-Contains 'detects Kaspersky before batch mutation' 'function Test-UpdateKasperskyEndpointSecurity'
 Assert-Contains 'checks protection for preview and apply' '$applyRestriction = if (Test-UpdateKasperskyEndpointSecurity)'
 Assert-Contains 'blocks restricted Apply' 'if ($applyRestriction) { throw $applyRestriction }'
+Assert-Contains 'attributes the restriction to DevSpace' 'DevSpace updater rule'
+Assert-Contains 'does not infer a company ban from endpoint presence' 'No file verdict was queried. Company signing policy was not assessed.'
 & {
     $fn = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-ReviewedTrayPlan'}, $true)
     . ([scriptblock]::Create($fn.Extent.Text))

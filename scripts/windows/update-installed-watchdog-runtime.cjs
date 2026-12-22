@@ -287,6 +287,14 @@ function reviewArchive(args) {
   }
   return review;
 }
+function catalogReview(sourceDir, restricted) {
+  // This is evidence about the extracted source, never a trust decision.
+  const sourceCatalogPresent = fs.existsSync(path.join(sourceDir, "devspace-watchdog-runtime.cat"));
+  const requiresApprovedCatalog = restricted || sourceCatalogPresent;
+  return { requiresApprovedCatalog, sourceCatalogPresent,
+    catalogRequirementSource: requiresApprovedCatalog ? "DevSpace updater" : null,
+    endpointVerdict: "not queried", companySigningPolicy: "not assessed" };
+}
 function trayPlanSha256(plan, sourceHashes) {
   // Match the native pre-backup check. NUL separates Windows paths and fixed file names.
   const fields = ["TrayOnly/v1", plan.config.machineSlug, plan.installDir];
@@ -319,7 +327,7 @@ async function main(argv = process.argv.slice(2)) {
     console.log(JSON.stringify({ ...review, machine: plan.config.machineSlug, installDir: plan.installDir,
       trayPlanSha256: trayPlanSha256(plan, review.sourceHashes),
       trayOnly: true, changes: plan.changes, autostartRestriction: plan.autostartRestriction,
-      requiresApprovedCatalog: kasperskyEndpointSecurityActive(), nativeChecks: "not run" }, null, 2));
+      ...catalogReview(plan.sourceDir, kasperskyEndpointSecurityActive()), nativeChecks: "not run" }, null, 2));
     return;
   }
   const plan = buildPlan(args);
@@ -343,7 +351,7 @@ async function main(argv = process.argv.slice(2)) {
   for (const change of plan.changes) console.log(` - ${change.name}`);
   if (plan.preserveHistoricalLogin) console.log("Historical Tray login entry and file match. Login startup was not tested. Preserve the entry for runtime updates only. Uninstall and legacy restore still require review.");
   const restrictions = [];
-  if (restricted) restrictions.push("Kaspersky Endpoint Security detected. Batch updates are disabled without an approved signed runtime catalog. DevSpace requires this for batch changes. No file verdict was queried.");
+  if (restricted) restrictions.push("DevSpace updater rule triggered by Kaspersky installation indicators. Batch updates are disabled without an approved signed runtime catalog. No file verdict was queried. Company signing policy was not assessed.");
   if (plan.requireNativeLoginCheck) restrictions.push("Windows login entry absence has not been verified.");
   const router = health?.services?.router;
   if (!args.apply && plan.changes.some(x => x.name === "mcp-router.cjs") && router?.enabled &&
@@ -369,4 +377,4 @@ async function main(argv = process.argv.slice(2)) {
 if (require.main === module) {
   main().catch(error => { console.error(error?.stack || String(error)); process.exitCode = 1; });
 }
-module.exports = { PAYLOAD_FILES, BACKEND_FILES, ALL_FILES, sha256File, contentEqual, supervisorTaskName, autostartRestriction, buildPlan, serviceAcceptable, stableHealth, parseArgs, trayPlanSha256, kasperskyEndpointSecurityActive, applyWithPowerShell };
+module.exports = { PAYLOAD_FILES, BACKEND_FILES, ALL_FILES, sha256File, contentEqual, supervisorTaskName, autostartRestriction, buildPlan, serviceAcceptable, stableHealth, parseArgs, trayPlanSha256, catalogReview, kasperskyEndpointSecurityActive, applyWithPowerShell };
