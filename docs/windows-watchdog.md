@@ -473,6 +473,23 @@ cannot tell whether endpoint protection blocked a particular file. Local
 previews, Router tests and rollback rehearsals on copies need no publisher
 or machine approval. Keep these results separate from deployment acceptance.
 
+For an existing healthy Router that must stay online, explicitly select
+`-TrayOnly` (Node `--tray-only`) for both preview and update. The default
+still checks the full runtime. Both scopes require the same release verification
+and protection policy. A restricted Node preview only lists changes. The
+native preview also checks the current Router process, listener and routes.
+
+Tray-only requires a current supervisor action and recovery policy, an enabled
+local Router and explicit routes. It preserves the login launcher, task
+definition, backend receipt hashes, both backend watchdog files and
+`mcp-router.cjs`. Only the Tray runtime and its receipt are updated and
+restored. The transaction rechecks the Router owner and routes before
+downtime and during update and recovery. It never requests a Router restart.
+Normal supervision resumes after the transaction. A retained Router still
+lacks any fixes absent from its installed version, including changes to
+resource discovery and cooperative shutdown. Schedule a separate full update
+for those changes.
+
 For an approved distribution, put `devspace-watchdog-runtime.cat` beside the
 two updater scripts in the released `scripts/windows` directory. The catalog
 must cover exactly the 14 runtime files listed by the updater and both

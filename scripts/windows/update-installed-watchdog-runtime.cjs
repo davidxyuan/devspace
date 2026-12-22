@@ -136,7 +136,7 @@ function matchesInstallDirectory(recorded, installDir) {
     return false;
   }
 }
-function buildPlan({ installDir, sourceDir, expectedMachineSlug = "" }) {
+function buildPlan({ installDir, sourceDir, expectedMachineSlug = "", trayOnly = false }) {
   installDir = path.resolve(installDir);
   sourceDir = path.resolve(sourceDir);
   const configPath = path.join(installDir, "devspace-watchdog.config.json");
@@ -162,11 +162,18 @@ function buildPlan({ installDir, sourceDir, expectedMachineSlug = "" }) {
   for (const name of ALL_FILES) {
     const source = path.join(sourceDir, name), target = path.join(installDir, name);
     const exists = fs.existsSync(target);
-    if (exists && contentEqual(source, target)) continue;
+    const matches = exists && contentEqual(source, target);
+    const recorded = Object.hasOwn(record.backendFileHashes || {}, name);
+    if (matches && !(trayOnly && recorded && BACKEND_FILES.includes(name))) continue;
     const targetHash = exists ? sha256File(target) : null;
     if (BACKEND_FILES.includes(name) && !backendMatchesBaseline(name, target, targetHash, record, config)) {
       throw new Error(`Cannot verify installed backend against its previous version: ${name}. Preserve the current file and review its changes.`);
     }
+    if (trayOnly && BACKEND_FILES.includes(name)) {
+      if (!exists) throw new Error(`Cannot retain missing backend: ${name}`);
+      continue;
+    }
+    if (trayOnly && name === "run-devspace-watchdog-tray-hidden.vbs") throw new Error("Tray-only cannot replace the login launcher.");
     changes.push({ name, sourceHash: sha256File(source), targetHash });
   }
   const observation = {};
@@ -241,6 +248,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const key = argv[i];
     if (key === "--apply") args.apply = true;
+    else if (key === "--tray-only") args.trayOnly = true;
     else if (key === "--allow-hermes-busy") args.allowHermesBusy = true;
     else if (key === "--install-dir") args.installDir = valueFor(++i);
     else if (key === "--source-dir") args.sourceDir = valueFor(++i);
@@ -255,6 +263,7 @@ function applyWithPowerShell(args) {
   const parameters = ["-NoProfile", "-File", path.join(__dirname, "update-installed-watchdog-runtime.ps1"),
     "-InstallDir", path.resolve(args.installDir), "-SourceDir", path.resolve(args.sourceDir)];
   if (args.apply) parameters.push("-Apply");
+  if (args.trayOnly) parameters.push("-TrayOnly");
   if (args.requireSignedCatalog) parameters.push("-RequireSignedCatalog");
   if (args.expectedMachineSlug) parameters.push("-ExpectedMachineSlug", args.expectedMachineSlug);
   if (args.allowHermesBusy) parameters.push("-AllowHermesBusyTransport");
@@ -276,12 +285,13 @@ async function main(argv = process.argv.slice(2)) {
   // Only the native transaction can verify Windows publisher trust and hold the files open.
   const catalog = fs.existsSync(path.join(__dirname, "devspace-watchdog-runtime.cat"));
   const restricted = kasperskyEndpointSecurityActive();
-  if ((catalog || (plan.requireNativeLoginCheck && !restricted)) && !plan.autostartRestriction) {
+  if ((catalog || ((plan.requireNativeLoginCheck || args.trayOnly) && !restricted)) && !plan.autostartRestriction) {
     applyWithPowerShell({ ...args, requireSignedCatalog: catalog });
     return { changed: plan.changes.length, routerRestartRequired: !args.apply && plan.changes.some(x => x.name === "mcp-router.cjs") };
   }
   console.log(`Machine: ${plan.config.machineSlug}`);
   console.log(`InstallDir: ${plan.installDir}`);
+  if (args.trayOnly) console.log("Tray only. Keep the Router, backend files and startup settings. Native continuity checks pending.");
   console.log(`Changed runtime files: ${plan.changes.length}`);
   for (const change of plan.changes) console.log(` - ${change.name}`);
   if (plan.preserveHistoricalLogin) console.log("Historical Tray login entry and file match. Login startup was not tested. Preserve the entry for runtime updates only. Uninstall and legacy restore still require review.");
@@ -297,7 +307,7 @@ async function main(argv = process.argv.slice(2)) {
   const applyRestriction = restrictions.join(" ");
   if (args.apply && applyRestriction) throw new Error(applyRestriction);
   if (!plan.changes.length) {
-    console.log("Installed Watchdog runtime already matches this source.");
+    console.log(args.trayOnly ? "Tray files already match. Backend updates excluded." : "Installed Watchdog runtime already matches this source.");
     if (applyRestriction) console.log("Preview only. " + applyRestriction);
     return { changed: 0, routerRestartRequired: false };
   }

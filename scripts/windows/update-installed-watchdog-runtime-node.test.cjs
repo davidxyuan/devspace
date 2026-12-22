@@ -130,6 +130,16 @@ try {
     assert.match(inspect(), /autostart/);
   }
   assert.deepEqual(plan.changes.map(item => item.name), ["mcp-router.cjs"], "only semantic runtime changes should be planned");
+  const scoped = { installDir, sourceDir, trayOnly: true };
+  assert.deepEqual(buildPlan(scoped).changes, [], "Tray-only must never replace the Router");
+  const ui = path.join(sourceDir, "devspace-control-center.html");
+  const before = fs.readFileSync(ui);
+  fs.appendFileSync(ui, "changed");
+  assert.deepEqual(buildPlan(scoped).changes.map(item => item.name), ["devspace-control-center.html"]);
+  fs.writeFileSync(ui, before);
+  fs.appendFileSync(routerPath, "independent edit");
+  assert.throws(() => buildPlan(scoped), /Cannot verify installed backend/);
+  fs.writeFileSync(routerPath, originalRouter);
   if (process.platform === "win32") {
     const alternateCase = path.join(root, "INSTALLED");
     if (fs.existsSync(alternateCase)) {
@@ -137,6 +147,8 @@ try {
     }
   }
   const recordPath = path.join(installDir, "watchdog-tray-install.json");
+  fs.writeFileSync(recordPath, JSON.stringify({ ...record, backendFileHashes: { "devspace-watchdog.ps1": "wrong" } }));
+  assert.throws(() => buildPlan(scoped), /Cannot verify installed backend.*devspace-watchdog.ps1/);
   fs.writeFileSync(recordPath, JSON.stringify({ ...record, installDir: sourceDir }));
   assert.throws(() => buildPlan({ installDir, sourceDir }), /install record belongs to another installation/);
   fs.writeFileSync(recordPath, JSON.stringify(record));
@@ -209,7 +221,8 @@ async function delegationChecks() {
   const vm = require("node:vm");
   const installDir = path.resolve(os.tmpdir(), "runtime fixture-'$();-測試");
   const sourceDir = path.resolve(__dirname);
-  for (const scenario of ["absent-preview", "absent-guard", "catalog-preview", "catalog-rejected", "preview", "guarded-preview", "drift-preview", "drift", "healthy", "invalid-port", "guard", "health", "child-failure", "spawn-failure"]) {
+  const cases = ["absent-preview", "absent-guard", "catalog-preview", "catalog-rejected", "preview", "guarded-preview", "drift-preview", "drift", "healthy", "invalid-port", "guard", "health", "child-failure", "spawn-failure"];
+  for (const [scenario, trayOnly] of [...cases.map(name => [name, false]), ["catalog-preview", true], ["catalog-rejected", true], ["guard", true]]) {
     const invocations = [];
     const messages = [];
     const preview = scenario.endsWith("preview");
@@ -239,6 +252,7 @@ async function delegationChecks() {
     vm.runInContext(updaterSource + "\nbuildPlan=fixture.plan; stableHealth=fixture.health; kasperskyEndpointSecurityActive=fixture.guarded; module.exports.main=main;", context);
     const argv = ["--install-dir", installDir, "--source-dir", sourceDir, "--expected-machine-slug", "fixture", "--allow-hermes-busy"];
     if (!preview) argv.push("--apply");
+    if (trayOnly) argv.push("--tray-only");
     let failure, result;
     try { result = await context.module.exports.main(argv); } catch (error) { failure = error; }
     if (scenario === "absent-preview") {
@@ -256,6 +270,7 @@ async function delegationChecks() {
       assert.equal(invocations.length, 1);
       const {args} = invocations[0];
       assert.ok(args.includes("-RequireSignedCatalog"));
+      assert.equal(args.includes("-TrayOnly"), trayOnly);
       assert.equal(args.includes("-Apply"), !preview);
       if (preview) assert.ifError(failure);
       else assert.match(failure?.message || "", /exit 7/);

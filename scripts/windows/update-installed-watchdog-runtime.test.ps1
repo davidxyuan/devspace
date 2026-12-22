@@ -120,6 +120,44 @@ Assert-Contains 'rollback checks the migrated supervisor before restoring the or
 Assert-NotContains 'does not stop DevSpace service' "Stop-WatchdogManagedService 'devspace'"
 Assert-NotContains 'does not stop Hermes service' "Stop-WatchdogManagedService 'hermes'"
 Assert-NotContains 'does not stop ngrok service' "Stop-WatchdogManagedService 'ngrok'"
+& {
+    . (Join-Path $PSScriptRoot 'watchdog-control-core.ps1')
+    foreach ($check in 'Assert-UpdateRouterOwner','Assert-UpdateRetainedRouter') {
+        $fn = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $check},$true)
+        if (-not $fn) { throw 'Missing retained Router check.' }
+        . ([scriptblock]::Create($fn.Extent.Text))
+    }
+    $InstallDir = $PSScriptRoot
+    $configPath = Join-Path $InstallDir 'fixture.json'
+    $config = @{routerPath=(Join-Path $InstallDir 'mcp-router.cjs');routerPort=8766;machineSlug='fixture'
+        mcpRoutes=@(@{name='one';prefix='/one';targetHost='127.0.0.1';targetPort=7676})}
+    $owner = @{pid=42;processStartTicks='123';enabled=$true}
+    $layer = @{pid=42;processStartTicks='123';managedPids=@(42);listenerFound=$true;identityConflict=$false}
+    $route = '/one/* -> http://127.0.0.1:7676/*'
+    function Get-CimInstance { [pscustomobject]@{ProcessId=42;CommandLine=('"node.exe" "'+$config.routerPath+'" "'+$configPath+'"')} }
+    function Get-WatchdogProcessLayer { $layer }
+    function Invoke-WatchdogJsonProbe($url,$validator) {
+        $json = [pscustomobject]@{ok=$true;machine='fixture';routes=[pscustomobject]@{one=$route}}
+        if ($change -eq 'during') { $layer.processStartTicks = '125' }
+        @{semanticHealthy=(& $validator $json);json=$json}
+    }
+    Assert-UpdateRetainedRouter $owner
+    foreach ($change in 'start','listener','duplicate','route','during') {
+        & {
+            $layer = $layer.Clone()
+            switch ($change) {
+                start { $layer.processStartTicks = '124' }
+                listener { $layer.listenerFound = $false }
+                duplicate { $layer.managedPids = @(42,43) }
+                route { $route = '/other/* -> http://127.0.0.1:7676/*' }
+            }
+            try { Assert-UpdateRetainedRouter $owner }
+            catch { if ($_.Exception.Message -like 'Retained Router*') { return }; throw }
+            throw "Tray-only accepted Router drift: $change"
+        }
+    }
+    Write-Host 'PASS: Tray-only retains an older Router and rejects changed identity, listener, count or route.'
+}
 
 & {
     . (Join-Path $PSScriptRoot 'watchdog-control-core.ps1')
@@ -542,6 +580,7 @@ switch ($Mode) {
     function Wait-InstallSupervisorTaskStopped { param($Path) $global:RuntimeRollbackFixture.events.Add('supervisor-stopped') }
     function Convert-InstallSupervisorTaskAction {
         param($Path,$Change)
+        if ($TrayOnly) { throw 'Unexpected task migration' }
         if ($scenario -like 'task-rollback-*') {
             if ($Change) { $Change.changed=$true; $Change.expectedXml=$candidateXml }
             $global:RuntimeRollbackFixture.taskXml=$candidateXml
@@ -560,6 +599,12 @@ switch ($Mode) {
     function Confirm-UpdatedServices {
         $global:RuntimeRollbackFixture.events.Add('switch')
         throw 'fixture switch failed'
+    }
+    function Assert-UpdatePreservedState {
+        $global:RuntimeRollbackFixture.events.Add('verify-retained')
+        if ($scenario -eq 'tray-persistent') { throw 'fixture task changed' }
+        if ($scenario -eq 'tray-rollback' -and $global:RuntimeRollbackFixture.events.Contains('readiness') -and
+            !$global:RuntimeRollbackFixture.events.Contains('restore')) { throw 'fixture route changed' }
     }
     function Get-UpdateRouterRecovery {
         if ($scenario -eq 'router-foreign') { throw 'different Router' }
@@ -627,9 +672,14 @@ switch ($Mode) {
     $previousSupervisorTaskXml='<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><RegistrationInfo><Description>original</Description></RegistrationInfo><Actions><Exec><Command>original.exe</Command></Exec></Actions></Task>'
     $candidateXml=$previousSupervisorTaskXml.Replace('original.exe','candidate.exe')
     $foreignXml=$candidateXml.Replace('>original<','>user edit<')
-    foreach ($scenario in @('healthy','router-refused','router-absent','router-foreign','failed-service','failed-restored-service','retry-edit','restore-retry-edit','record-retry-edit','retry-unchanged','readiness-failure','partial-start-failure','copy-failure','stop-failure','check-failure','rollback-readiness-failure','corrupt-record-backup','corrupt-later-backup','changed-source','addition-rollback','addition-conflict','existing-file-conflict','receipt-conflict','task-rollback-conflict','task-rollback-owned','copied-payload-edited','published-receipt-edited')) {
+    foreach ($scenario in @('tray-healthy','tray-rollback','tray-persistent','healthy','router-refused','router-absent','router-foreign','failed-service','failed-restored-service','retry-edit','restore-retry-edit','record-retry-edit','retry-unchanged','readiness-failure','partial-start-failure','copy-failure','stop-failure','check-failure','rollback-readiness-failure','corrupt-record-backup','corrupt-later-backup','changed-source','addition-rollback','addition-conflict','existing-file-conflict','receipt-conflict','task-rollback-conflict','task-rollback-owned','copied-payload-edited','published-receipt-edited')) {
         $global:RuntimeRollbackFixture = @{events=[Collections.Generic.List[string]]::new(); running=$false; ready=$scenario -in @('healthy','router-refused','router-absent','router-foreign','failed-service','failed-restored-service','retry-unchanged'); startFails=$scenario -eq 'partial-start-failure'; copyFails=$scenario -eq 'copy-failure'; stopFails=$scenario -eq 'stop-failure'; checkFails=$scenario -eq 'check-failure'}
         $configPath = Join-Path $InstallDir 'fixture.json'; $config=@{}; $record=@{}; $recordPath=Join-Path $InstallDir 'record.json'
+        $TrayOnly = $scenario -like 'tray-*'
+        if ($TrayOnly) {
+            $global:RuntimeRollbackFixture.ready=$true
+            $record.backendFileHashes=@{'mcp-router.cjs'='original'}
+        }
         $StartupTimeoutSeconds=17
         $payloadFiles=@('payload.ps1')
         $installedMap=@{'payload.ps1'=@{sha256='old'}}; $supervisorSpec=@{name='fixture-supervisor'}
@@ -670,14 +720,29 @@ switch ($Mode) {
         $lease='fixture-lease'; $rolesStopped=$false; $failureMessage=''
         try { . $transactionBlock } catch { $failureMessage=$_.Exception.Message }
         $events=$global:RuntimeRollbackFixture.events
-        if ($scenario -like '*retry-edit') {
+        if ($TrayOnly) {
+            $expectedChecks = if ($scenario -eq 'tray-rollback') { 4 } else { 2 }
+            if ($events.Contains('switch') -or $events.Contains('old-router') -or $record.backendFileHashes.'mcp-router.cjs' -cne 'original' -or
+                @($events | Where-Object { $_ -eq 'verify-retained' }).Count -ne $expectedChecks) {
+                throw "Tray-only violated retention checks: $events $failureMessage"
+            }
+            if ($scenario -eq 'tray-rollback' -and $failureMessage -notlike '*payload was restored*fixture route changed*') {
+                throw "Missing Tray-only recovery after route drift: $failureMessage"
+            }
+        }
+        if ($scenario -eq 'tray-persistent') {
+            if ($failureMessage -notlike '*Rollback also needs attention*fixture task changed*' -or
+                $events.Contains('Run') -or $events.Contains('start-supervisor') -or
+                [IO.File]::ReadAllText((Join-Path $InstallDir 'payload.ps1')) -cne 'old payload' -or
+                [IO.File]::ReadAllText($recordPath) -cne 'old record') { throw "Unexpected relaunch after persistent drift: $events $failureMessage" }
+        } elseif ($scenario -like '*retry-edit') {
             $edited = if ($scenario -eq 'record-retry-edit') { $recordPath } else { Join-Path $InstallDir 'payload.ps1' }
             if (-not $events.Contains('retry') -or $failureMessage -notlike '*Rollback also needs attention*' -or
                 $failureMessage -notlike '*Destination changed before write*' -or
                 [IO.File]::ReadAllText($edited) -cne 'user edit during retry') {
                 throw "$scenario overwrote a concurrent edit or failed to report the conflict: $failureMessage"
             }
-        } elseif ($scenario -in @('healthy','retry-unchanged')) {
+        } elseif ($scenario -in @('healthy','retry-unchanged','tray-healthy')) {
             if ($scenario -eq 'retry-unchanged' -and -not $events.Contains('retry')) { throw 'Expected a sharing violation and retry.' }
             if ($failureMessage -or $events.Contains('restore')) { throw "Healthy update failed: $failureMessage" }
             if ([IO.File]::ReadAllText((Join-Path $InstallDir 'payload.ps1')) -ne 'new payload') { throw 'Successful update did not copy its payload.' }

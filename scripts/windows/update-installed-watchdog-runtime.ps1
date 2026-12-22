@@ -5,6 +5,7 @@ param(
     [string]$ExpectedMachineSlug = "",
     [int]$StartupTimeoutSeconds = 30,
     [switch]$AllowHermesBusyTransport,
+    [switch]$TrayOnly,
     [switch]$RequireSignedCatalog,
     [switch]$Apply
 )
@@ -178,8 +179,11 @@ function Copy-UpdateFile([string]$Source, [string]$Destination, [string]$Expecte
 function Assert-UpdateSupervisor($Spec, $Record, [string]$ExpectedXml) {
     $task = Get-ScheduledTask -TaskName $Spec.name -TaskPath '\' -ErrorAction Stop
     Assert-InstallSupervisorTask $task $Spec -AllowLegacyAction
-    if ($Record.schemaVersion -eq 2 -and -not (Test-InstallSupervisorRecoveryPolicy $task)) {
-        throw 'Tray has no login entry and its supervisor recovery policy is missing.'
+    if ($TrayOnly -and -not (Test-InstallSupervisorTaskAction $task $Spec)) {
+        throw 'Tray-only cannot migrate the supervisor launcher.'
+    }
+    if (($TrayOnly -or $Record.schemaVersion -eq 2) -and -not (Test-InstallSupervisorRecoveryPolicy $task)) {
+        throw 'Required supervisor recovery policy is missing.'
     }
     if ([string]$task.State -notin @('Running','Ready')) { throw "Supervisor task is not in a usable state: $($task.State)" }
     if ($PSBoundParameters.ContainsKey('ExpectedXml') -and -not [object]::Equals((Get-InstallSupervisorTaskXml $Spec.name),$ExpectedXml)) {
@@ -302,6 +306,41 @@ function Confirm-UpdatedServices([bool]$RouterChanged, [string]$BackupDirectory,
         throw "Runtime files were updated, but service verification failed: $($_.Exception.Message) Backup: $BackupDirectory"
     }
 }
+function Assert-UpdateRouterOwner($Owner) {
+    $identity = Get-WatchdogTransportIdentity $Owner
+    $inventory = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+    $layer = Get-WatchdogProcessLayer 'router' $config $inventory
+    $process = @($inventory | Where-Object ProcessId -eq $Owner.pid)
+    if (-not $Owner.enabled -or -not $identity -or $identity -cne (Get-WatchdogTransportIdentity $layer) -or
+        $layer.identityConflict -or -not $layer.listenerFound -or $layer.managedPids.Count -ne 1 -or
+        $process.Count -ne 1 -or $config.routerPath -ne (Join-Path $InstallDir 'mcp-router.cjs') -or
+        -not (Test-WatchdogCommandToken $process[0].CommandLine $config.routerPath) -or
+        -not (Test-WatchdogCommandToken $process[0].CommandLine $configPath)) {
+        throw 'Retained Router process or listener cannot be verified.'
+    }
+}
+function Assert-UpdateRetainedRouter($Owner) {
+    Assert-UpdateRouterOwner $Owner
+    $port = [int]$config.routerPort
+    $probe = Invoke-WatchdogJsonProbe "http://127.0.0.1:$port/__router/status" {
+        param($json)
+        $json.ok -is [bool] -and $json.ok -and $json.machine -ceq $config.machineSlug -and
+            $json.routes -is [System.Management.Automation.PSCustomObject]
+    }
+    $routes = @($config.mcpRoutes)
+    if (-not $probe.semanticHealthy -or -not $routes.Count -or
+        @($routes.name | Sort-Object -Unique).Count -ne $routes.Count -or
+        @($probe.json.routes.PSObject.Properties).Count -ne $routes.Count) { throw 'Retained Router route list unavailable.' }
+    foreach ($route in $routes) {
+        $target = Get-WatchdogProperty $route 'targetHost' '127.0.0.1'
+        $entry = $probe.json.routes.PSObject.Properties[$route.name]
+        if (-not $route.prefix -or -not $entry -or $entry.Name -cne $route.name -or
+            $entry.Value -cne "$($route.prefix)/* -> http://$($target):$($route.targetPort)/*") {
+            throw 'Retained Router route differs from configuration.'
+        }
+    }
+    Assert-UpdateRouterOwner $Owner
+}
 function Get-UpdateRouterRecovery($Config, $Plan) {
     if (-not $Plan.configHash -or (Get-WatchdogFileSha256 $Plan.configPath) -cne $Plan.configHash) {
         throw 'Router configuration changed. Review the backup before recovery.'
@@ -401,10 +440,18 @@ foreach ($name in $allFiles) {
     $targetExists = [IO.File]::Exists($target)
     $targetHash = if ($targetExists) { Get-WatchdogFileSha256 $target } else { '' }
     if ($name -in $payloadFiles -and $targetHash -ne [string]$installedMap[$name].sha256) { throw "Installed payload changed since the install record: $name" }
-    if (-not $targetExists -or -not (Test-UpdateContentEqual $source $target)) {
+    $recordedBackend = $name -in $backendFiles -and $null -ne $record.backendFileHashes -and
+        $null -ne $record.backendFileHashes.PSObject.Properties[$name]
+    if (($TrayOnly -and $recordedBackend) -or -not $targetExists -or -not (Test-UpdateContentEqual $source $target)) {
         if ($name -in $backendFiles -and -not (Test-UpdateBackendBaseline $name $target $targetHash $record $config)) {
             throw "Cannot verify installed backend against its previous version: $name. Preserve the current file and review its changes."
         }
+        if ($TrayOnly -and $name -in $backendFiles) {
+            if (-not $targetExists) { throw "Cannot retain missing backend: $name" }
+            $unchangedHashes[$target] = $targetHash
+            continue
+        }
+        if ($TrayOnly -and $name -eq 'run-devspace-watchdog-tray-hidden.vbs') { throw 'Tray-only cannot replace the login launcher.' }
         $changes += [pscustomobject]@{name=$name;sourceHash=$sourceHash;targetHash=$targetHash;targetExisted=$targetExists}
         if ($name -in $backendFiles) { $backendHashes[$name] = $sourceHash }
     } else {
@@ -414,6 +461,10 @@ foreach ($name in $allFiles) {
 }
 Write-Host "Machine: $($config.machineSlug)"
 Write-Host "InstallDir: $InstallDir"
+if ($TrayOnly) {
+    Assert-UpdateRetainedRouter $preflight.services.router
+    Write-Host 'Tray only. Keep the Router, backend files and startup settings. Current Router identity and routes verified.'
+}
 Write-Host "Changed runtime files: $($changes.Count)"
 foreach ($change in $changes) { Write-Host " - $($change.name)" }
 $runPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
@@ -430,7 +481,8 @@ if ($null -ne $plannedLogin -and -not [object]::Equals($plannedLogin,$record.run
     Write-Host 'Historical Tray login entry and file match. Login startup was not tested. Preserve the entry for runtime updates only. Uninstall and legacy restore still require review.'
 }
 if (-not $changes.Count) {
-    Write-Host 'Installed Watchdog runtime already matches this source.'
+    if ($TrayOnly) { Write-Host 'Tray files already match. Backend updates excluded.' }
+    else { Write-Host 'Installed Watchdog runtime already matches this source.' }
     if ($applyRestriction) { Write-Host "Preview only. $applyRestriction" }
     return
 }
@@ -440,6 +492,7 @@ if (-not $Apply) {
         $applyRestriction = ("$applyRestriction The running Router lacks confirmed graceful shutdown. Keep it running.").Trim()
     }
     if ($applyRestriction) { Write-Host "Preview only. $applyRestriction" }
+    elseif ($TrayOnly) { Write-Host 'Preview only. Use -TrayOnly with -Apply for the same scope.' }
     else { Write-Host 'Preview only. Re-run with -Apply to update this verified installation.' }
     return
 }
@@ -465,13 +518,20 @@ $recordBackupHash = $backupSet.recordHash
 
 # Fail outside the stop/rollback block. A rollback would itself stop the roles.
 if ((Get-WatchdogFileSha256 $recordPath) -cne $plannedRecordHash) { throw 'Install record changed after backup.' }
-[void](Get-InstallUpdateAutostart $record $InstallDir $runPath -Expected $plannedLogin -SourceDir $SourceDir)
-foreach ($target in $unchangedHashes.Keys) {
-    if (-not (Test-InstallTransactionFile $target) -or (Get-WatchdogFileSha256 $target) -ne $unchangedHashes[$target]) {
-        throw "Installed file changed during backup: $target"
+function Assert-UpdatePreservedState {
+    [void](Get-InstallUpdateAutostart $record $InstallDir $runPath -Expected $plannedLogin -SourceDir $SourceDir)
+    foreach ($target in $unchangedHashes.Keys) {
+        if (-not (Test-InstallTransactionFile $target) -or (Get-WatchdogFileSha256 $target) -ne $unchangedHashes[$target]) {
+            throw "Installed file changed during backup: $target"
+        }
+    }
+    Assert-UpdateSupervisor $supervisorSpec $record -ExpectedXml $previousSupervisorTaskXml
+    if ($TrayOnly) {
+        if ((Get-WatchdogFileSha256 $configPath) -cne $plannedConfigHash) { throw 'Tray-only configuration changed.' }
+        Assert-UpdateRetainedRouter $preflight.services.router
     }
 }
-Assert-UpdateSupervisor $supervisorSpec $record -ExpectedXml $previousSupervisorTaskXml
+Assert-UpdatePreservedState
 
 $rolesStopped = $false
 try {
@@ -497,11 +557,12 @@ try {
         }
         if ($change.name -in $payloadFiles) { $installedMap[$change.name].sha256 = $change.sourceHash }
     }
-    $record | Add-Member -NotePropertyName backendFileHashes -NotePropertyValue $backendHashes -Force
+    if (-not $TrayOnly) { $record | Add-Member -NotePropertyName backendFileHashes -NotePropertyValue $backendHashes -Force }
     if ((Get-WatchdogFileSha256 $recordPath) -ne $recordBackupHash) { throw 'Install record changed after backup.' }
     $updatedRecordHash = Write-WatchdogAtomicJson $recordPath $record -PassThruHash
     if ((Get-WatchdogFileSha256 $recordPath) -ne $updatedRecordHash) { throw 'Install record changed immediately after writing.' }
-    [void](Convert-InstallSupervisorTaskAction $InstallDir $supervisorChange)
+    if ($TrayOnly) { Assert-UpdatePreservedState }
+    else { [void](Convert-InstallSupervisorTaskAction $InstallDir $supervisorChange) }
 
     # Run may partially start a role before throwing; rollback must quiesce it again.
     $rolesStopped = $false
@@ -510,6 +571,7 @@ try {
     if (-not (Wait-WatchdogRolesReady $InstallDir $configPath ([int](Get-WatchdogControlSettings $config).dashboardPort) $StartupTimeoutSeconds)) { throw 'Updated Host/Tray/Supervisor did not become ready in time.' }
     # Check the services while the previous Router is still available for rollback.
     Wait-UpdateServiceHealth
+    if ($TrayOnly) { Assert-UpdatePreservedState }
     if ($routerChanged) {
         $switchAttempted = $true
         Confirm-UpdatedServices -RouterChanged $true -BackupDirectory $backupDir -RouterPlan $routerPlan
@@ -558,6 +620,7 @@ try {
             }
         }
         Copy-UpdateFile $recordBackup $recordPath $recordBackupHash -DestinationHash $currentRecordHash
+        if ($TrayOnly) { Assert-UpdatePreservedState }
         $restoredOwner = 0
         if ($switchAttempted -and (Get-UpdateRouterRecovery $config $routerPlan)) {
             $recovered = Start-WatchdogManagedService 'router' $configPath $config
@@ -570,11 +633,13 @@ try {
             throw 'Restored Host, Tray, Supervisor or dashboard did not become ready.'
         }
         Wait-UpdateServiceHealth -ExpectedRouterPid $restoredOwner
+        if ($TrayOnly) { Assert-UpdatePreservedState }
     } catch { throw "Runtime update failed: $failure. Rollback also needs attention: $($_.Exception.Message). Backup: $backupDir" }
     throw "Runtime update failed and payload was restored: $failure. Backup: $backupDir"
 }
 
-Write-Host "Watchdog runtime update complete. Login startup was not tested. Backup: $backupDir" -ForegroundColor Green
+if ($TrayOnly) { Write-Host "Tray-only update complete. Backend files retained. Login startup was not tested. Backup: $backupDir" -ForegroundColor Green }
+else { Write-Host "Watchdog runtime update complete. Login startup was not tested. Backup: $backupDir" -ForegroundColor Green }
 } finally {
     try { if ($lease) { Exit-StackOperation $lease } }
     finally { foreach ($handle in $releaseHandles) { $handle.Dispose() } }
