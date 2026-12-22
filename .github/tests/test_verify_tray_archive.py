@@ -66,6 +66,13 @@ class ArchiveCheck(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Ambiguous ZIP path"):
             check_archive(*self.package(extra="package/../README.txt"))
 
+    def test_windows_zip_separators(self):
+        data, _, commit = self.package()
+        # Reproduce the raw entry names from Windows PowerShell 5.1 before zipfile normalizes them.
+        data = data.replace(b"package/oneclick-payload.json", b"package\\oneclick-payload.json")
+        with self.assertRaisesRegex(ValueError, "Ambiguous ZIP path"):
+            check_archive(data, hashlib.sha256(data).hexdigest(), commit)
+
     def test_duplicate_case(self):
         with self.assertRaisesRegex(ValueError, "Duplicate ZIP entry"):
             check_archive(*self.package(extra="readme.txt"))

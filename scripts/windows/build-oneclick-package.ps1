@@ -61,6 +61,15 @@ try {
     [IO.File]::WriteAllText((Join-Path $stage 'README.txt'),"Extract this ZIP, then double-click Install-DevSpace.cmd.`r`nExisting settings are detected automatically. New machines need an ngrok token/domain and approved folders.`r`nKeep User Mode and Tray-only selected to install for this account. Setup reuses Node.js or requests a user-only WinGet package.`r`nIf unavailable, put a compatible Node.js LTS (>=22.19, <27) on your user PATH, then reopen Setup.`r`nNo account password is required. Internet is required for missing dependencies.`r`n",[Text.Encoding]::UTF8)
     $target=Join-Path $OutputDirectory ('DevSpace-OneClick-'+$stamp+'.zip')
     if([IO.File]::Exists($target)){throw 'Output already exists; use a new timestamp/directory.'}
-    Compress-Archive -LiteralPath $payload,(Join-Path $stage 'Install-DevSpace.cmd'),(Join-Path $stage 'README.txt') -DestinationPath $target
+    # Windows PowerShell 5.1 Compress-Archive can write backslashes into ZIP entry names.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::Open($target, 'Create')
+    try {
+        $entries = @('Install-DevSpace.cmd','README.txt','package/oneclick-payload.json')
+        $entries += @($relativePaths | ForEach-Object { "package/$_" })
+        foreach ($entry in $entries) {
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $stage $entry), $entry)
+        }
+    } finally { $zip.Dispose() }
     @{path=$target;sha256=(Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash;fingerprint=$fingerprint;files=$files.Count;stage=$stage}|ConvertTo-Json -Compress
 } finally {Pop-Location}
