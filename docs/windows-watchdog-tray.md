@@ -16,6 +16,11 @@ free. Older installations may still have a separate login entry. Check its
 state and the supervisor's task history before diagnosing duplicate starts.
 The supervisor checks every 15 seconds, respects explicit stops and management
 operations, and exits when an upgrade replaces its generation.
+For an expired heartbeat the supervisor waits one more cycle before requesting
+a stop. The process identity, session and heartbeat timestamp must stay the
+same. A skipped check or a poll suspended for a full cycle discards the
+previous observation. Missing roles and wrong-session checks keep their
+existing behavior.
 
 If task permissions prevent disabling the legacy poller, the explicit installer
 option `-AllowLegacyQuiesce` accepts only a legacy script with the known disable

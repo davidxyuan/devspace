@@ -5,9 +5,13 @@ $stateDir = Join-Path ([IO.Path]::GetTempPath()) ('devspace-supervisor-test-' + 
 [void][IO.Directory]::CreateDirectory($stateDir)
 $ConfigPath = Join-Path $stateDir 'config.json'
 $Mode = 'Watch'
-$script:ticks = 0; $script:runs = 0; $script:busy = $false
+$script:ticks = 0; $script:passes = @(); $script:busy = $false
 function Test-StackOperationBusy { param($InstallDir) return $script:busy }
-function Invoke-BootstrapRun { param($RequestedMode) $script:runs++ }
+function Invoke-BootstrapRun {
+    param($RequestedMode)
+    $script:passes += "$script:ticks/$($previousExpired.Count)"
+    $currentExpired.host = 'fixture'
+}
 function Write-WatchdogCaptureEvent {}
 function Write-WatchdogAtomicJson { param($Path,$Value) if ($Value.role -ne 'supervisor') { throw 'Invalid supervisor heartbeat.' } }
 function Wait-SupervisorGeneration {
@@ -17,9 +21,12 @@ function Wait-SupervisorGeneration {
         1 { [IO.File]::WriteAllText((Join-Path $stateDir 'watchdog-manual-stop.flag'), 'manual') }
         2 { [IO.File]::Delete((Join-Path $stateDir 'watchdog-manual-stop.flag')); $script:busy=$true }
         3 { $script:busy=$false }
-        4 { [IO.File]::WriteAllText((Join-Path $stateDir 'watchdog-supervisor-generation'), 'replacement') }
+        4 { return $true }
+        5 { return $false }
+        6 { [IO.File]::WriteAllText((Join-Path $stateDir 'watchdog-supervisor-generation'), 'replacement') }
         default { throw 'Supervisor failed to exit on generation change.' }
     }
+    return $true
 }
 function Start-Sleep { param($Seconds) Wait-SupervisorGeneration }
 try {
@@ -27,7 +34,7 @@ try {
     $start = $source.IndexOf("`$pausePath = Join-Path")
     if ($start -lt 0) { throw 'Supervisor loop is missing.' }
     Invoke-Expression $source.Substring($start)
-    if ($script:runs -ne 2 -or $script:ticks -ne 4) { throw 'Supervisor did not respect pause, management lock, resume and replacement.' }
+    if (($script:passes -join ',') -ne '0/0,3/0,4/1,5/0' -or $script:ticks -ne 6) { throw "Wrong pass/prior observation sequence: $script:passes" }
     Write-Host 'Supervisor loop: repair, manual pause, management lock, resume and upgrade exit passed.'
 } finally {
     $resolved = [IO.Path]::GetFullPath($stateDir)
@@ -96,6 +103,8 @@ try {
     function Assert-RoleStopped {}
     function Remove-StaleHeartbeat {}
     function Write-WatchdogEvent($Dir,$Config,$Role,$Event,$Cause) { $script:events += [pscustomobject]@{event=$Event;cause=$Cause} }
+    $previousExpired = @{}
+    $currentExpired = @{}
     function Check-Recovery([string]$Name, [object[]]$Heartbeats, [int]$ExpectedStops, [int]$Session=-1) {
         $script:reads=0; $script:stops=0; $script:events=@(); $script:heartbeats=$Heartbeats
         $retained=Recover-StaleRole $hostHeartbeatPath $Session
@@ -109,7 +118,19 @@ try {
     Check-Recovery 'changed heartbeat identity is not stop authority' @($stale,$changed) 0
     Check-Recovery 'old heartbeat cannot authorize recovery of a reused PID' @($reused) 0
     Check-Recovery 'same PID with changed start time during discovery is retained' @($stale,$reused) 0
-    Check-Recovery 'confirmed stale identity is recovered once' @($stale) 1
+    $advancing = [pscustomobject]@{pid=42;processStartUtc=$started;timestamp=$stale.timestamp.AddSeconds(10)}
+    Check-Recovery 'progress within expired discovery retains Host' @($stale,$advancing) 0
+    Check-Recovery 'progress between two expired reads retains Host' @($stale,$stale,$advancing,$advancing) 0
+    if ($currentExpired.Count) { throw 'Inconsistent evidence must not count as a stale observation.' }
+    Check-Recovery 'first expired observation after wake retains Host' @($stale) 0
+    $previousExpired = $currentExpired
+    $currentExpired = @{}
+    Check-Recovery 'expired but advancing across checks retains Host' @($advancing) 0
+    $previousExpired = $currentExpired
+    $currentExpired = @{}
+    $previousExpired[$hostHeartbeatPath].ageSeconds -= 40
+    Check-Recovery 'confirmed stale identity is recovered once despite slow discovery' @($advancing) 1
+    & { $Mode='Run'; Check-Recovery 'explicit run still checks a confirmed stale identity' @($stale) 1 }
     Check-Recovery 'confirmed wrong interactive session is recovered' @($fresh) 1 2
     Check-Recovery 'correct interactive session is retained' @($fresh) 0 1
     Write-Host 'Supervisor recovery: transient/stale/changed heartbeat and session cases passed; stops require consistent evidence.'

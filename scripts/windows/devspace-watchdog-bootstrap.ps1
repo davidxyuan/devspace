@@ -251,7 +251,7 @@ function Test-RoleHeartbeatFresh([string]$Path, [int]$ExpectedSessionId = -1) {
 }
 
 function Get-RoleHeartbeatStatus([string]$Path, [int]$ExpectedSessionId = -1) {
-    $status = [pscustomobject]@{ state="unknown"; reason="heartbeat_unreadable"; identity=""; ageSeconds=$null; sessionId=-1 }
+    $status = [pscustomobject]@{ state="unknown"; reason="heartbeat_unreadable"; identity=""; ageSeconds=$null; sessionId=-1; timestamp=$null }
     $heartbeat = Read-RoleHeartbeat $Path
     if (-not $heartbeat) { return $status }
     $matches = @(Get-RoleProcesses $Path -ExpectedProcessId $heartbeat.pid)
@@ -264,7 +264,11 @@ function Get-RoleHeartbeatStatus([string]$Path, [int]$ExpectedSessionId = -1) {
     if (-not $latest -or $latest.pid -ne $heartbeat.pid -or $latest.processStartUtc -ne $heartbeat.processStartUtc) { $status.reason="heartbeat_changed_or_unreadable"; return $status }
     $status.ageSeconds = ([DateTimeOffset]::UtcNow - $latest.timestamp.ToUniversalTime()).TotalSeconds
     if ($status.ageSeconds -lt -5) { $status.reason="heartbeat_clock_ahead"; return $status }
-    if ($status.ageSeconds -gt $freshHeartbeatSeconds) { $status.state="stale"; $status.reason="heartbeat_expired"; return $status }
+    if ($status.ageSeconds -gt $freshHeartbeatSeconds) {
+        if ($latest.timestamp -ne $heartbeat.timestamp) { $status.reason="heartbeat_changed_or_unreadable"; return $status }
+        $status.timestamp = $latest.timestamp
+        $status.state="stale"; $status.reason="heartbeat_expired"; return $status
+    }
     if ($ExpectedSessionId -ge 0 -and $status.sessionId -ne $ExpectedSessionId) { $status.state="stale"; $status.reason="session_mismatch"; return $status }
     $status.state="healthy"; $status.reason="fresh"
     return $status
@@ -349,9 +353,19 @@ function Recover-StaleRole([string]$HeartbeatPath, [int]$ExpectedSessionId = -1)
             return $true
         }
         if ($first.state -ne "stale" -or $confirmed.state -ne "stale" -or $first.identity -ne $confirmed.identity -or
-            $first.reason -ne $confirmed.reason -or $first.sessionId -ne $confirmed.sessionId) {
+            $first.reason -ne $confirmed.reason -or $first.sessionId -ne $confirmed.sessionId -or $first.timestamp -ne $confirmed.timestamp) {
             Write-WatchdogEvent $stateDir $config "supervisor" "recovery_deferred" "$role $($first.reason) -> $($confirmed.reason)" "require consistent identity and failure evidence" "role retained"
             return $true
+        }
+        if ($Mode -eq 'Watch' -and $confirmed.reason -eq 'heartbeat_expired') {
+            # After sleep both reads can be old. Wait for a normal pass outside the management lock.
+            $prior = $previousExpired[$HeartbeatPath]
+            $currentExpired[$HeartbeatPath] = $confirmed
+            if (-not $prior -or $prior.timestamp -ne $confirmed.timestamp -or $prior.identity -ne $confirmed.identity -or
+                $prior.sessionId -ne $confirmed.sessionId) {
+                Write-WatchdogEvent $stateDir $config 'supervisor' 'recovery_deferred' "$role heartbeat_expired" 'confirm next cycle' 'role retained'
+                return $true
+            }
         }
         Write-WatchdogEvent $stateDir $config "supervisor" "recovery_started" "$role $($confirmed.reason); identity=$($confirmed.identity); ageSeconds=$([Math]::Round($confirmed.ageSeconds,3)); session=$($confirmed.sessionId); expectedSession=$ExpectedSessionId" "stop confirmed stale role" "restart after exit proof"
         Write-WatchdogCaptureEvent $ConfigPath 'recovery_decision' @{mode=$Mode; role=$role; first=$first; confirmed=$confirmed} $HeartbeatPath
@@ -469,11 +483,15 @@ function Wait-SupervisorGeneration([string]$Path, [string]$Generation) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     # Keep the 15-second health cadence, but observe cross-session stop/upgrade requests promptly.
     do {
+        $pollStart = $timer.ElapsedMilliseconds
         Start-Sleep -Milliseconds 250
         try { $current = [string](Read-WatchdogText $Path) }
-        catch [IO.IOException] { return } # The main loop rechecks and reports unreadable state.
-        if ($current -ne $Generation) { return }
+        catch [IO.IOException] { return $false } # The main loop rechecks and reports unreadable state.
+        if ($current -ne $Generation) { return $false }
+        # A suspended poll cannot confirm a hang. Slow process discovery outside this wait can.
+        if ($timer.ElapsedMilliseconds - $pollStart -ge 15000) { return $false }
     } while ($timer.ElapsedMilliseconds -lt 15000)
+    return $true
 }
 
 $pausePath = Join-Path $stateDir 'watchdog-manual-stop.flag'
@@ -491,7 +509,10 @@ try {
     if (-not $ownsGuard) { return }
     $worker = [Diagnostics.Process]::GetCurrentProcess()
     try { $supervisorStart = $worker.StartTime.ToUniversalTime().ToString('o') } finally { $worker.Dispose() }
+    $currentExpired = @{}
     while ($true) {
+        $previousExpired = $currentExpired
+        $currentExpired = @{}
         try {
             $currentGeneration = if ([IO.File]::Exists($generationPath)) { [IO.File]::ReadAllText($generationPath) } else { '' }
             if ($currentGeneration -ne $generation) { break }
@@ -502,6 +523,6 @@ try {
         } catch {
             try { Write-WatchdogEvent $stateDir $config 'supervisor' 'recovery_failed' (Protect-WatchdogText $_.Exception.Message) 'retry later' 'roles preserved' } catch { }
         }
-        Wait-SupervisorGeneration $generationPath $generation
+        if (-not (Wait-SupervisorGeneration $generationPath $generation)) { $currentExpired.Clear() }
     }
 } finally { if ($ownsGuard) { $guard.ReleaseMutex() }; $guard.Dispose() }
