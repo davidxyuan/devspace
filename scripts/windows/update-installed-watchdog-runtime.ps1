@@ -757,7 +757,7 @@ try {
     # Run may partially start a role before throwing; rollback must quiesce it again.
     $rolesStopped = $false
     & (Join-Path $InstallDir 'devspace-watchdog-bootstrap.ps1') -Mode Run -ConfigPath $configPath
-    Start-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction Stop
+    Start-InstallSupervisorTask $supervisorSpec
     if (-not (Wait-WatchdogRolesReady $InstallDir $configPath ([int](Get-WatchdogControlSettings $config).dashboardPort) $StartupTimeoutSeconds)) { throw 'Updated Host/Tray/Supervisor did not become ready in time.' }
     # Check the services while the previous Router is still available for rollback.
     Wait-UpdateServiceHealth
@@ -818,7 +818,7 @@ try {
             if (-not $recovered.success -or $restoredOwner -le 0) { throw "Original Router could not start: $($recovered.error)" }
         }
         & (Join-Path $InstallDir 'devspace-watchdog-bootstrap.ps1') -Mode Run -ConfigPath $configPath
-        Start-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction Stop
+        Start-InstallSupervisorTask $supervisorSpec -Restored
         if (-not (Wait-WatchdogRolesReady $InstallDir $configPath ([int](Get-WatchdogControlSettings $config).dashboardPort) $StartupTimeoutSeconds)) {
             throw 'Restored Host, Tray, Supervisor or dashboard did not become ready.'
         }

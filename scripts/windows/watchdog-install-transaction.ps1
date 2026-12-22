@@ -203,6 +203,17 @@ function Assert-InstallSupervisorTask($Task, $Spec, [switch]$AllowLegacyAction) 
     }
 }
 
+function Start-InstallSupervisorTask($Spec, [switch]$Restored) {
+    $task = Get-ScheduledTask -TaskName $Spec.name -TaskPath '\' -ErrorAction Stop
+    Assert-InstallSupervisorTask $task $Spec -AllowLegacyAction:$Restored
+    if ($task.Actions[0].Execute -eq $Spec.bridgeExecutable) {
+        throw 'Restored supervisor uses the legacy script launcher. No start was requested.'
+    }
+    if ([string]$task.State -eq 'Running') { return }
+    if ([string]$task.State -ne 'Ready') { throw 'Supervisor task is not ready to start.' }
+    Start-ScheduledTask -TaskName $Spec.name -TaskPath '\' -ErrorAction Stop
+}
+
 function Get-InstallSupervisorTaskXml([string]$Name, [string[]]$ExpectedXml) {
     $current = Export-ScheduledTask -TaskName $Name -TaskPath '\' -ErrorAction Stop
     if ([string]::IsNullOrWhiteSpace($current)) { throw "Supervisor task definition is empty: $Name" }

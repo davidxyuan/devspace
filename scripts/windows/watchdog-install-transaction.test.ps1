@@ -3,6 +3,29 @@ param()
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'watchdog-install-transaction.ps1')
 function Assert-InstallTest([bool]$Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
+foreach ($script in 'install-devspace-watchdog-tray.ps1','restore-old-watchdog.ps1','uninstall-devspace-watchdog-tray.ps1') {
+    $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot $script))
+    Assert-InstallTest ($source -notmatch '\.CreateShortcut\s*\(|Start-Process[^\r\n]*wscript\.exe') "$script still creates or invokes a legacy launcher."
+}
+& {
+    $spec = Get-InstallSupervisorTaskSpec $PSScriptRoot
+    $task = @{TaskName=$spec.name; TaskPath='\'; State='Ready'; Triggers=@()
+        Actions=@(@{Execute=$spec.bridgeExecutable; Arguments=$spec.bridgeArguments})
+        Principal=@{UserId=$spec.user; LogonType='Interactive'; RunLevel='Limited'}
+        Settings=@{Enabled=$true; AllowDemandStart=$true; MultipleInstances='IgnoreNew'; ExecutionTimeLimit='PT0S'}}
+    $starts = [Collections.Generic.List[string]]::new()
+    function Get-ScheduledTask { param($TaskName,$TaskPath,$ErrorAction) $task }
+    function Start-ScheduledTask { param($TaskName,$TaskPath,$ErrorAction) $starts.Add($TaskName) }
+    try { Start-InstallSupervisorTask $spec -Restored; throw 'Scheduled the legacy script on rollback.' }
+    catch { if ($_.Exception.Message -notlike '*legacy script launcher*') { throw } }
+    $task.Actions = @(@{Execute=$spec.executable; Arguments=$spec.arguments})
+    $task.State = 'Running'
+    Start-InstallSupervisorTask $spec
+    Assert-InstallTest ($starts.Count -eq 0) 'Started a legacy or already-running task.'
+    $task.State = 'Ready'
+    Start-InstallSupervisorTask $spec -Restored
+    Assert-InstallTest ($starts.Count -eq 1 -and $starts[0] -ceq $spec.name) 'Did not start the verified restored task once.'
+}
 $inherited = 'D:(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;OW)'
 $replaced = $inherited.Replace('D:', 'D:AI')
 Assert-InstallTest (Test-InstallFileAccessMatch $inherited $replaced) 'An atomic write can set the auto-inherited marker.'
@@ -472,7 +495,6 @@ if ($Once -and (Test-Path -LiteralPath $disableMarker)) { exit 0 }
         $manifest += @{installDir=$instance; runName='DevSpaceWatchdogTray-0123456789ab'; runValue='installed'
             previousRunValue='prior'; supervisorTask=$spec.name; installedFiles=@(); overwrittenFiles=@(); legacyTasks=@()}
         [IO.File]::WriteAllText("$backup\manifest.json", ($manifest | ConvertTo-Json -Depth 5))
-        [IO.File]::WriteAllText("$instance\devspace-watchdog-bootstrap.ps1", 'param($Mode,$ConfigPath) $fixture.calls += $Mode')
         $fixture = @{login='installed'; calls=@(); fail=$true; removed=$false}
         function Get-Item {
             $key = [pscustomobject]@{}
@@ -495,6 +517,13 @@ if ($Once -and (Test-Path -LiteralPath $disableMarker)) { exit 0 }
         }
         $restore = Join-Path $PSScriptRoot 'restore-old-watchdog.ps1'
         $options = @{InstallDir=$instance; BackupPath=$backup; DoNotStartLegacyWatchdog=$true; Confirm=$false}
+        $legacy = Join-Path $instance 'run-devspace-watchdog-tray-hidden.vbs'
+        [IO.File]::WriteAllBytes($legacy, [byte[]]@())
+        try { & $restore @options; throw 'Restore accepted a launcher without its bootstrap.' }
+        catch { if ($_.Exception.Message -notlike '*bootstrap is missing*') { throw } }
+        Assert-InstallTest ($fixture.login -ceq 'installed' -and -not $fixture.removed) 'Missing bootstrap changed startup.'
+        [IO.File]::Delete($legacy)
+        [IO.File]::WriteAllText("$instance\devspace-watchdog-bootstrap.ps1", 'param($Mode,$ConfigPath) $fixture.calls += $Mode')
         $lock = [IO.File]::Open("$instance\config.json",'Open','Read','Read')
         try {
             try { & $restore @options; throw 'Expected lock rejection before stop.' }

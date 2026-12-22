@@ -246,6 +246,7 @@ $legacyTask = if ($legacyName) { Get-ScheduledTask -TaskName $legacyName -ErrorA
 $legacyWasEnabled = if ($legacySnapshots.Count) { [bool]$legacySnapshots[0].enabled } else { $false }
 $runName = "DevSpaceWatchdogTray-" + (Get-InstallerStableHash $InstallDir)
 $runPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+# Compare historical registry values only. Never register or invoke this command.
 $startupExecutable = Join-Path $env:SystemRoot 'System32\wscript.exe'
 $startupArguments = '//B //NoLogo "' + (Join-Path $InstallDir 'run-devspace-watchdog-tray-hidden.vbs') + '"'
 $runValue = '"' + $startupExecutable + '" ' + $startupArguments
@@ -260,7 +261,6 @@ $configBackups = @()
 $taskDisabled = $false
 $taskQuiesced = $false
 $changedTasks = @()
-$createdShortcuts = @()
 $quiesceMarker = Join-Path ([string]$config.stateDir) 'legacy-watchdog-poller.disabled'
 $markerExisted = [IO.File]::Exists($quiesceMarker)
 $trayInstallLease = $null
@@ -404,6 +404,7 @@ try {
         legacyTaskWasEnabled=$legacyWasEnabled; legacyTaskXml=$taskXmlName; legacyTaskXmlSha256=$taskXmlSha256; createdTargets=$createdTargets
         overwrittenFiles=$overwritten; installedFiles=$installed; backendFileHashes=$backendHashes; configBackups=$configBackups; retiredFiles=$retiredFiles; dashboardPort=$settings.dashboardPort
         originalTransactionPath=$OriginalTransactionPath; legacyTasks=$legacyTaskBackups; supervisorTask=$supervisorSpec.name
+        createdShortcuts=@()
         legacyProcesses=$(if ($originalTransaction) { @($originalTransaction.legacyProcesses) } else { @($legacyProcessTransaction.stoppedLegacyProcesses) })
     }
     Write-InstallerJson (Join-Path $backupPath "manifest.json") $manifest
@@ -451,21 +452,6 @@ try {
         Set-InstallerFile $retiredPath $original[0].sha256 '' '' $backupPath
         $fileChanges += @{target=$retiredPath; before=$original[0].sha256; after=''; backup=$backupFile}
     }
-    $shortcutShell = New-Object -ComObject WScript.Shell
-    foreach ($folder in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) {
-        if (-not $folder) { continue }
-        $shortcutPath = Join-Path $folder 'DevSpace Tray.lnk'
-        if ([IO.File]::Exists($shortcutPath)) { continue }
-        $shortcut = $shortcutShell.CreateShortcut($shortcutPath)
-        $shortcut.TargetPath = $startupExecutable
-        $shortcut.Arguments = $startupArguments
-        $shortcut.WindowStyle = 7
-        $shortcut.WorkingDirectory = $InstallDir
-        $shortcut.Save()
-        $createdShortcuts += [pscustomobject]@{path=$shortcutPath;sha256=(Get-WatchdogFileSha256 $shortcutPath)}
-    }
-    $manifest | Add-Member -NotePropertyName createdShortcuts -NotePropertyValue $createdShortcuts
-    Write-InstallerJson (Join-Path $backupPath 'manifest.json') $manifest
     if (-not $supervisorTask) {
         $action = New-ScheduledTaskAction -Execute $supervisorSpec.executable -Argument $supervisorSpec.arguments
         $principal = New-ScheduledTaskPrincipal -UserId $supervisorSpec.user -LogonType Interactive -RunLevel Limited
@@ -486,7 +472,7 @@ try {
     Set-InstallerFile $recordPath $recordBaseline $recordSource $after $backupPath
     if ($recordBaseline -ne $after) { $fileChanges += @{target=$recordPath; before=$recordBaseline; after=$after; backup=$savedRecord} }
     $supervisorStartedAt = [DateTimeOffset]::UtcNow
-    Start-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction Stop
+    Start-InstallSupervisorTask $supervisorSpec
     $supervisorDeadline = [DateTimeOffset]::UtcNow.AddSeconds(30)
     do {
         $supervisorHeartbeat = Read-InstallerHeartbeat (Join-Path ([string]$config.stateDir) 'watchdog-supervisor-heartbeat.json')
@@ -510,15 +496,9 @@ try {
 } catch {
     if (-not $installationStarted) { throw }
     $failure = $_
-    foreach ($item in $createdShortcuts) {
-        if ([IO.File]::Exists($item.path) -and (Get-WatchdogFileSha256 $item.path) -eq $item.sha256) { [IO.File]::Delete($item.path) }
-    }
     try {
-        if (-not (Invoke-InstalledWatchdogStop)) {
-            $launcher = Join-Path $InstallDir "run-devspace-watchdog-tray-hidden.vbs"
-            if ([System.IO.File]::Exists($launcher)) { Start-Process -FilePath "C:\Windows\System32\wscript.exe" -ArgumentList @("//B", "//NoLogo", "`"$launcher`"", "-Stop") -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null }
-        }
-    } catch { }
+        if (-not (Invoke-InstalledWatchdogStop)) { Write-Warning 'Watchdog bootstrap missing. Checking for remaining processes.' }
+    } catch { Write-Warning "Watchdog stop request failed. $($_.Exception.Message)" }
     $stopDeadline = [DateTimeOffset]::Now.AddSeconds(10)
     do {
         Start-Sleep -Milliseconds 250
@@ -560,14 +540,13 @@ try {
             }
             Restart-InstallLegacyProcesses $legacyProcessTransaction
         }
-        if ($supervisorTask -and $existingTrayWasRunning) { Start-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction Stop }
         if ($existingTrayWasRunning) {
             try {
-                if (-not (Invoke-InstalledWatchdogRun)) {
-                    $restoredLauncher = Join-Path $InstallDir "run-devspace-watchdog-tray-hidden.vbs"
-                    if ([System.IO.File]::Exists($restoredLauncher)) { Start-Process -FilePath "C:\Windows\System32\wscript.exe" -ArgumentList @("//B", "//NoLogo", "`"$restoredLauncher`"") -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null }
-                }
-            } catch { }
+                if ($supervisorTask) { Start-InstallSupervisorTask $supervisorSpec -Restored }
+                if (-not (Invoke-InstalledWatchdogRun)) { throw 'Restored Watchdog bootstrap is missing.' }
+            } catch {
+                throw "Tray install failed. $($failure.Exception.Message) Files rolled back but Tray recovery is unconfirmed. $($_.Exception.Message) Backup: $backupPath"
+            }
         }
         throw "DevSpace Watchdog Tray install failed and installation changes were rolled back. Legacy services were not stopped. Recovery backup: $backupPath. $($failure.Exception.Message)"
     }

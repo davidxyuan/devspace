@@ -90,12 +90,10 @@ if ($applyRestore -or $WhatIfPreference) {
     $safetyPath = New-InstallConfigRestoreBackup $configPlan $InstallDir
     Write-Host "Current configuration saved and verified at $safetyPath"
     $bootstrap = Join-Path $InstallDir "devspace-watchdog-bootstrap.ps1"
-    $launcher = Join-Path $InstallDir "run-devspace-watchdog-tray-hidden.vbs"
-    if ([System.IO.File]::Exists($bootstrap)) {
+    if ([IO.File]::Exists($bootstrap)) {
         & $bootstrap -Mode Stop -ConfigPath (Join-Path $InstallDir "devspace-watchdog.config.json")
-    } elseif ([System.IO.File]::Exists($launcher)) {
-        $stopLauncher = Start-Process -FilePath "C:\Windows\System32\wscript.exe" -ArgumentList @("//B", "//NoLogo", "`"$launcher`"", "-Stop") -WindowStyle Hidden -Wait -PassThru
-        if ($stopLauncher.ExitCode -ne 0) { throw "Watchdog stop launcher failed (exit $($stopLauncher.ExitCode))." }
+    } elseif ([IO.File]::Exists((Join-Path $InstallDir "run-devspace-watchdog-tray-hidden.vbs"))) {
+        throw "Watchdog bootstrap is missing. Cannot request a safe stop through the legacy launcher."
     }
     $deadline = [DateTimeOffset]::Now.AddSeconds(10)
     do { $trayStillRunning = Test-RestoreTrayProcessRunning $InstallDir; if ($trayStillRunning) { Start-Sleep -Milliseconds 250 } } while ($trayStillRunning -and [DateTimeOffset]::Now -lt $deadline)

@@ -86,13 +86,10 @@ if ($applyUninstall -or $WhatIfPreference) {
     }
     if (-not $applyUninstall) { return }
     $bootstrap = Join-Path $InstallDir "devspace-watchdog-bootstrap.ps1"
-    if ([System.IO.File]::Exists($bootstrap)) {
+    if ([IO.File]::Exists($bootstrap)) {
         & $bootstrap -Mode Stop -ConfigPath (Join-Path $InstallDir "devspace-watchdog.config.json")
-    } else {
-        $launcher = Join-Path $InstallDir "run-devspace-watchdog-tray-hidden.vbs"
-        if ([System.IO.File]::Exists($launcher)) {
-            Start-Process -FilePath "C:\Windows\System32\wscript.exe" -ArgumentList @("//B", "//NoLogo", "`"$launcher`"", "-Stop") -WindowStyle Hidden | Out-Null
-        }
+    } elseif ([IO.File]::Exists((Join-Path $InstallDir "run-devspace-watchdog-tray-hidden.vbs"))) {
+        throw "Watchdog bootstrap is missing. Cannot request a safe stop through the legacy launcher."
     }
     $deadline = [DateTimeOffset]::Now.AddSeconds(10)
     do { $trayStillRunning = Test-TrayProcessRunning $InstallDir; if ($trayStillRunning) { Start-Sleep -Milliseconds 250 } } while ($trayStillRunning -and [DateTimeOffset]::Now -lt $deadline)

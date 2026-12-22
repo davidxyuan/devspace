@@ -11,9 +11,10 @@ or change an endpoint. Deployment requires an explicit installer command.
 
 The supervisor's existing recovery schedule covers startup in a signed-in
 user session. The installer leaves Windows login entries and their enabled
-states alone. It creates Desktop and Start Menu shortcuts if the names are
-free. Older installations may still have a separate login entry. Check its
-state and the supervisor's task history before diagnosing duplicate starts.
+states alone. It creates no Desktop or Start Menu shortcuts. Older installations
+may have a separate login entry or a shortcut to the legacy script. Leave
+unrecorded shortcuts untouched and check the login state and supervisor's task
+history before diagnosing duplicate starts.
 The supervisor checks every 15 seconds, respects explicit stops and management
 operations, and exits when an upgrade replaces its generation.
 For an expired heartbeat the supervisor waits one more cycle before requesting
@@ -56,7 +57,10 @@ Implementation files:
 - `devspace-watchdog-tray.ps1`: single-instance Tray, timers, loopback HTTP
   handling, menus, and dashboard API.
 - `devspace-control-center.html`: local Control Center UI.
-- `run-devspace-watchdog-tray-hidden.vbs`: hidden STA launcher.
+- `run-devspace-watchdog-tray-hidden.vbs` remains in the payload for compatibility
+  with historical login records. Installation, recovery and removal no longer
+  invoke it. If only the legacy launcher remains and the bootstrap is missing,
+  recovery and removal stop before changing settings or tasks.
 - `install-devspace-watchdog-tray.ps1`: opt-in migration installer.
 - `uninstall-devspace-watchdog-tray.ps1`: removes the Tray without stopping
   managed services.

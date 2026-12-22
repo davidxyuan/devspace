@@ -651,6 +651,14 @@ switch ($Mode) {
         }
         @{changed=$false}
     }
+    $supervisorSpec = Get-InstallSupervisorTaskSpec $InstallDir
+    function Get-ScheduledTask {
+        param($TaskName,$TaskPath,$ErrorAction)
+        @{TaskName=$supervisorSpec.name; TaskPath='\'; State='Ready'; Triggers=@()
+            Actions=@(@{Execute=$supervisorSpec.executable; Arguments=$supervisorSpec.arguments})
+            Principal=@{UserId=$supervisorSpec.user; LogonType='Interactive'; RunLevel='Limited'}
+            Settings=@{Enabled=$true; AllowDemandStart=$true; MultipleInstances='IgnoreNew'; ExecutionTimeLimit='PT0S'}}
+    }
     function Start-ScheduledTask { param($TaskName,$TaskPath,$ErrorAction) $global:RuntimeRollbackFixture.events.Add('start-supervisor') }
     function Export-ScheduledTask { param($TaskName,$TaskPath) $global:RuntimeRollbackFixture.taskXml }
     function Register-ScheduledTask {
@@ -745,7 +753,7 @@ switch ($Mode) {
         }
         $StartupTimeoutSeconds=17
         $payloadFiles=@('payload.ps1')
-        $installedMap=@{'payload.ps1'=@{sha256='old'}}; $supervisorSpec=@{name='fixture-supervisor'}
+        $installedMap=@{'payload.ps1'=@{sha256='old'}}
         $backupDir=Join-Path $fixtureRoot "backup-$scenario"
         [void][IO.Directory]::CreateDirectory($backupDir)
         [IO.File]::WriteAllText((Join-Path $InstallDir 'payload.ps1'),'old payload')
