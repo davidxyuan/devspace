@@ -99,6 +99,9 @@ try {
   });
 
   test("missing Node and winget reports the prerequisite boundary without installing", () => {
+    const installs = fs.readFileSync(bootstrap, "utf8").match(/& \$winget\.Source install .*/g);
+    assert.equal(installs?.length, 1);
+    assert.match(installs[0], /--scope user --disable-interactivity/);
     const f = fixture("missing-tools"), runner = path.join(f.dir, "missing-tools.ps1");
     // Windows restores ProgramFiles during startup, so isolate this branch using its actual AST
     // instead of hiding the machine's real Node or ever calling a package manager.

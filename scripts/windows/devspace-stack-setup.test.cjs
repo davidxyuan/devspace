@@ -99,6 +99,9 @@ async function main() {
     assert.equal(status.ok, true);
     assert.ok(["Fresh", "Existing", "Partial"].includes(status.state));
     assert.equal(typeof status.packageVersion, "string");
+    assert.equal(status.defaults.installTray, true);
+    assert.equal(status.defaults.userMode, true);
+    assert.equal(status.defaults.noLegacyPoller, true);
     assert.equal(status.defaults.ngrokAuthTokenConfigured, false, "fresh/no-credential setup must report ngrok token as not stored");
 
     const htmlResponse = await request(baseUrl);
@@ -134,6 +137,12 @@ async function main() {
     }));
     assert.equal(blankCredentialApply.status, 400);
     assert.match(blankCredentialApply.body, /ngrok Auth Token is required/);
+    const inconsistentMode = await request(baseUrl + "api/apply", mutationOptions, JSON.stringify({
+      ...status.defaults, configurationFingerprint: status.configurationFingerprint,
+      publicDomain: "https://fixture.example.test", endpointMode: "AgentEndpoint", userMode: false,
+    }));
+    assert.equal(inconsistentMode.status, 400);
+    assert.match(inconsistentMode.body, /Tray-only mode requires User Mode/);
     const getStatus = async () => JSON.parse((await request(baseUrl + "api/status")).body);
     // Use an exited Windows process as well as this live test runner. No Tray is started.
     const heartbeat = path.join(isolated, "watchdog-tray-heartbeat.json");

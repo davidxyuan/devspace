@@ -218,6 +218,7 @@ function validateSetup(input) {
   const allowedRoots = String(input.allowedRoots || "").trim();
   if (input.installDevspace && !allowedRoots && !input.fullAccess) throw new Error("DevSpace needs at least one allowed root, or Full Access must be explicitly selected.");
   if (input.noLegacyPoller && !input.installTray) throw new Error("Tray-only mode requires Install Tray.");
+  if (input.noLegacyPoller && input.userMode === false) throw new Error("Tray-only mode requires User Mode.");
   const storedNgrokCredential = fs.existsSync(path.join(installDir, "ngrok-auth.dpapi.json"));
   if (!storedNgrokCredential && !String(input.ngrokAuthToken || "").trim()) {
     throw new Error("ngrok Auth Token is required until this PC has a stored credential. If a previous install attempt failed before credentials were saved, enter the token again before retrying.");
@@ -238,7 +239,7 @@ function validateSetup(input) {
     installTools: Boolean(input.installTools),
     npmInsecureTls: Boolean(input.npmInsecureTls),
     userMode: input.userMode !== false,
-    noLegacyPoller: Boolean(input.noLegacyPoller),
+    noLegacyPoller: input.noLegacyPoller == null ? Boolean(input.installTray && input.userMode !== false) : Boolean(input.noLegacyPoller),
     fullAccess: Boolean(input.fullAccess),
     ngrokAuthToken: String(input.ngrokAuthToken || ""),
     devspaceOwnerToken: String(input.devspaceOwnerToken || ""),

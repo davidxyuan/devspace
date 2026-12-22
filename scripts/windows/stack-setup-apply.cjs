@@ -44,9 +44,10 @@ function installerParameters(setup, { installDir, packageRoot }) {
   }
   if (setup.installTools) result.InstallTools = true;
   if (setup.endpointMode === "CloudEndpoint" && change("internalAgentEndpoint")) result.NgrokAgentBaseUrl = setup.internalAgentEndpoint;
-  if (setup.userMode) { result.UserMode = true; result.NoElevate = true; }
+  if (setup.userMode !== false) { result.UserMode = true; result.NoElevate = true; }
+  else if (setup.installTray) result.UserMode = false;
   if (setup.installTray) result.InstallWatchdogTray = true;
-  if (setup.noLegacyPoller) result.NoLegacyPoller = true;
+  if (setup.installTray || setup.noLegacyPoller) result.NoLegacyPoller = setup.noLegacyPoller ?? Boolean(result.UserMode);
   return result;
 }
 
@@ -82,7 +83,7 @@ async function activateCandidate(candidate, plan, context, run, detectedSetup) {
   if (candidate.kind === "tool") {
     const allowed = { node: "OpenJS.NodeJS.LTS", npm: "OpenJS.NodeJS.LTS", git: "Git.Git", python: "Python.Python.3.12" };
     if (!allowed[candidate.componentId] || candidate.packageId !== allowed[candidate.componentId]) throw new Error("Unsupported prerequisite action.");
-    await run("winget.exe", ["install", "--id", candidate.packageId, "--exact", "--source", "winget", "--accept-package-agreements", "--accept-source-agreements", "--silent"]);
+    await run("winget.exe", ["install", "--id", candidate.packageId, "--exact", "--source", "winget", "--scope", "user", "--disable-interactivity", "--accept-package-agreements", "--accept-source-agreements", "--silent"]);
     return { message: "Prerequisite installed. Reopen Setup to refresh executable search paths." };
   }
   if (candidate.kind === "bundled") {

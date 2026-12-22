@@ -35,9 +35,9 @@ param(
     [switch]$SkipNgrok,
     [switch]$SkipStart,
     [switch]$InstallWatchdogTray,
-    [switch]$NoLegacyPoller,
-    [switch]$UserMode,
+    [switch]$UserMode = $InstallWatchdogTray,
     [switch]$NoElevate,
+    [switch]$NoLegacyPoller = ($InstallWatchdogTray -and ($UserMode -or $NoElevate)),
     [ValidateSet("minimal", "full", "codex")][string]$DevSpaceToolMode = "minimal",
     [ValidateSet("off", "changes", "full")][string]$DevSpaceWidgets = "off",
     [ValidateSet("On", "Off")][string]$DevSpaceSkills = "Off",
@@ -182,9 +182,14 @@ function Install-WingetPackage([string]$packageId, [string]$displayName) {
     }
 
     Write-Host "Installing $displayName with winget..."
-    & $winget install --id $packageId --exact --source winget --accept-package-agreements --accept-source-agreements 2>&1 | Out-Host
+    $scope = @()
+    if ($UserMode -or $NoElevate) { $scope = @('--scope', 'user', '--disable-interactivity') }
+    & $winget install --id $packageId --exact --source winget @scope --accept-package-agreements --accept-source-agreements 2>&1 | Out-Host
     $wingetExitCode = $LASTEXITCODE
     if ($wingetExitCode -ne 0) {
+        if ($UserMode -or $NoElevate) {
+            Fail "WinGet could not install $displayName for this user (exit $wingetExitCode)." "Use an approved per-user installation of $displayName, then reopen Setup."
+        }
         Fail "winget failed to install $displayName ($packageId)." "Open PowerShell as Administrator and rerun with -InstallTools, or install $displayName manually and rerun this installer."
     }
     Refresh-Path
@@ -656,10 +661,6 @@ $($rule -replace "(?m)^", "  ")
 "@
 }
 
-Restart-ElevatedIfNeeded
-
-$repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))
-$InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
 if ($InstallWatchdogTray -and $SkipStart) {
     Fail "-InstallWatchdogTray cannot be combined with -SkipStart." "Run the opt-in Tray migration only when it may start the Tray and prove readiness."
 }
@@ -669,6 +670,10 @@ if ($NoLegacyPoller -and -not $InstallWatchdogTray) {
 if ($NoLegacyPoller -and -not ($UserMode -or $NoElevate)) {
     Fail "-NoLegacyPoller is intended for UserMode/NoElevate installs." "Use -UserMode -InstallWatchdogTray -NoLegacyPoller on standard-user company PCs."
 }
+Restart-ElevatedIfNeeded
+
+$repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))
+$InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
 $HermesDir = [System.IO.Path]::GetFullPath($HermesDir)
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 . (Join-Path $PSScriptRoot 'stack-operation.ps1')

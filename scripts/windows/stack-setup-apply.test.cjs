@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { installerParameters, applySetup } = require("./stack-setup-apply.cjs");
+const { installerParameters, applySetup, activateCandidate } = require("./stack-setup-apply.cjs");
 
 (async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "devspace-stack-apply-"));
@@ -51,6 +51,27 @@ const { installerParameters, applySetup } = require("./stack-setup-apply.cjs");
   };
 
   try {
+    const tray = { ...setup, installTray: true, userMode: undefined, noLegacyPoller: undefined };
+    const params = installerParameters(tray, { installDir, packageRoot });
+    assert.equal(params.UserMode, true);
+    assert.equal(params.NoElevate, true);
+    assert.equal(params.NoLegacyPoller, true);
+    const optOut = installerParameters({ ...tray, userMode: false }, { installDir, packageRoot });
+    assert.equal(optOut.UserMode, false);
+    assert.equal(optOut.NoLegacyPoller, false);
+    assert.equal(optOut.NoElevate, undefined);
+    assert.equal(installerParameters({ ...tray, noLegacyPoller: false }, { installDir, packageRoot }).NoLegacyPoller, false);
+
+    const attempts = [];
+    await assert.rejects(activateCandidate({ kind: "tool", componentId: "node", packageId: "OpenJS.NodeJS.LTS" },
+      { action: "install" }, {}, async (file, args) => {
+        attempts.push({ file, args });
+        throw new Error("no per-user package");
+      }), /no per-user package/);
+    assert.equal(attempts.length, 1);
+    assert.equal(attempts[0].file, "winget.exe");
+    assert.match(attempts[0].args.join(" "), /--scope user --disable-interactivity/);
+
     const ownerSetup = { ...setup, components: ["DevSpace", "Hermes"], fullAccess: true };
     const ownerParams = installerParameters(ownerSetup, { installDir, packageRoot });
     assert.equal(ownerParams.FullAccess, true);

@@ -6,6 +6,36 @@ $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw "Installer parser errors: $($errors -join '; ')" }
 
+# Bind the shipping installer parameters without starting any installation.
+& {
+    $probe = [scriptblock]::Create($ast.ParamBlock.Extent.Text + [Environment]::NewLine +
+        '[pscustomobject]@{ User = [bool]$UserMode; TrayOnly = [bool]$NoLegacyPoller }')
+    $tray = & $probe -InstallWatchdogTray
+    if (-not $tray.User -or -not $tray.TrayOnly) { throw 'Tray must default to current-user, Tray-only setup.' }
+    $legacy = & $probe
+    if ($legacy.User -or $legacy.TrayOnly) { throw 'Non-Tray defaults changed.' }
+    $explicit = & $probe -InstallWatchdogTray -UserMode:$false
+    if ($explicit.User -or $explicit.TrayOnly) { throw 'Explicit system mode was ignored.' }
+    if ((& $probe -InstallWatchdogTray -NoLegacyPoller:$false).TrayOnly) { throw 'Explicit poller choice was ignored.' }
+
+    $packageFunction = $ast.Find({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Install-WingetPackage'
+    }, $true)
+    . ([scriptblock]::Create($packageFunction.Extent.Text))
+    function Find-CommandPath { 'Capture-WingetArguments' }
+    function Capture-WingetArguments { $calls.Add($args -join ' ') }
+    function Fail($message, $fix) { throw "$message $fix" }
+    $calls = [Collections.Generic.List[string]]::new()
+    $UserMode = $tray.User
+    $LASTEXITCODE = 1
+    try { Install-WingetPackage 'Example.Test' 'fixture'; throw 'Missing package accepted.' }
+    catch { if ($_.Exception.Message -notmatch 'for this user') { throw } }
+    if ($calls.Count -ne 1 -or $calls[0] -notmatch '--scope user --disable-interactivity') {
+        throw 'Expected one current-user package attempt and no machine-wide retry.'
+    }
+}
+
 $testFunction = $ast.Find({
     param($node)
     $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-PythonForHermesGpt'

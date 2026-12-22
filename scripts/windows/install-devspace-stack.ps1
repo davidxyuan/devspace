@@ -47,10 +47,11 @@ if ($InspectOnly) {
     exit 0
 }
 if (-not $node) {
-    if (-not $winget) { throw 'Node.js >=22.19 and <27 is required. Windows App Installer (winget) is missing; install Node.js LTS from https://nodejs.org/ then double-click this installer again.' }
-    Write-Host 'Installing missing Node.js LTS...'
-    & $winget.Source install --id OpenJS.NodeJS.LTS --exact --source winget --accept-package-agreements --accept-source-agreements --silent
-    if ($LASTEXITCODE -ne 0) { throw 'Node.js installation did not finish. Complete the Windows installer prompt and run this installer again.' }
+    $nodeHelp = 'Use an approved Node.js LTS (>=22.19 and <27) on your user PATH or in %LOCALAPPDATA%\Programs\nodejs, then reopen Setup.'
+    if (-not $winget) { throw "Windows App Installer (winget) is missing. $nodeHelp" }
+    Write-Host 'Installing missing Node.js LTS for this user...'
+    & $winget.Source install --id OpenJS.NodeJS.LTS --exact --source winget --scope user --disable-interactivity --accept-package-agreements --accept-source-agreements --silent
+    if ($LASTEXITCODE -ne 0) { throw "WinGet could not install Node.js LTS for this user (exit $LASTEXITCODE). $nodeHelp" }
     $env:PATH = [Environment]::GetEnvironmentVariable('PATH','Machine')+';'+[Environment]::GetEnvironmentVariable('PATH','User')
     $node = Find-StackNode $InstallDir
     if (-not $node) { throw 'A compatible Node.js runtime was not found after installation. Reopen this installer after Node.js setup completes.' }

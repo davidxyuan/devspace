@@ -6,6 +6,21 @@
 > installers keep the Scheduled Task unless `-InstallWatchdogTray` is supplied,
 > and the Tray installer disables the old task only after readiness is proven.
 
+Stack Setup and `install-devspace-watchdog.ps1 -InstallWatchdogTray` default to
+the current Windows account and skip creating a legacy poller. Keep the default
+`%USERPROFILE%\.devspace` directory. Setup stages packages under
+`%LOCALAPPDATA%\DevSpaceStack` and uses an interactive, limited task for the
+Tray supervisor. Each Windows account needs its own setup.
+
+Setup reuses a compatible Node.js installation. For missing tools it requests
+[WinGet user scope](https://learn.microsoft.com/en-us/windows/package-manager/winget/install)
+and stops if that fails. It does not retry with a machine-wide install. If no
+user package is available, use a compatible Node.js LTS (>=22.19, <27) on your
+user PATH or in `%LOCALAPPDATA%\Programs\nodejs` before reopening Setup.
+Existing update signature, device approval and rollback checks still apply.
+An account that cannot register its own task or manage a previous system-wide
+installation may be unable to finish setup.
+
 Stack Setup shows **Checking Tray heartbeat** until two recent timestamps
 advance for the same reported PID, start time and Windows session. A live PID
 alone is insufficient. The local dashboard address must match the configured
