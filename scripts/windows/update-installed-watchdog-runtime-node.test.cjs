@@ -76,6 +76,19 @@ try {
     return { status, stdout };
   };
   assert.equal(autostartRestriction(installDir, login, read(output)), null);
+  for (const schemaVersion of [3, "1", "2"]) {
+    assert.match(autostartRestriction(installDir, {...login, schemaVersion}, read(output)), /autostart record/);
+  }
+  const noLogin = {schemaVersion: 2, runName, runValue: null, previousRunValue: null, supervisorTask: supervisorTaskName(installDir)};
+  const nativeCheck = {};
+  const noQuery = () => assert.fail("reg.exe cannot distinguish access denial from an absent startup entry");
+  assert.equal(autostartRestriction(installDir, noLogin, noQuery, sourceDir, nativeCheck), null);
+  assert.equal(nativeCheck.requireNativeLoginCheck, true);
+  for (const field of ["runValue", "previousRunValue", "supervisorTask", "runName", "schemaVersion"]) {
+    for (const value of [undefined, "unexpected"]) {
+      assert.match(autostartRestriction(installDir, {...noLogin, [field]:value}, noQuery), /autostart record/);
+    }
+  }
   for (const response of [output.replace("REG_SZ", "REG_EXPAND_SZ"), output.replace("-watch", "-watch "),
     output.replace("local", "Local"), output.replace("local", " local"), output + output, output.replace("local", "\uFFFD")]) {
     assert.match(autostartRestriction(installDir, login, read(response)), /autostart/);
@@ -196,7 +209,7 @@ async function delegationChecks() {
   const vm = require("node:vm");
   const installDir = path.resolve(os.tmpdir(), "runtime fixture-'$();-測試");
   const sourceDir = path.resolve(__dirname);
-  for (const scenario of ["catalog-preview", "catalog-rejected", "preview", "guarded-preview", "drift-preview", "drift", "healthy", "invalid-port", "guard", "health", "child-failure", "spawn-failure"]) {
+  for (const scenario of ["absent-preview", "absent-guard", "catalog-preview", "catalog-rejected", "preview", "guarded-preview", "drift-preview", "drift", "healthy", "invalid-port", "guard", "health", "child-failure", "spawn-failure"]) {
     const invocations = [];
     const messages = [];
     const preview = scenario.endsWith("preview");
@@ -205,13 +218,14 @@ async function delegationChecks() {
     if (scenario === "invalid-port") config.controlCenter = {dashboardPort: 0};
     const fixture = {
       plan: () => ({installDir, sourceDir, config, changes: [{name: "mcp-router.cjs"}], preserveHistoricalLogin: scenario === "preview",
+        requireNativeLoginCheck: scenario.startsWith("absent-"),
         autostartRestriction: scenario.startsWith("drift") || scenario === "guarded-preview" ? "Tray autostart mismatch." : null}),
       health: async port => {
         assert.equal(port, scenario === "preview" ? 18777 : 8777);
         if (scenario === "health") throw new Error("fixture unhealthy");
         if (scenario === "guarded-preview") return {services:{router:{enabled:true, connections:{}}}};
       },
-      guarded: () => scenario.startsWith("catalog-") || scenario === "guard" || scenario === "guarded-preview",
+      guarded: () => scenario.startsWith("catalog-") || scenario === "guard" || scenario === "guarded-preview" || scenario === "absent-guard",
     };
     const context = vm.createContext({module: {exports: {}}, __dirname, process, Buffer, console: {log: message => messages.push(message)}, fixture,
       require: name => name === "node:fs" ? { ...fs, existsSync: file => {
@@ -227,6 +241,17 @@ async function delegationChecks() {
     if (!preview) argv.push("--apply");
     let failure, result;
     try { result = await context.module.exports.main(argv); } catch (error) { failure = error; }
+    if (scenario === "absent-preview") {
+      assert.ifError(failure);
+      assert.equal(invocations.length, 1);
+      assert.ok(!invocations[0].args.includes("-Apply"));
+      continue;
+    }
+    if (scenario === "absent-guard") {
+      assert.equal(invocations.length, 0);
+      assert.match(failure?.message || "", /Kaspersky.*disabled.*absence has not been verified/);
+      continue;
+    }
     if (scenario.startsWith("catalog-")) {
       assert.equal(invocations.length, 1);
       const {args} = invocations[0];

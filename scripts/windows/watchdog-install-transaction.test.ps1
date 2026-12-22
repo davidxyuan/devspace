@@ -33,9 +33,36 @@ try {
             catch { if ($_.Exception.Message -notlike $Reason) { throw } }
         }
         Assert-UpdateRefused $receipt '*autostart changed*'
+        $legacy = [pscustomobject]@{runName=$runName}
+        Assert-InstallTrayAutostart $legacy $testKey
+        Assert-UpdateRefused $legacy '*autostart record*'
+        $noLogin = [pscustomobject]@{
+            schemaVersion=2; installDir=$testRoot; supervisorTask=(Get-InstallSupervisorTaskSpec $testRoot).name
+            runName=$runName; runValue=$null; previousRunValue=$null
+        }
+        Assert-InstallTest ($null -eq (Get-InstallUpdateAutostart $noLogin $testRoot $testKey -Expected $null)) 'A clean install should not require a second startup entry.'
+        Assert-InstallTrayAutostart $noLogin $testKey
+        foreach ($field in 'runValue','previousRunValue','supervisorTask') {
+            $invalid = $noLogin.PSObject.Copy()
+            $invalid.$field = 'unexpected'
+            Assert-UpdateRefused $invalid '*autostart record*'
+            $invalid.PSObject.Properties.Remove($field)
+            Assert-UpdateRefused $invalid '*autostart record*'
+        }
         New-ItemProperty -LiteralPath $testKey -Name $runName -PropertyType String -Value 'original' | Out-Null
+        try { Assert-InstallTrayAutostart $legacy $testKey; throw 'Unversioned recovery claimed an existing entry.' }
+        catch { if ($_.Exception.Message -notlike '*autostart changed*') { throw } }
+        Assert-UpdateRefused $noLogin '*autostart changed*'
+        try { Assert-InstallTrayAutostart $noLogin $testKey; throw 'Recovery adopted an unexpected startup entry.' }
+        catch { if ($_.Exception.Message -notlike '*autostart changed*') { throw } }
         $before = Get-InstallUpdateAutostart $receipt $testRoot $testKey
         Assert-InstallTest ($before -ceq 'original') 'Update could not verify the existing entry.'
+        foreach ($version in 3,'1','2') {
+            $unknown = [pscustomobject]($receipt + @{schemaVersion=$version})
+            Assert-UpdateRefused $unknown '*autostart record*'
+            try { Assert-InstallTrayAutostart $unknown $testKey; throw 'Unknown receipt accepted for recovery.' }
+            catch { if ($_.Exception.Message -notlike '*autostart record*') { throw } }
+        }
         $other = $receipt.Clone()
         $other.runName = 'DevSpaceWatchdogTray-000000000000'
         Assert-UpdateRefused $other '*autostart record*'
@@ -418,6 +445,13 @@ if ($Once -and (Test-Path -LiteralPath $disableMarker)) { exit 0 }
             Assert-InstallTest ((Get-WatchdogFileSha256 $item.target) -eq $item.sha256) 'Partial restore left a mixed configuration.'
             Assert-InstallFileAccess $item.target $item.accessSddl
         }
+        $left = "$($plan[0].target).fixture.tmp"
+        [IO.File]::WriteAllText($left, 'later edit')
+        $unfinished = [pscustomobject]@{item=$plan[0]; original=$null; published=$false; siblings=@($left)}
+        try { Undo-InstallConfigSet @($unfinished) $safe 'staging interrupted'; throw 'Unreported restore file.' }
+        catch { if ($_.Exception.Message -notmatch 'rollback needs review' -or -not $_.Exception.Message.Contains($left)) { throw } }
+        Assert-InstallTest ([IO.File]::ReadAllText($left) -ceq 'later edit') 'Rollback removed an intervening edit.'
+        [IO.File]::Delete($left)
         & {
             $safe = New-InstallConfigRestoreBackup $plan $instance
             $validate = ${function:Assert-InstallConfigRestoreReady}

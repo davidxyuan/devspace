@@ -257,7 +257,6 @@ $overwritten = @()
 $installed = @()
 $fileChanges = @()
 $configBackups = @()
-$runChanged = $false
 $taskDisabled = $false
 $taskQuiesced = $false
 $changedTasks = @()
@@ -282,12 +281,14 @@ try {
     if ([IO.File]::Exists($recordPath)) {
         $previousRecord = [IO.File]::ReadAllBytes($recordPath)
         $priorInstall = Read-WatchdogJson $recordPath
-        if ($null -eq $priorInstall -or $priorInstall.installDir -ne $InstallDir -or $priorInstall.runName -ne $runName -or -not $priorInstall.runValue) {
+        if ($null -eq $priorInstall -or $priorInstall.installDir -ne $InstallDir -or $priorInstall.runName -cne $runName) {
             throw 'Existing Tray install record does not identify this autostart entry.'
         }
+        Assert-InstallLoginRecord $priorInstall $supervisorSpec
     }
     $existingRun = Get-InstallTrayAutostart $runPath $runName
-    if ($existingRun -cne $runValue -and $existingRun -cne $priorInstall.runValue) {
+    if (-not [object]::Equals($existingRun,$priorInstall.runValue) -and
+        ($priorInstall.schemaVersion -eq 2 -or -not [object]::Equals($existingRun,$runValue))) {
         throw 'Tray autostart changed outside the installer; refusing to overwrite it.'
     }
     $savedRecord = Join-Path $backupPath 'previous-install-record.json'
@@ -382,7 +383,10 @@ try {
         if ($before -ne $after) { $fileChanges += @{target=$target; before=$before; after=$after; backup=(Join-Path $payloadPath $name)} }
         $installed += [pscustomobject]@{ name=$name; sha256=$after }
     }
-    $runChanged = Set-InstallTrayAutostart $runPath $runName $existingRun $runValue
+    # The supervisor already owns recovery. Never add, re-arm or rewrite a login entry.
+    if (-not [object]::Equals((Get-InstallTrayAutostart $runPath $runName), $existingRun)) {
+        throw 'Tray autostart changed during installation. The current entry was preserved.'
+    }
 
     # Backends belong to the stack, not the Tray uninstaller. Record only known distribution bytes.
     $backendHashes = @{}
@@ -395,8 +399,8 @@ try {
         }
     }
     $manifest = [pscustomobject][ordered]@{
-        schemaVersion=1; timestamp=[DateTimeOffset]::Now.ToString("o"); installDir=$InstallDir; backupPath=$backupPath
-        runName=$runName; runValue=$runValue; previousRunValue=$existingRun; legacyTaskName=$legacyName
+        schemaVersion=$(if ($null -eq $existingRun) { 2 } else { 1 }); timestamp=[DateTimeOffset]::Now.ToString("o"); installDir=$InstallDir; backupPath=$backupPath
+        runName=$runName; runValue=$existingRun; previousRunValue=$existingRun; legacyTaskName=$legacyName
         legacyTaskWasEnabled=$legacyWasEnabled; legacyTaskXml=$taskXmlName; legacyTaskXmlSha256=$taskXmlSha256; createdTargets=$createdTargets
         overwrittenFiles=$overwritten; installedFiles=$installed; backendFileHashes=$backendHashes; configBackups=$configBackups; retiredFiles=$retiredFiles; dashboardPort=$settings.dashboardPort
         originalTransactionPath=$OriginalTransactionPath; legacyTasks=$legacyTaskBackups; supervisorTask=$supervisorSpec.name
@@ -499,7 +503,7 @@ try {
     } while ([DateTimeOffset]::UtcNow -lt $supervisorDeadline)
     if (-not $supervisorReady) { throw 'Independent supervisor did not produce a verified heartbeat.' }
     Write-Host "DevSpace Watchdog Tray installed."
-    Write-Host "Autostart: $runName"
+    Write-Host "Supervisor: $($supervisorSpec.name). Windows login entries were left unchanged."
     Write-Host "Dashboard: http://127.0.0.1:$($settings.dashboardPort)/"
     Write-Host "Recovery backup: $backupPath"
     if ($legacyTask) { Write-Host "Legacy watchdog task: $(if ($taskDisabled) { 'disabled after tray readiness' } elseif ($taskQuiesced) { 'logically quiesced; ACL prevents disable' } else { 'unchanged' }) ($legacyName)" }
@@ -555,9 +559,6 @@ try {
                 else { Disable-ScheduledTask -TaskName $snapshot.name -TaskPath $snapshot.path -ErrorAction Stop | Out-Null }
             }
             Restart-InstallLegacyProcesses $legacyProcessTransaction
-        }
-        if ($runChanged) {
-            [void](Set-InstallTrayAutostart $runPath $runName $runValue $existingRun)
         }
         if ($supervisorTask -and $existingTrayWasRunning) { Start-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction Stop }
         if ($existingTrayWasRunning) {

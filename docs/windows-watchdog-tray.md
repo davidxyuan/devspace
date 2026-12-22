@@ -9,13 +9,13 @@ This repository feature does not install itself. Building or testing the
 repository does not register HKCU Run, start the Tray, disable a Scheduled Task,
 or change an endpoint. Deployment requires an explicit installer command.
 
-The installer registers current-user **login** startup and creates a Desktop and
-Start Menu `DevSpace Tray` shortcut when that name is not already present. It
-uses PowerShell with `-WindowStyle Hidden`; the running supervisor starts child
-roles without console windows. Login startup is not a pre-login Windows service.
-The supervisor checks every 15 seconds, respects explicit stop and management
-operations, and exits when an upgrade replaces its generation. Its own process
-must remain alive; login or the shortcut starts it again if it is terminated.
+The supervisor's existing recovery schedule covers startup in a signed-in
+user session. The installer leaves Windows login entries and their enabled
+states alone. It creates Desktop and Start Menu shortcuts if the names are
+free. Older installations may still have a separate login entry. Check its
+state and the supervisor's task history before diagnosing duplicate starts.
+The supervisor checks every 15 seconds, respects explicit stops and management
+operations, and exits when an upgrade replaces its generation.
 
 If task permissions prevent disabling the legacy poller, the explicit installer
 option `-AllowLegacyQuiesce` accepts only a legacy script with the known disable
@@ -33,16 +33,10 @@ saved. This does not create Cloud Endpoints or manage billing/account quotas.
 ## 1. Architecture
 
 ```text
-Windows logon
-  -> HKCU Run
-  -> wscript.exe //B //NoLogo
-  -> run-devspace-watchdog-tray-hidden.vbs
-  -> Windows PowerShell -STA (one persistent process)
-       -> WinForms NotifyIcon
-       -> internal local/public health timers
-       -> conservative per-service recovery
-       -> TCP listener bound only to 127.0.0.1
-            -> DevSpace Control Center
+Signed-in user session
+  -> Scheduled supervisor (single instance)
+       -> Host (health checks, service recovery, loopback Control Center)
+       -> Tray UI (WinForms notification icon)
 ```
 
 The health timer does not launch PowerShell, `cmd.exe`, or another console host.
@@ -500,10 +494,10 @@ During a normal migration the installer takes these steps in order.
 1. Check the configuration, dashboard port and identities of the existing watchdog tasks. Acquire the update lock and record the current login command. An upgrade accepts the command in the existing receipt or the candidate's exact launcher. A custom entry or a removed recorded entry needs review.
 2. Back up the Tray files being replaced, the watchdog settings, the active DevSpace settings and the legacy task definitions and states. Check tracked Tray files against the previous installation receipt.
 3. Disable the identified legacy tasks and stop the old watchdog processes. When explicitly allowed, a compatible poller can instead use its disable marker. Verify the existing Tray has stopped before replacing files.
-4. Copy the Tray files, set the login command and start the Host and Tray. Check their heartbeats, the Host's dashboard listener and the saved desired service states. Recheck the legacy tasks.
+4. Copy the Tray files, confirm the login setting is unchanged and start the Host and Tray. Check their heartbeats, the Host's dashboard listener and the saved desired service states. Recheck the legacy tasks.
 5. Configure the independent supervisor task and its recovery settings, start it and verify its new heartbeat against its process identity.
 
-If the lock is busy or backup preparation fails, the running watchdog stays in place. After installation has started, recovery verifies that the Tray roles have exited and the dashboard port is free before restoring files and task states. It restores a login entry it changed only while that entry still matches the installed command. If recovery cannot verify exit, it reports the backup path.
+If the lock is busy or backup preparation fails, the running watchdog stays in place. After installation has started, recovery verifies that the Tray roles have exited and the dashboard port is free before restoring files and task states. It leaves the login setting alone. If recovery cannot verify exit, it reports the backup path.
 
 If a Tray file or installation receipt changes during the update, recovery preserves the conflicting file and reports its location and the backup directory. It reverses completed file changes that still match the installer’s records. Inspect both versions before resuming services.
 
@@ -626,7 +620,7 @@ authorized TYO deployment window.
 ### Rollback drill
 
 - [ ] Run `restore-old-watchdog.ps1` only if rollback is authorized.
-- [ ] Confirm Tray process stopped and HKCU Run entry removed/restored.
+- [ ] Confirm the Tray process stopped and the previous login setting, including absence, was preserved or restored.
 - [ ] Confirm previous config hashes restored.
 - [ ] Confirm old task reenabled and running.
 - [ ] Confirm DevSpace, Hermes, Router, ngrok, and public MCP protocol health.

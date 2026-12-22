@@ -89,7 +89,17 @@ function historicalLoginMatches(installDir, record, value, sourceDir) {
 }
 function autostartRestriction(installDir, record, query = spawnSync, sourceDir, observation = {}) {
   const name = supervisorTaskName(installDir).replace("Supervisor", "Tray");
-  if (record.runName !== name || typeof record.runValue !== "string" || !record.runValue.trim() ||
+  if (record.schemaVersion === 2) {
+    if (record.runName !== name || record.supervisorTask !== supervisorTaskName(installDir) ||
+        record.runValue !== null || record.previousRunValue !== null) {
+      return "Invalid Tray autostart record for this installation.";
+    }
+    // reg.exe returns the same failure for missing values and denied reads.
+    observation.requireNativeLoginCheck = true;
+    return null;
+  }
+  if ((record.schemaVersion != null && record.schemaVersion !== 1) ||
+      record.runName !== name || typeof record.runValue !== "string" || !record.runValue.trim() ||
       /[\0\r\n]/.test(record.runValue) || (record.previousRunValue != null && typeof record.previousRunValue !== "string")) {
     return "Invalid Tray autostart record for this installation.";
   }
@@ -162,7 +172,8 @@ function buildPlan({ installDir, sourceDir, expectedMachineSlug = "" }) {
   const observation = {};
   const restriction = autostartRestriction(installDir, record, spawnSync, sourceDir, observation);
   return { installDir, sourceDir, configPath, recordPath, config, record, installedMap, changes,
-    autostartRestriction: restriction, preserveHistoricalLogin: Boolean(observation.preserveHistoricalLogin) };
+    autostartRestriction: restriction, preserveHistoricalLogin: Boolean(observation.preserveHistoricalLogin),
+    requireNativeLoginCheck: Boolean(observation.requireNativeLoginCheck) };
 }
 function httpJson({ port, method = "GET", pathname = "/api/status", body, timeoutMs = 5000 }) {
   return new Promise((resolve, reject) => {
@@ -264,8 +275,9 @@ async function main(argv = process.argv.slice(2)) {
   const health = await stableHealth(port, args.allowHermesBusy);
   // Only the native transaction can verify Windows publisher trust and hold the files open.
   const catalog = fs.existsSync(path.join(__dirname, "devspace-watchdog-runtime.cat"));
-  if (catalog && !plan.autostartRestriction) {
-    applyWithPowerShell({ ...args, requireSignedCatalog: true });
+  const restricted = kasperskyEndpointSecurityActive();
+  if ((catalog || (plan.requireNativeLoginCheck && !restricted)) && !plan.autostartRestriction) {
+    applyWithPowerShell({ ...args, requireSignedCatalog: catalog });
     return { changed: plan.changes.length, routerRestartRequired: !args.apply && plan.changes.some(x => x.name === "mcp-router.cjs") };
   }
   console.log(`Machine: ${plan.config.machineSlug}`);
@@ -274,7 +286,8 @@ async function main(argv = process.argv.slice(2)) {
   for (const change of plan.changes) console.log(` - ${change.name}`);
   if (plan.preserveHistoricalLogin) console.log("Historical Tray login entry and file match. Login startup was not tested. Preserve the entry for runtime updates only. Uninstall and legacy restore still require review.");
   const restrictions = [];
-  if (kasperskyEndpointSecurityActive()) restrictions.push("Kaspersky Endpoint Security detected. Batch updates are disabled without an approved signed runtime catalog. DevSpace requires this for batch changes. No file verdict was queried.");
+  if (restricted) restrictions.push("Kaspersky Endpoint Security detected. Batch updates are disabled without an approved signed runtime catalog. DevSpace requires this for batch changes. No file verdict was queried.");
+  if (plan.requireNativeLoginCheck) restrictions.push("Windows login entry absence has not been verified.");
   const router = health?.services?.router;
   if (!args.apply && plan.changes.some(x => x.name === "mcp-router.cjs") && router?.enabled &&
       !/^[a-f0-9]{32}$/.test(router.connections?.shutdownId)) {

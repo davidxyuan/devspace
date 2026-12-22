@@ -364,6 +364,9 @@ if ([IO.Path]::GetFullPath([string]$record.installDir) -ne $InstallDir) { throw 
 $supervisorSpec = Get-InstallSupervisorTaskSpec $InstallDir
 $supervisorTask = Get-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction Stop
 Assert-InstallSupervisorTask $supervisorTask $supervisorSpec -AllowLegacyAction
+if ($record.schemaVersion -eq 2 -and -not (Test-InstallSupervisorRecoveryPolicy $supervisorTask)) {
+    throw 'Tray has no login entry and its supervisor recovery policy is missing.'
+}
 $previousSupervisorTaskXml = Export-ScheduledTask -TaskName $supervisorSpec.name -TaskPath '\' -ErrorAction Stop
 $supervisorChange = @{ expectedXml=$previousSupervisorTaskXml; changed=$false }
 if ([string]$supervisorTask.State -notin @('Running','Ready')) { throw "Supervisor task is not in a usable state: $($supervisorTask.State)" }

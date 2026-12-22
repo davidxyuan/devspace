@@ -493,9 +493,17 @@ carry the runtime checks used by Setup. Check the actual archive after
 extraction with `validate-tested-stack-installer-package.ps1` and verify
 the runtime startup separately with isolated settings and locked dependencies.
 
-The update also checks the current user's Tray login entry against the
-installation directory and receipt. The Node preview reads only that named
-value. Missing, inaccessible or undecodable output blocks Node delegation.
+The installer leaves the current user's Tray login entry unchanged. When an
+entry exists, the receipt records the same command as its predecessor. The
+Node preview reads only that named value. Missing, inaccessible or undecodable
+output for a recorded command blocks Node delegation.
+
+When no entry exists, the version 2 receipt identifies the supervisor task
+and explicitly records both login values as null. The native updater must
+verify absence and the supervisor recovery schedule. A failed registry query
+alone cannot establish absence. A new entry after installation requires review,
+even if the command matches an older installer.
+
 The native transaction reads the unexpanded registry value under its lock
 and checks it again after backup, before any stop or rollback. It follows
 the recovery rule for an absent value with no predecessor and leaves it

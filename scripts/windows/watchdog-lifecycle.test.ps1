@@ -338,8 +338,11 @@ try {
     # Evaluate the real installer guards with no dashboard/heartbeat evidence,
     # but an independent lifecycle check reporting a live thin Tray.
     $installTry = @($installerAst.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.TryStatementAst] })[0]
+    $loginWriter = $installerAst.Find({param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Set-InstallTrayAutostart'}, $true)
+    Assert-True 'install and rollback leave the Windows login entry alone' ($null -eq $loginWriter)
     & {
         # Run the install transaction against a disposable directory. Stop is a sentinel.
+        . (Join-Path $PSScriptRoot 'watchdog-install-transaction.ps1')
         function Invoke-TestInstall {
             [CmdletBinding(SupportsShouldProcess)]param()
             Invoke-Expression $installTry.Extent.Text
@@ -363,6 +366,27 @@ try {
         $recordPath = Join-Path $InstallDir 'fixture-receipt.json'
         $runName = 'Tray'; $runValue = 'new'; $registryValue = $null
         Assert-Throws 'fresh install accepts no previous entry' { Invoke-TestInstall } 'fixture reached payload backup'
+        $registryValue = $runValue
+        Assert-Throws 'reinstall recognizes a retained exact entry without a receipt' { Invoke-TestInstall } 'fixture reached payload backup'
+        $registryValue = 'user edit'
+        Assert-Throws 'reinstall without a receipt preserves an unknown entry' { Invoke-TestInstall } 'autostart changed outside'
+        $registryValue = $null
+        $supervisorSpec = Get-InstallSupervisorTaskSpec $InstallDir
+        $runName = $supervisorSpec.name.Replace('Supervisor','Tray')
+        $receipt = $installerAst.Find({param($node) $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$manifest'}, $true)
+        foreach ($existingRun in @($null, $runValue)) {
+            $saved = (Invoke-Expression $receipt.Right.Extent.Text) | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+            if ($null -eq $existingRun) {
+                Assert-True 'no login entry uses receipt version 2' ($saved.schemaVersion -eq 2)
+                Assert-InstallLoginRecord $saved $supervisorSpec
+            }
+            else { Assert-True 'retained entry recorded as its own predecessor' ($saved.schemaVersion -eq 1 -and $saved.runValue -ceq $runValue -and $saved.previousRunValue -ceq $runValue) }
+        }
+        $noLogin = @{schemaVersion=2;installDir=$InstallDir;supervisorTask=$supervisorSpec.name;runName=$runName;runValue=$null;previousRunValue=$null}
+        [IO.File]::WriteAllText($recordPath, ($noLogin | ConvertTo-Json))
+        Assert-Throws 'reinstall keeps startup entry absent' { Invoke-TestInstall } 'fixture reached payload backup'
+        $registryValue = $runValue
+        Assert-Throws 'reinstall refuses even a familiar entry that appeared later' { Invoke-TestInstall } 'autostart changed outside'
         [IO.File]::WriteAllText($recordPath, (@{installDir=$InstallDir; runName=$runName; runValue='old'} | ConvertTo-Json))
         foreach ($registryValue in @('old','new')) {
             Assert-Throws 'upgrade accepts the recorded or already current entry' { Invoke-TestInstall } 'fixture reached payload backup'

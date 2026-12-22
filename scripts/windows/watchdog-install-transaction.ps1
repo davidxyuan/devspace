@@ -16,7 +16,31 @@ function Get-InstallTrayAutostart([string]$RunPath, [string]$Name) {
     } finally { if ($key) { $key.Dispose() } }
 }
 
+function Assert-InstallLoginRecord($Record, $Spec) {
+    $version = $Record.schemaVersion
+    if ($null -ne $version -and (($version -isnot [int] -and $version -isnot [long]) -or $version -notin 1,2)) {
+        throw 'Unsupported Tray autostart record version.'
+    }
+    if ($version -ne 2) {
+        if ($Record.runValue -isnot [string] -or [string]::IsNullOrWhiteSpace($Record.runValue) -or
+            ($null -ne $Record.previousRunValue -and $Record.previousRunValue -isnot [string])) {
+            throw 'Invalid Tray autostart record for this installation.'
+        }
+        return
+    }
+    # Only v2 records explicit absence. Missing fields do not establish absence.
+    if (!$Spec) { $Spec = Get-InstallSupervisorTaskSpec $Record.installDir }
+    if (-not [object]::Equals($Record.supervisorTask, $Spec.name) -or
+        -not [object]::Equals($Record.runName, $Spec.name.Replace('Supervisor','Tray')) -or
+        -not $Record.PSObject.Properties['runValue'] -or $null -ne $Record.runValue -or
+        -not $Record.PSObject.Properties['previousRunValue'] -or $null -ne $Record.previousRunValue) {
+        throw 'Invalid Tray autostart record for this installation.'
+    }
+}
+
 function Assert-InstallTrayAutostart($Record, [string]$RunPath, [switch]$PassThru) {
+    # Unversioned recovery records can predate both command fields.
+    if ($null -ne $Record.schemaVersion) { Assert-InstallLoginRecord $Record }
     $value = Get-InstallTrayAutostart $RunPath $Record.runName
     if ($null -eq $value -and $null -eq $Record.previousRunValue) { return }
     if ($null -eq $value -or -not [object]::Equals($value, $Record.runValue)) { throw 'Tray autostart changed after installation; refusing to overwrite it.' }
@@ -66,9 +90,8 @@ function Test-InstallHistoricalLogin($Record, [string]$InstallDir, [string]$Sour
 function Get-InstallUpdateAutostart($Record, [string]$InstallDir, [string]$RunPath, $Expected, [string]$SourceDir) {
     $spec = Get-InstallSupervisorTaskSpec $InstallDir
     $name = 'DevSpaceWatchdogTray-' + $spec.name.Substring('DevSpaceWatchdogSupervisor-'.Length)
-    if (-not [object]::Equals($name, $Record.runName) -or $Record.runValue -isnot [string] -or
-        [string]::IsNullOrWhiteSpace($Record.runValue) -or
-        ($null -ne $Record.previousRunValue -and $Record.previousRunValue -isnot [string])) {
+    Assert-InstallLoginRecord $Record $spec
+    if (-not [object]::Equals($name, $Record.runName)) {
         throw 'Invalid Tray autostart record for this installation.'
     }
     # Recovery deliberately leaves a missing entry alone if it has no predecessor.
@@ -756,6 +779,9 @@ function Undo-InstallConfigSet($Changes, [string]$Directory, [string]$Failure) {
                 throw "Review changed original: $($item.name)"
             }
             if ($item.existed) { Assert-InstallFileAccess $item.target $item.accessSddl }
+            foreach ($path in $change.siblings) {
+                if (Test-InstallTransactionFile $path) { throw "Review remaining restore file: $path" }
+            }
         } catch { $pending += $_.Exception.Message }
     }
     if ($pending.Count) { throw "$Failure. Configuration rollback needs review: $($pending -join ', '). Safety copies: $Directory" }
@@ -770,7 +796,7 @@ function Restore-InstallConfigSet($Plan, [string]$Directory) {
             if ($item.existed -and $item.sha256 -eq $item.expected) { continue }
             Assert-InstallConfigRestoreReady @($item) $Directory
             $stage = Join-Path $Directory "restore-$($item.name)"
-            $change = [pscustomobject]@{item=$item;original=$null;published=$false}
+            $change = [pscustomobject]@{item=$item;original=$null;published=$false;siblings=@()}
             if ($item.existed) {
                 # Claim the actual file, retain its ACL and never overwrite a new arrival.
                 # Moving the original into the private directory can turn inherited permissions
@@ -786,6 +812,7 @@ function Restore-InstallConfigSet($Plan, [string]$Directory) {
                     throw "Configuration changed: $($item.name)"
                 }
                 $local = "$($item.target).$([guid]::NewGuid().ToString('N')).tmp"
+                $change.siblings = @($held, $local)
                 [IO.File]::Move($stage, $local)
                 try { [IO.File]::Replace($local, $held, $previous) }
                 finally {
