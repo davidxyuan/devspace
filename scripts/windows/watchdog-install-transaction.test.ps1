@@ -44,6 +44,18 @@ $originalLocalAppData = $env:LOCALAPPDATA
 $originalNgrokToken = $env:NGROK_AUTHTOKEN
 try {
     [void][IO.Directory]::CreateDirectory($testRoot)
+    foreach ($private in @($false, $true)) {
+        $probe = Join-Path $testRoot "candidate-$private.json"
+        [IO.File]::WriteAllText($probe,'{}')
+        if ($private) { Set-InstallFileAccess $probe (New-InstallFileAccess '') }
+        $tx = Start-InstallTransaction $testRoot @($probe) @()
+        Write-InstallCandidateConfig $tx.files[0] @{changed=$true}
+        Assert-InstallFileAccess $probe $tx.files[0].accessSddl
+        Assert-InstallTest (Read-WatchdogJson $probe).changed 'Candidate configuration was not published.'
+        Undo-InstallTransaction $tx
+        Assert-InstallFileAccess $probe $tx.files[0].accessSddl
+        Assert-InstallTest ([IO.File]::ReadAllText($probe) -ceq '{}') 'Rollback changed the original configuration.'
+    }
     $keyName = 'DevSpaceTrayTest-' + [guid]::NewGuid().ToString('N')
     $testKey = "HKCU:\Software\$keyName"
     [void](New-Item -Path $testKey -ErrorAction Stop)

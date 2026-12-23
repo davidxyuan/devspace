@@ -509,11 +509,36 @@ function Copy-InstallPrivateFile([string]$Source, [string]$Destination, [string]
     # Secure the empty file while exclusively open, before copying any credentials.
     $empty = [IO.File]::Open($Destination, 'CreateNew', 'Write', 'None')
     try {
-        Set-InstallFileAccess $Destination $access
+        if (!$RestoreAccessSddl -or !(Test-InstallFileAccessMatch (Get-Acl -LiteralPath $Destination -ErrorAction Stop).GetSecurityDescriptorSddlForm('Access') $RestoreAccessSddl)) {
+            Set-InstallFileAccess $Destination $access
+        }
         Assert-InstallFileAccess $Destination $RestoreAccessSddl
     }
     finally { $empty.Dispose() }
     [IO.File]::Copy($Source, $Destination, $true)
+}
+
+function Write-InstallCandidateConfig($Item, $Config) {
+    $path = $Item.target
+    if (!$Item.existed -or !(Test-InstallTransactionFile $path) -or (Get-WatchdogFileSha256 $path) -ne $Item.sha256) {
+        throw "Configuration changed during activation: $path"
+    }
+    Assert-InstallFileAccess $path $Item.accessSddl
+    # ReplaceFile promotes inherited ACEs to explicit grants on DACLs without AI.
+    # Rename a verified sibling instead. Windows PowerShell lacks File.Move(overwrite).
+    $stage = "$path.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        Copy-InstallPrivateFile $Item.backup $stage -RestoreAccessSddl $Item.accessSddl
+        Assert-InstallFileAccess $stage $Item.accessSddl
+        [IO.File]::WriteAllText($stage, ($Config | ConvertTo-Json -Depth 40) + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
+        if ($PSVersionTable.PSEdition -eq 'Desktop') { Add-Type -AssemblyName Microsoft.VisualBasic }
+        if (!(Test-InstallTransactionFile $path) -or (Get-WatchdogFileSha256 $path) -ne $Item.sha256) { throw "Configuration changed during activation: $path" }
+        Assert-InstallFileAccess $path $Item.accessSddl
+        if ((Get-Acl -LiteralPath $path).Owner -cne (Get-Acl -LiteralPath $stage).Owner) { throw 'Configuration owner would change.' }
+        if ($PSVersionTable.PSEdition -eq 'Desktop') { [Microsoft.VisualBasic.FileIO.FileSystem]::MoveFile($stage,$path,$true) }
+        else { [IO.File]::Move($stage,$path,$true) }
+        Assert-InstallFileAccess $path $Item.accessSddl
+    } finally { if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) } }
 }
 
 function New-InstallBackupDirectory([string]$InstallDir, [ValidateSet('stack-install','runtime-update','legacy-restore')][string]$Kind) {
@@ -681,7 +706,8 @@ function Restore-InstallTransactionFile($Item) {
     $recovery = "$target.devspace-recovery-$([guid]::NewGuid().ToString('N')).bak"
     if ($Item.existed) {
         $stage = "$recovery.tmp"
-        $stageAccess = if (-not $exists) { $Item.accessSddl } else { '' }
+        $keepInherited = $exists -and $Item.accessSddl -clike 'D:(*'
+        $stageAccess = if (-not $exists -or $keepInherited) { $Item.accessSddl } else { '' }
         Copy-InstallPrivateFile $Item.backup $stage -RestoreAccessSddl $stageAccess
         try {
             if ((Get-WatchdogFileSha256 $stage) -ne $Item.sha256) { throw "Rollback backup changed: $($Item.backup)" }
@@ -690,10 +716,20 @@ function Restore-InstallTransactionFile($Item) {
                 [IO.File]::Move($stage, $target)
                 return
             }
-            # Replace preserves the destination DACL, not the one on our staged copy.
             if (-not (Test-InstallTransactionFile $target)) { throw "File disappeared during rollback: $target" }
             Assert-InstallFileAccess $target $Item.accessSddl
-            [IO.File]::Replace($stage, $target, $recovery)
+            if ($keepInherited) {
+                # Retain the actual displaced file without merging inherited permissions.
+                Assert-InstallFileAccess $stage $Item.accessSddl
+                if ((Get-Acl -LiteralPath $target).Owner -cne (Get-Acl -LiteralPath $stage).Owner) { throw 'Rollback would change file owner.' }
+                [IO.File]::Move($target, $recovery)
+                try { [IO.File]::Move($stage, $target) }
+                catch {
+                    if (!(Test-InstallTransactionFile $target)) { [IO.File]::Move($recovery, $target) }
+                    throw
+                }
+            } else { [IO.File]::Replace($stage, $target, $recovery) }
+            Assert-InstallFileAccess $target $Item.accessSddl
         } catch {
             if ([IO.File]::Exists($recovery)) { Write-Warning "Rollback retained $recovery after a restore failure." }
             throw
