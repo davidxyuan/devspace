@@ -201,7 +201,9 @@ try {
         Add-InstallDatabaseSnapshot $transaction $databasePath
     }
     $phase = 'write candidate configuration'
-    Write-WatchdogAtomicJson $configPath $change.config 40
+    $configSnapshot = @($transaction.files | Where-Object { $_.target -eq $configPath })
+    if ($configSnapshot.Count -ne 1) { throw 'Expected one watchdog configuration snapshot.' }
+    Write-InstallCandidateConfig $configSnapshot[0] $change.config
     $candidateActivated = $true
     if ($startCandidate) {
         $phase = "start service $($change.service)"
