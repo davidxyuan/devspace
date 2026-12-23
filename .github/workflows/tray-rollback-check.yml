@@ -21,7 +21,19 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
-      - run: node scripts/windows/stack-component-action.e2e.test.cjs
+      - run: npm run build
+      - name: Exercise the normal Windows sequence through component updates
+        shell: powershell
+        run: |
+          $checks = (Get-Content package.json -Raw | ConvertFrom-Json).scripts.'test:windows-watchdog' -split ' && '
+          foreach ($check in $checks) {
+            $exe, $parameters = $check -split ' '
+            if ($exe -notin 'node','powershell.exe') { throw "Unexpected test launcher $exe" }
+            Write-Host $check
+            & $exe $parameters
+            if ($LASTEXITCODE) { throw "Failed $check" }
+            if ($check -like '*stack-component-action.e2e.test.cjs') { break }
+          }
       - name: Identify the last fixture phase
         if: failure()
         shell: powershell
