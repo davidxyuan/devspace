@@ -3,13 +3,7 @@ name: One-Click Fresh Windows
 on:
   push:
     branches:
-      - codex/windows-watchdog-tray-control-center
-  workflow_dispatch:
-    inputs:
-      attest:
-        description: Publish GitHub provenance for the tested OneClick ZIP from protected main
-        type: boolean
-        default: false
+      - release/tray-35
 
 permissions:
   contents: read
@@ -20,6 +14,10 @@ concurrency:
 
 jobs:
   fresh-oneclick:
+    if: >-
+      github.event_name == 'push' && github.event.created &&
+      github.repository == 'davidxyuan/devspace' && github.repository_id == '1274438222' &&
+      github.ref == 'refs/heads/release/tray-35' && github.ref_protected
     runs-on: windows-latest
     timeout-minutes: 30
     outputs:
@@ -27,14 +25,18 @@ jobs:
       zip_name: ${{ steps.verified.outputs.name }}
       zip_sha256: ${{ steps.package.outputs.sha256 }}
     steps:
-      - name: Check requested release scope
-        if: inputs.attest && (github.repository != 'davidxyuan/devspace' || github.ref != 'refs/heads/main' || !github.ref_protected)
-        run: throw 'Attestation requires protected main in davidxyuan/devspace.'
-
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+
+      - name: Confirm Tray release identity
+        shell: powershell
+        run: |
+          $release = Get-Content -LiteralPath scripts/windows/stack-release-manifest.json -Raw | ConvertFrom-Json
+          if ($release.id -cne 'tray-20261222-candidate.35' -or $release.channel -cne 'candidate') {
+            throw 'Expected the pinned Tray 35 candidate.'
+          }
 
       - name: Setup Node 24
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -151,9 +153,6 @@ jobs:
 
   verify-upload:
     needs: fresh-oneclick
-    if: >-
-      github.event_name == 'workflow_dispatch' && inputs.attest &&
-      github.repository == 'davidxyuan/devspace' && github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -172,7 +171,9 @@ jobs:
 
   attest-oneclick:
     needs: [fresh-oneclick, verify-upload]
-    if: needs.verify-upload.result == 'success' && github.ref_protected && github.ref == 'refs/heads/main'
+    if: >-
+      needs.verify-upload.result == 'success' && github.event_name == 'push' && github.event.created &&
+      github.ref_protected && github.ref == 'refs/heads/release/tray-35' && github.repository_id == '1274438222'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

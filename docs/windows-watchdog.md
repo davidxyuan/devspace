@@ -529,13 +529,15 @@ Offline content review remains available without this option.
 The Windows updater uses a GitHub-signed GitHub CLI in Program Files or
 the user's WinGet links directory. It keeps the executable, ZIP and 16
 transaction files open while verifying. It checks GitHub Actions provenance
-against the repository and owner IDs, One-Click workflow on main, manual
-dispatch, hosted runner, source and signer revisions and single ZIP hash.
+against the repository and owner IDs, One-Click workflow on
+`release/tray-35`, push event, hosted runner, source and signer revisions
+and single ZIP hash. This candidate has its own signature scope.
 GitHub receives a query for the digest. The updater does not upload the ZIP.
 Missing or invalid evidence stops the requested operation before consent.
 
-To publish evidence, run **One-Click Fresh Windows** with **attest** enabled
-on protected `main` in `davidxyuan/devspace`. Review the actual branch rules
+**One-Click Fresh Windows** runs on creation of the protected branch
+`release/tray-35` in `davidxyuan/devspace`. Its rules must prevent further
+updates, deletion and force pushes. Review the actual branch rules
 and the workflow at the selected commit. The protection flag alone cannot
 prove independent review. The workflow tests the locked ZIP and checks the
 uploaded bytes in a second job. Only the isolated signing job can request

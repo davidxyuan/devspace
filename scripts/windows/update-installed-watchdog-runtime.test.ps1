@@ -24,6 +24,14 @@ $ast = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [re
 if ($errors.Count) { throw $errors[0].Message }
 $source = [IO.File]::ReadAllText($path)
 & {
+    $workflow = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\..\.github\workflows\oneclick-fresh-windows.yml'))
+    $branch = 'release/tray-35'
+    if (!$workflow.Contains("github.ref == 'refs/heads/$branch'") -or !$workflow.Contains("github.event_name == 'push'") -or
+        !$workflow.Contains('github.event.created') -or !$workflow.Contains('github.ref_protected') -or
+        !$source.Contains("refs/heads/$branch") -or !$source.Contains("buildTrigger -ceq 'push'") -or
+        !$source.Contains("DevSpace.GitHub.OneClick.$branch.v1")) { throw 'Unexpected Tray 35 provenance scope.' }
+}
+& {
     $approval = @{ TrayOnly=$true; ExpectedMachineSlug='fixture'; ReviewedTrayPlanSHA256=('1'*64); ApproveTrayCatalogSHA256=('2'*64) }
     $sign = @{SourceDir=$missingInstall; SignTrayCatalogWith=('A'*40); UnsignedCatalogSHA256=('B'*64)}
     foreach ($params in @($approval, ($approval + @{Apply=$true;AllowHermesBusyTransport=$true}),

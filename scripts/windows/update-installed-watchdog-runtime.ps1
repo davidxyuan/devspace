@@ -112,7 +112,7 @@ function Get-TrayPlanProof([Security.Cryptography.CngKey]$Key, [string]$PlanHash
     }
     if ($BuildCommit) {
         if (!$ArchiveHash -or $BuildCommit -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid GitHub build approval.' }
-        $fields += @('DevSpace.GitHub.OneClick.main.v1', $BuildCommit)
+        $fields += @('DevSpace.GitHub.OneClick.release/tray-35.v1', $BuildCommit)
     }
     $message = [Text.Encoding]::UTF8.GetBytes(($fields -join [char]0))
     $signer = [Security.Cryptography.ECDsaCng]::new($Key)
@@ -327,7 +327,7 @@ function Assert-GitHubTrayBuild([string]$Path, [string]$Digest, [string]$Commit,
         throw 'Expected the GitHub-signed GitHub CLI.'
     }
     $repo = 'davidxyuan/devspace'
-    $ref = 'refs/heads/main'
+    $ref = 'refs/heads/release/tray-35'
     $identity = "https://github.com/$repo/.github/workflows/oneclick-fresh-windows.yml@$ref"
     $options = @('attestation','verify',[IO.Path]::GetFullPath($Path),'--repo',$repo,
         '--cert-identity',$identity,'--source-ref',$ref,'--source-digest',$Commit,'--signer-digest',$Commit,
@@ -339,7 +339,7 @@ function Assert-GitHubTrayBuild([string]$Path, [string]$Digest, [string]$Commit,
         $result = $attestation.verificationResult
         $cert = $result.signature.certificate
         if ($cert.sourceRepositoryIdentifier -ceq '1274438222' -and $cert.sourceRepositoryOwnerIdentifier -ceq '124700534' -and
-            $cert.buildConfigURI -ceq $identity -and $cert.buildTrigger -ceq 'workflow_dispatch' -and
+            $cert.buildConfigURI -ceq $identity -and $cert.buildTrigger -ceq 'push' -and
             $result.verifiedTimestamps -and $result.statement.subject.Count -eq 1 -and
             $result.statement.subject[0].digest.sha256 -ieq $Digest) { return $Commit }
     }
@@ -385,7 +385,7 @@ if ($archiveReview) {
     Assert-TrayArchive $ReviewedArchive $ReviewedArchiveSHA256 $SourceDir $catalogNames $releaseHandles
     if ($GitHubBuildCommit) {
         $verifiedBuildCommit = Assert-GitHubTrayBuild $ReviewedArchive $ReviewedArchiveSHA256 $GitHubBuildCommit $releaseHandles
-        Write-Host "Verified GitHub build davidxyuan/devspace main, commit $verifiedBuildCommit"
+        Write-Host "Verified GitHub build davidxyuan/devspace release/tray-35, commit $verifiedBuildCommit"
     }
     Write-Host "Archive: $ReviewedArchive"
 }
