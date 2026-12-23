@@ -21,6 +21,9 @@ TRAY = (
     "devspace-watchdog.ps1", "devspace-watchdog-legacy.ps1", "mcp-router.cjs",
     "update-installed-watchdog-runtime.ps1", "update-installed-watchdog-runtime.cjs",
     "stack-release-manifest.json",
+    "install-devspace-stack.ps1", "install-devspace-stack.cmd",
+    "devspace-stack-setup.cjs", "stack-setup-apply.cjs", "stack-apply-parameters.ps1",
+    "install-devspace-watchdog.ps1", "install-devspace-watchdog-tray.ps1",
 )
 MAX_BYTES = 64 * 1024 * 1024
 
@@ -52,7 +55,8 @@ def check_archive(data, sha256, commit, source_dir=None):
             raise ValueError("Duplicate ZIP entry")
         if sum(x.file_size for x in files) > MAX_BYTES:
             raise ValueError("Package too large for this check")
-        manifest = json.loads(archive.read("package/oneclick-payload.json").decode("utf-8-sig"))
+        manifest_bytes = archive.read("package/oneclick-payload.json")
+        manifest = json.loads(manifest_bytes.decode("utf-8-sig"))
         if manifest["head"] != commit or manifest["dirty"] is not False:
             raise ValueError("Wrong package revision or dirty source")
         entries = {item["path"]: item["sha256"] for item in manifest["files"]}
@@ -88,6 +92,7 @@ def check_archive(data, sha256, commit, source_dir=None):
                     if stream.read(len(packaged) + 1) != packaged:
                         raise ValueError(f"Extracted file mismatch: {name}")
     return {"commit": commit, "archiveSha256": digest, "manifestFiles": len(entries),
+            "manifestSha256": hashlib.sha256(manifest_bytes).hexdigest(),
             "extractedFilesMatch": True if source_dir is not None else None,
             "sourceHashes": {name: entries["scripts/windows/" + name] for name in TRAY},
             "gitSourceMatches": matches, "scope": "content comparison only, no deployment authorization"}

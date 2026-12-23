@@ -126,6 +126,84 @@ try {
     assert.deepEqual(fs.readFileSync(config), beforeConfig); assert.deepEqual(fs.readFileSync(auth), beforeAuth);
   });
 
+  test("a partial package is preserved without mixing versions or launching Setup", () => {
+    const f = fixture("incomplete-cache"), destination = f.manifest();
+    const receipt = path.join(destination, "oneclick-payload.json");
+    write(receipt, "previous receipt");
+    const result = f.invoke();
+    assert.notEqual(result.status, 0, "Setup reused an incomplete package");
+    assert.equal(fs.readFileSync(receipt, "utf8"), "previous receipt");
+    assert.deepEqual(fs.readdirSync(destination), ["oneclick-payload.json"]);
+    assert.equal(fs.existsSync(f.node.log), false);
+  });
+
+  test("duplicate package paths are refused before any copy", () => {
+    const f = fixture("duplicate");
+    const destination = f.manifest([...f.files, f.files[0]]);
+    const result = f.invoke();
+    assert.notEqual(result.status, 0, "Setup accepted a duplicate package path");
+    assert.equal(fs.existsSync(destination), false);
+    assert.equal(fs.existsSync(f.node.log), false);
+  });
+
+  test("a failed directory rename preserves the conflicting file and removes only temporary files", () => {
+    const f = fixture("rename-error"), destination = f.manifest();
+    write(destination, "preserve");
+    const result = f.invoke();
+    assert.notEqual(result.status, 0);
+    assert.equal(fs.readFileSync(destination, "utf8"), "preserve");
+    assert.deepEqual(fs.readdirSync(path.dirname(destination)), [path.basename(destination)]);
+    assert.equal(fs.existsSync(f.node.log), false);
+  });
+
+  test("cache reuse preserves provenance and refuses changed source revision", () => {
+    const f = fixture("provenance"), destination = f.manifest();
+    let result = f.invoke();
+    assert.equal(result.status, 0, result.stderr);
+    const receipt = path.join(destination, "oneclick-payload.json");
+    const before = fs.readFileSync(receipt);
+    const manifest = path.join(f.packageRoot, "oneclick-payload.json");
+    const rebuilt = { ...JSON.parse(before), createdAt: new Date().toISOString() };
+    write(manifest, rebuilt);
+    result = f.invoke();
+    assert.equal(result.status, 0, result.stderr);
+    write(manifest, { ...rebuilt, head: "b".repeat(40) });
+    result = f.invoke();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /provenance differs/);
+    assert.deepEqual(fs.readFileSync(receipt), before);
+    assert.equal(fs.readFileSync(f.node.log, "utf8").trim().split(/\r?\n/).length, 2);
+  });
+
+  test("preparing two pinned versions leaves the first intact without Node or Setup", () => {
+    const f = fixture("stage-two"), first = f.manifest();
+    const manifest = path.join(f.packageRoot, "oneclick-payload.json");
+    const stage = hash => ps(bootstrap, ["-StagePackage", f.packageRoot, "-ManifestSHA256", hash], { LOCALAPPDATA: f.local });
+    const pin = () => digest(fs.readFileSync(manifest));
+    const original = pin();
+    const config = path.join(f.installDir, "devspace-watchdog.config.json");
+    write(config, "{invalid json");
+    let result = stage(original);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).directory, first);
+    assert.equal(JSON.parse(result.stdout).activated, false);
+    const changed = f.files[0], oldHash = changed.sha256;
+    write(path.join(f.packageRoot, changed.path), "new package");
+    changed.sha256 = digest("new package");
+    const second = f.manifest();
+    result = stage(original);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /manifest digest/i);
+    assert.equal(fs.existsSync(second), false);
+    result = stage(pin());
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).directory, second);
+    assert.equal(digest(fs.readFileSync(path.join(first, changed.path))), oldHash);
+    assert.equal(digest(fs.readFileSync(path.join(second, changed.path))), changed.sha256);
+    assert.equal(fs.readFileSync(config, "utf8"), "{invalid json");
+    assert.equal(fs.existsSync(f.node.log), false);
+  });
+
   test("8.3 LOCALAPPDATA aliases do not reject a valid package", () => {
     const f = fixture("short-path"), destination = f.manifest();
     fs.mkdirSync(f.local, { recursive: true });

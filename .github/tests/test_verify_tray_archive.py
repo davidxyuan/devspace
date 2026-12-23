@@ -36,7 +36,15 @@ class ArchiveCheck(unittest.TestCase):
         return data, hashlib.sha256(data).hexdigest(), self.commit
 
     def test_consistent(self):
-        self.assertEqual(len(check_archive(*self.package())["gitSourceMatches"]), 17)
+        package = self.package()
+        review = check_archive(*package)
+        self.assertEqual(len(review["gitSourceMatches"]), 24)
+        with zipfile.ZipFile(io.BytesIO(package[0])) as archive:
+            self.assertEqual(review["manifestSha256"], hashlib.sha256(archive.read("package/oneclick-payload.json")).hexdigest())
+
+    def test_bootstrap_must_match_git_even_if_manifest_was_updated(self):
+        with self.assertRaisesRegex(ValueError, "Git source mismatch"):
+            check_archive(*self.package({"scripts/windows/install-devspace-stack.ps1": b"edited"}))
 
     def test_verified_zip_must_also_match_extracted_files(self):
         package = self.package()

@@ -511,8 +511,28 @@ source directory and machine slug. Supply `--tray-only --review-archive ZIP
 --commit FULL_COMMIT --sha256 ZIP_SHA256` with the separately recorded
 build digest and commit. This read-only mode needs Git and the Windows
 Python 3 launcher in the Windows directory. It checks ZIP inventory,
-compares 17 files to Git and the extracted files to the ZIP, and prints
+compares 24 runtime and Setup files to Git and the extracted files to the ZIP, and prints
 the local changes. It cannot run with `--apply`.
+
+### Prepare the next package as a standard user
+
+After a successful archive review, use its `manifestSha256` from the pinned
+ZIP. From the same trusted checkout, run
+`scripts/windows/install-devspace-stack.ps1 -StagePackage EXTRACTED_PACKAGE_DIRECTORY -ManifestSHA256 REVIEWED_MANIFEST_DIGEST`.
+Point to the extracted `package` directory. This command checks the manifest
+and every listed file without running Node, WinGet, Setup or the candidate.
+It returns the cache directory and `activated: false`. The digest identifies
+the reviewed files and grants no installation or update permission.
+
+Setup and preparation both publish a complete copy under
+`%LOCALAPPDATA%\DevSpaceStack\packages\<fingerprint>` in a single directory
+rename. Older versions remain in place. Reuse checks the cached inventory,
+file hashes and source revision. An interrupted or modified cache is preserved
+and refused. Keep it for inspection. Repeating the same ZIP cannot repair a
+damaged cache. A failed preparation leaves the running version untouched.
+Runtime activation still requires the update checks below and its own backup.
+
+### Review and apply a runtime change
 
 Review the old and new hashes before retaining `trayPlanSha256`. The
 native updater's optional `-ReviewedTrayPlanSHA256` with `-TrayOnly`
