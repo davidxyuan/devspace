@@ -14,13 +14,20 @@ param(
     [string]$UnsignedCatalogSHA256,
     [string]$ApproveTrayCatalogSHA256,
     [switch]$SignTrayPlan,
-    [string]$TrayPlanSignature
+    [string]$TrayPlanSignature,
+    [string]$ReviewedArchive,
+    [string]$ReviewedArchiveSHA256
 )
 
 $ErrorActionPreference = 'Stop'
 $signing = $PSBoundParameters.ContainsKey('SignTrayCatalogWith') -or $PSBoundParameters.ContainsKey('UnsignedCatalogSHA256')
 $approving = $PSBoundParameters.ContainsKey('ApproveTrayCatalogSHA256')
 $verifyPlan = $PSBoundParameters.ContainsKey('TrayPlanSignature')
+$archiveReview = $PSBoundParameters.ContainsKey('ReviewedArchive') -or $PSBoundParameters.ContainsKey('ReviewedArchiveSHA256')
+if ($archiveReview -and ($Apply -or !($SignTrayPlan -or $verifyPlan) -or !$ReviewedArchive -or
+    $ReviewedArchiveSHA256 -notmatch '\A[a-fA-F0-9]{64}\z')) {
+    throw 'Personal archive review requires the ZIP, its digest and a signing or verification preview. It cannot apply.'
+}
 if ($SignTrayPlan -or $verifyPlan) {
     if (!$TrayOnly -or !$ExpectedMachineSlug -or !$ReviewedTrayPlanSHA256 -or $AllowHermesBusyTransport -or
         ($SignTrayPlan -and ($Apply -or $verifyPlan)) -or
@@ -81,12 +88,16 @@ function Confirm-TrayOwnerAction([string]$Phrase) {
     }
     if ((Read-Host "Type $Phrase to confirm") -cne $Phrase) { throw 'Owner action cancelled.' }
 }
-function Get-TrayPlanProof([Security.Cryptography.CngKey]$Key, [string]$PlanHash, [string]$ReceiptHash, [string]$ConfigHash, [string]$Signature, [string]$CatalogHash) {
+function Get-TrayPlanProof([Security.Cryptography.CngKey]$Key, [string]$PlanHash, [string]$ReceiptHash, [string]$ConfigHash, [string]$Signature, [string]$CatalogHash, [string]$ArchiveHash) {
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $fields = @('DevSpace.Tray.PlanApproval.v1', [Environment]::MachineName, $sid, $PlanHash.ToUpperInvariant(), $ReceiptHash, $ConfigHash)
     if ($CatalogHash) {
         if ($CatalogHash -notmatch '\A[0-9a-fA-F]{64}\z') { throw 'Invalid verified release digest.' }
         $fields += @('VerifiedCatalogSHA256', $CatalogHash.ToUpperInvariant())
+    }
+    if ($ArchiveHash) {
+        if ($ArchiveHash -notmatch '\A[0-9a-fA-F]{64}\z') { throw 'Invalid archive digest.' }
+        $fields += @('ArchiveReviewSHA256', $ArchiveHash.ToUpperInvariant())
     }
     $message = [Text.Encoding]::UTF8.GetBytes(($fields -join [char]0))
     $signer = [Security.Cryptography.ECDsaCng]::new($Key)
@@ -99,11 +110,12 @@ function Get-TrayPlanProof([Security.Cryptography.CngKey]$Key, [string]$PlanHash
         return $Signature
     } finally { $signer.Dispose() }
 }
-function Invoke-TrayPlanApproval([string]$PlanHash, [string]$ReceiptHash, [string]$ConfigHash, [string]$Signature, [string]$CatalogHash) {
+function Invoke-TrayPlanApproval([string]$PlanHash, [string]$ReceiptHash, [string]$ConfigHash, [string]$Signature, [string]$CatalogHash, [string]$ArchiveHash) {
     $computer = [Environment]::MachineName
     $keyName = 'DevSpace.Tray.PlanApproval.v1'
     if ($CatalogHash) { Write-Host "Verified release catalog SHA-256 $CatalogHash" }
-    else { Write-Host 'Plan only. A signed release requires a separate approval for its exact catalog.' }
+    elseif (!$ArchiveHash) { Write-Host 'Plan only. A signed release requires a separate approval for its exact catalog.' }
+    if ($ArchiveHash) { Write-Host "Personal review of ZIP SHA-256 $ArchiveHash and plan $PlanHash. No release permission is granted." }
     if (!$Signature) {
         Write-Host "Sign your approval of Tray plan $PlanHash on $computer for this account only."
         Write-Host 'First use creates a personal non-exportable signing key. No certificate trust or release permission is granted.'
@@ -124,8 +136,9 @@ function Invoke-TrayPlanApproval([string]$PlanHash, [string]$ReceiptHash, [strin
         }
         if ($key.IsMachineKey -or $key.Algorithm.Algorithm -cne 'ECDSA_P256' -or
             $key.ExportPolicy -ne 0 -or !$key.UIPolicy.ProtectionLevel) { throw 'Unexpected personal Tray key properties.' }
-        $proof = Get-TrayPlanProof $key $PlanHash $ReceiptHash $ConfigHash $Signature -CatalogHash $CatalogHash
-        if (!$Signature) { Write-Host "TrayPlanSignature $proof" }
+        $proof = Get-TrayPlanProof $key $PlanHash $ReceiptHash $ConfigHash $Signature -CatalogHash $CatalogHash -ArchiveHash $ArchiveHash
+        if (!$Signature -and $ArchiveHash) { Write-Host "ArchiveReviewSignature $proof" }
+        elseif (!$Signature) { Write-Host "TrayPlanSignature $proof" }
         Write-Host 'Personal plan signature verified. Release authorization is separate.'
     } finally {
         if ($key) { $key.Dispose() }
@@ -669,13 +682,24 @@ if ($null -ne $plannedLogin -and -not [object]::Equals($plannedLogin,$record.run
 }
 if ($SignTrayPlan -or $verifyPlan) {
     if (!$changes.Count) { throw 'No Tray changes to approve.' }
+    if ($archiveReview) {
+        # Recheck the exact bytes in the owner's console and keep the file open through consent.
+        Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1') -ErrorAction Stop
+        if ([IO.File]::GetAttributes($ReviewedArchive) -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked review archive.' }
+        $zipStream = [IO.File]::OpenRead($ReviewedArchive)
+        $releaseHandles.Add($zipStream)
+        if ((Microsoft.PowerShell.Utility\Get-FileHash -InputStream $zipStream -Algorithm SHA256 -ErrorAction Stop).Hash -ine $ReviewedArchiveSHA256) {
+            throw 'ZIP changed after review.'
+        }
+        Write-Host "Archive: $ReviewedArchive"
+    }
     if ($SignTrayPlan) {
         Write-Host "Source: $SourceDir"
         foreach ($change in $changes) { Write-Host "$($change.name) $($change.targetHash) -> $($change.sourceHash)" }
         if ($applyRestriction) { Write-Host "Signing will not clear this restriction. $applyRestriction" }
     }
     Write-Host "Account $([Security.Principal.WindowsIdentity]::GetCurrent().Name). Receipt $plannedRecordHash. Configuration $plannedConfigHash."
-    Invoke-TrayPlanApproval $ReviewedTrayPlanSHA256 $plannedRecordHash $plannedConfigHash $TrayPlanSignature -CatalogHash $verifiedCatalogHash
+    Invoke-TrayPlanApproval $ReviewedTrayPlanSHA256 $plannedRecordHash $plannedConfigHash $TrayPlanSignature -CatalogHash $verifiedCatalogHash -ArchiveHash $ReviewedArchiveSHA256
     if ($SignTrayPlan) { return }
 }
 if (-not $changes.Count) {

@@ -242,7 +242,7 @@ function parseArgs(argv) {
   const args = { apply: false, allowHermesBusy: false };
   const reviewOptions = new Map([["--review-archive", "reviewArchive"], ["--commit", "commit"], ["--sha256", "sha256"],
     ["--stage-signing", "stageSigning"], ["--approve-tray-catalog-sha256", "approveCatalog"],
-    ["--reviewed-tray-plan-sha256", "reviewedPlan"]]);
+    ["--reviewed-tray-plan-sha256", "reviewedPlan"], ["--archive-review-signature", "reviewSignature"]]);
   const valueFor = index => {
     const value = argv[index];
     if (!value?.trim() || value.startsWith("--")) throw new Error(`Missing value for ${argv[index - 1]}.`);
@@ -251,6 +251,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const key = argv[i];
     if (key === "--apply") args.apply = true;
+    else if (key === "--sign-archive-review") args.signReview = true;
     else if (key === "--tray-only") args.trayOnly = true;
     else if (key === "--allow-hermes-busy") args.allowHermesBusy = true;
     else if (key === "--install-dir") args.installDir = valueFor(++i);
@@ -263,6 +264,13 @@ function parseArgs(argv) {
     } else throw new Error(`Unknown argument: ${key}`);
   }
   if (!args.installDir || !args.sourceDir) throw new Error("--install-dir and --source-dir are required.");
+  if (args.signReview || args.reviewSignature) {
+    if (!args.reviewArchive || !args.trayOnly || !args.expectedMachineSlug || args.apply || args.allowHermesBusy ||
+        args.approveCatalog || args.reviewedPlan || args.stageSigning ||
+        (args.reviewSignature && (args.signReview || !/^[A-Za-z0-9+/]{86}==$/.test(args.reviewSignature)))) {
+      throw new Error("Personal archive review requires a Tray-only ZIP review and machine slug. Sign or verify separately without staging or applying.");
+    }
+  }
   if (args.approveCatalog || args.reviewedPlan) {
     if (!args.trayOnly || !args.apply || !args.expectedMachineSlug || args.allowHermesBusy ||
         !/^[a-f0-9]{64}$/i.test(args.approveCatalog) || !/^[a-f0-9]{64}$/i.test(args.reviewedPlan)) {
@@ -355,12 +363,19 @@ function applyWithPowerShell(args) {
   if (args.trayOnly) parameters.push("-TrayOnly");
   if (args.requireSignedCatalog) parameters.push("-RequireSignedCatalog");
   if (args.approveCatalog) parameters.push("-ApproveTrayCatalogSHA256", args.approveCatalog, "-ReviewedTrayPlanSHA256", args.reviewedPlan);
+  if (args.signReview || args.reviewSignature) {
+    parameters.push("-ReviewedArchive", path.resolve(args.reviewArchive), "-ReviewedArchiveSHA256", args.sha256,
+      "-ReviewedTrayPlanSHA256", args.reviewedPlan);
+    if (args.signReview) parameters.push("-SignTrayPlan");
+    else parameters.push("-TrayPlanSignature", args.reviewSignature);
+  }
   if (args.expectedMachineSlug) parameters.push("-ExpectedMachineSlug", args.expectedMachineSlug);
   if (args.allowHermesBusy) parameters.push("-AllowHermesBusyTransport");
   // The shared transaction owns its OS-held lease through validation and rollback.
   // Do not kill that owner on a Node-side timeout during a file replacement.
   const result = spawnSync(powershell, parameters, { windowsHide: true, stdio: "inherit" });
   if (result.error) throw result.error;
+  if (result.status !== 0 && args.reviewArchive) throw new Error("Personal archive review failed. No update was attempted.");
   if (result.status !== 0) throw new Error(`PowerShell runtime update failed (exit ${result.status}, signal ${result.signal || "none"}); inspect its diagnostics and backup.`);
 }
 async function main(argv = process.argv.slice(2)) {
@@ -369,6 +384,11 @@ async function main(argv = process.argv.slice(2)) {
     const review = reviewArchive(args);
     const plan = buildPlan(args);
     const digest = trayPlanSha256(plan, review.sourceHashes);
+    if (args.signReview || args.reviewSignature) {
+      if (plan.autostartRestriction || !plan.changes.length) throw new Error("Expected a valid, nonempty Tray plan.");
+      console.log("Reviewing ZIP from Git commit " + review.commit + ". This does not authorize deployment.");
+      return applyWithPowerShell({ ...args, reviewedPlan: digest });
+    }
     const signing = args.stageSigning ? stageSigning(args.stageSigning, plan, review) : undefined;
     console.log(JSON.stringify({ ...review, machine: plan.config.machineSlug, installDir: plan.installDir,
       trayPlanSha256: digest, signing,

@@ -214,6 +214,16 @@ try {
   const review = ["--review-archive", "release.zip", "--commit", "a".repeat(40), "--sha256", "0".repeat(64)];
   const stage = ["--stage-signing", path.join(root, "prepared")];
   const tray = [...requiredPaths, "--tray-only", "--expected-machine-slug", "fixture"];
+  const personalReview = [...tray, ...review], sign = "--sign-archive-review";
+  const proof = ["--archive-review-signature", Buffer.alloc(64).toString("base64")];
+  assert.equal(parseArgs([...personalReview, sign]).signReview, true);
+  assert.equal(parseArgs([...personalReview, ...proof]).reviewSignature, proof[1]);
+  for (const invalid of [[...tray, sign], [...personalReview, sign, ...proof],
+    [...personalReview, sign, "--apply"], [...personalReview, ...proof, "--apply"],
+    [...personalReview, sign, ...stage], [...personalReview, sign, "--allow-hermes-busy"],
+    [...personalReview, proof[0], "short"], [...requiredPaths, "--tray-only", ...review, sign]]) {
+    assert.throws(() => parseArgs(invalid), /Personal archive review/);
+  }
   assert.throws(() => parseArgs([...tray, ...stage]), /Archive review requires/);
   assert.throws(() => parseArgs([...tray, ...review, ...stage, "--apply"]), /cannot use --apply/);
   assert.throws(() => parseArgs([...requiredPaths, "--tray-only", ...review, ...stage]), /expected-machine-slug/);
@@ -312,6 +322,22 @@ async function delegationChecks() {
           : {status: ["child-failure", "catalog-rejected"].includes(scenario) ? 7 : 0};
       }} : require(name)});
     vm.runInContext(updaterSource + "\nbuildPlan=fixture.plan; stableHealth=fixture.health; kasperskyEndpointSecurityActive=fixture.guarded; module.exports.main=main;", context);
+    if (scenario === "child-failure") {
+      const review = { installDir, sourceDir, trayOnly: true, expectedMachineSlug: "fixture",
+        reviewArchive: path.join(installDir, "test.zip"), sha256: "A".repeat(64), reviewedPlan: "B".repeat(64) };
+      const reviewSignature = Buffer.alloc(64).toString("base64");
+      for (const action of [{signReview: true}, {reviewSignature}]) {
+        assert.throws(() => context.module.exports.applyWithPowerShell({...review, ...action}), /No update was attempted/);
+        const {args} = invocations.pop();
+        assert.ok(!args.includes("-Apply"));
+        for (const [flag, value] of [["-ReviewedArchive", review.reviewArchive], ["-ReviewedArchiveSHA256", review.sha256],
+          ["-ReviewedTrayPlanSHA256", review.reviewedPlan], ["-ExpectedMachineSlug", "fixture"]]) {
+          assert.equal(args[args.indexOf(flag) + 1], value);
+        }
+        if (action.signReview) assert.ok(args.includes("-SignTrayPlan"));
+        else assert.equal(args[args.indexOf("-TrayPlanSignature") + 1], reviewSignature);
+      }
+    }
     const argv = ["--install-dir", installDir, "--source-dir", sourceDir, "--expected-machine-slug", "fixture", "--allow-hermes-busy"];
     if (scenario.endsWith("-owner")) {
       argv.pop();

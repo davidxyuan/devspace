@@ -598,6 +598,24 @@ trust, edits policy or changes endpoint protection.
    require interactive confirmation. Signing, preview and application are
    separate operations.
 
+### Personally sign the ZIP review and local plan together
+
+Two ZIPs can produce the same Tray-only plan when the installer or other
+files outside that plan change. To record exactly which ZIP you reviewed,
+add `--sign-archive-review` and `--expected-machine-slug SLUG` to the Node
+archive review from the trusted checkout. Run it in your own console.
+Check the source commit, ZIP path and SHA-256, account, local file changes
+and plan digest before confirming. The first signature uses the personal
+Windows key described below. Save the printed `ArchiveReviewSignature`.
+
+To verify, use the same review command with `--archive-review-signature VALUE`
+in place of `--sign-archive-review`. The checkout rechecks the Git and ZIP
+inputs, verifies the local plan and holds the ZIP open during confirmation.
+This proof is specific to the ZIP and local plan. It cannot be exchanged
+for a plan-only signature, a publisher signature or a machine approval.
+Both actions exclude staging and deployment. They leave the running version
+and rollback data in place.
+
 ### Sign a local Tray change plan as the current user
 
 The native updater supports a personal signature on the change plan. This

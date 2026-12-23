@@ -50,6 +50,12 @@ $source = [IO.File]::ReadAllText($path)
         catch { if ($_.Exception.Message -notlike 'Personal plan approval needs*') { throw } }
     }
     $approvalIndex = $source.IndexOf('Invoke-TrayPlanApproval $ReviewedTrayPlanSHA256')
+    $zipReview = @{ReviewedArchive='test.zip'; ReviewedArchiveSHA256=('D'*64)}
+    foreach ($unsafe in @($zipReview, ($opts + $zipReview), ($opts + $zipReview + @{TrayPlanSignature=$signature;Apply=$true}),
+        ($opts + @{SignTrayPlan=$true;ReviewedArchiveSHA256=('D'*64)}))) {
+        try { & $path -InstallDir $missingInstall @unsafe; throw 'Unsafe archive review accepted.' }
+        catch { if ($_.Exception.Message -notlike 'Personal archive review*') { throw } }
+    }
     if ($approvalIndex -le $source.IndexOf('Assert-ReviewedTrayPlan $ReviewedTrayPlanSHA256') -or
         $approvalIndex -le $source.IndexOf('throw $applyRestriction') -or
         $approvalIndex -ge $source.IndexOf('$backupSet = New-UpdateBackup')) { throw 'Unsafe personal approval order.' }
@@ -63,8 +69,15 @@ $source = [IO.File]::ReadAllText($path)
         $signed = Get-TrayPlanProof @values
         if ((Get-TrayPlanProof @values -Signature $signed) -cne $signed) { throw 'Lost personal plan signature.' }
         $release = Get-TrayPlanProof @values -CatalogHash ('D'*64)
+        $zipProof = Get-TrayPlanProof @values -ArchiveHash ('D'*64)
+        if ((Get-TrayPlanProof @values -Signature $zipProof -ArchiveHash ('d'*64)) -cne $zipProof) { throw 'Lost archive approval.' }
         if ((Get-TrayPlanProof @values -Signature $release -CatalogHash ('d'*64)) -cne $release) { throw 'Lost release-bound signature.' }
         foreach ($otherScope in @(
+            @{Signature=$zipProof; ArchiveHash=('E'*64)},
+            @{Signature=$zipProof; CatalogHash=('D'*64)},
+            @{Signature=$zipProof},
+            @{Signature=$signed; ArchiveHash=('D'*64)},
+            @{Signature=$release; ArchiveHash=('D'*64)},
             @{Signature=$release; CatalogHash=('E'*64)},
             @{Signature=$release},
             @{Signature=$signed; CatalogHash=('D'*64)}
