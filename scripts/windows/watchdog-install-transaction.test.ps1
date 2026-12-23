@@ -476,7 +476,7 @@ if ($Once -and (Test-Path -LiteralPath $disableMarker)) { exit 0 }
         $lock = [IO.File]::Open("$safe\restore-config.json",'Open','Read','Read')
         try {
             try { Restore-InstallConfigSet $plan $safe; throw 'Expected the second replacement to fail.' }
-            catch { if ($_.Exception.Message -notmatch 'No pending configuration replacements') { throw } }
+            catch { if ($_.Exception.Message -notlike '*Staged configuration unavailable: config.json.*No pending configuration replacements*') { throw } }
         } finally { $lock.Dispose() }
         Assert-InstallTest ([IO.File]::ReadAllText("$safe\failed-$($names[0])") -ceq 'previous') 'First replacement was not exercised.'
         Assert-InstallTest (-not [IO.Directory]::GetFiles($instance, '*.tmp').Length) 'Partial restore left a sibling configuration behind.'
