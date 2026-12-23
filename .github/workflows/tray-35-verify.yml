@@ -1,0 +1,87 @@
+name: Tray 35 Windows release verification
+on:
+  push:
+    branches: [release/tray-35-verify1]
+
+permissions: {}
+
+jobs:
+  verify:
+    if: >-
+      github.repository_id == '1274438222' && github.repository_owner_id == '124700534' &&
+      github.ref == 'refs/heads/release/tray-35-verify1' && github.ref_protected &&
+      github.event.created && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      attestations: read
+    steps:
+      # No checkout. Do not run code from the candidate or its artifacts.
+      - name: Verify pinned Windows build, test jobs and rollback evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: 792c332b5a1412afa6bc9c207d01be99e8e7210c
+        shell: bash
+        run: |
+          set -euo pipefail
+          api=repos/davidxyuan/devspace
+          test "$GITHUB_SHA" != "$SHA"
+          gh api "$api/branches/release%2Ftray-35-build4" | jq -e --arg sha "$SHA" '
+            .protected == true and .commit.sha == $sha'
+          gh api "$api/actions/runs/51291563017" | jq -e --arg sha "$SHA" '
+            .repository.id == 1274438222 and .head_repository.id == 1274438222 and
+            .head_branch == "release/tray-35-build4" and .head_sha == $sha and .event == "push" and
+            .path == ".github/workflows/oneclick-fresh-windows.yml" and .run_attempt == 1 and
+            .status == "completed" and .conclusion == "success"'
+          gh api "$api/actions/runs/51291563017/attempts/1/jobs" | jq -e --arg sha "$SHA" '
+            .total_count == 4 and ([.jobs[].name] | sort) ==
+              ["attest-oneclick","fresh-oneclick","verify-attestation","verify-upload"] and
+            all(.jobs[]; .head_sha == $sha and .status == "completed" and .conclusion == "success")'
+          gh api "$api/actions/jobs/158443841153" | jq -e --arg sha "$SHA" '
+            .run_id == 51291563003 and .run_attempt == 1 and .head_sha == $sha and
+            .name == "Smoke (windows-latest)" and .status == "completed" and .conclusion == "success" and
+            ([.steps[] | select(.conclusion == "success") | .name] |
+              contains(["Windows Watchdog regression suite","Native Windows update and failed-start rollback"]))'
+          gh api "$api/actions/artifacts/17644328560/zip" > native.zip
+          gh api "$api/actions/artifacts/17646415916/zip" > package.zip
+          sha256sum --strict -c <<'SUMS'
+          91ff246d7fa15b65eba62b9fb92044c30844bbf1de18dcec154f9f67586d0927  native.zip
+          3e540c8e733ef28b0b9d25413b00ec19376343c8ac541c91198e4de6b7bed89f  package.zip
+          SUMS
+          unzip -p native.zip watchdog-native-update/result.json | jq -es --arg sha "$SHA" '
+            length == 1 and (.[0] | .head == $sha and .passed == true and .taskRemoved == true and
+              .legacyBaselineRestored == true and .supervisorRestoredFromBackup == true and
+              .locallyModifiedBackendPreserved == true)'
+          file=DevSpace-OneClick-20261223-090210.zip
+          unzip -p package.zip "$file" > "$file"
+          echo "94863733a232b7fefdd26cc924ba394713b0efe53a904a6c0353327ae155f542  $file" | sha256sum --strict -c -
+          ref=refs/heads/release/tray-35-build4
+          gh attestation verify "$file" --repo davidxyuan/devspace --deny-self-hosted-runners \
+            --source-ref "$ref" --source-digest "$SHA" --signer-digest "$SHA" \
+            --cert-identity "https://github.com/davidxyuan/devspace/.github/workflows/oneclick-fresh-windows.yml@$ref" \
+            --predicate-type https://slsa.dev/provenance/v1 --format json |
+            jq -e 'any(.[] | .verificationResult.signature.certificate;
+              .sourceRepositoryIdentifier == "1274438222" and .sourceRepositoryOwnerIdentifier == "124700534"
+              and .buildTrigger == "push")'
+
+  attest-windows-checks:
+    needs: verify
+    if: needs.verify.result == 'success' && github.ref_protected && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      # A statement about these specific tests only. No device deployment authority.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: DevSpace-OneClick-20261223-090210.zip
+          subject-digest: sha256:94863733a232b7fefdd26cc924ba394713b0efe53a904a6c0353327ae155f542
+          predicate-type: https://github.com/davidxyuan/devspace/attestations/tray-windows-checks/v1
+          predicate: |
+            {"commit":"792c332b5a1412afa6bc9c207d01be99e8e7210c","buildRun":"51291563017","windowsJob":"158443841153","rollbackArtifact":"17644328560","scope":"windows-ci-only"}
+          create-storage-record: false
