@@ -9,6 +9,10 @@ if ($LeaseOnly) {
     $lease = Enter-StackOperation (Join-Path $root "installed-'fixture")
     try { throw 'fixture failure after acquiring lease' } finally { Exit-StackOperation $lease }
 }
+# npm can inherit module locations from PowerShell 7 while this test runs in Windows PowerShell.
+foreach ($module in 'Microsoft.PowerShell.Utility','Microsoft.PowerShell.Security') {
+    Import-Module (Join-Path $PSHOME "Modules\$module\$module.psd1") -ErrorAction Stop
+}
 $path = Join-Path $PSScriptRoot 'update-installed-watchdog-runtime.ps1'
 $missingInstall = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
 foreach ($blankSlug in @('', " `t ")) {
