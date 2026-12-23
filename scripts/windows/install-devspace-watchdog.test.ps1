@@ -73,6 +73,8 @@ foreach ($invalidRepo in @('https://github.com/asimons81/hermes-gpt.git', 'https
 
 $tempRoot = Join-Path $env:TEMP ('devspace-python-probe-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
+# Windows PowerShell expands 8.3 aliases in the resolver's returned paths.
+$tempRoot = [IO.Path]::GetFullPath($tempRoot)
 try {
     $partial = Join-Path $tempRoot 'partial-hermes'
     [void][IO.Directory]::CreateDirectory((Join-Path $partial '.git'))
