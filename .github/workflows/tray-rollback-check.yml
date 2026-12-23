@@ -1,0 +1,35 @@
+name: Tray rollback check
+on:
+  push:
+    branches: [codex/tray35-rollback-check-20261223]
+permissions:
+  contents: read
+jobs:
+  rollback:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Check the transaction on inherited file permissions
+        shell: powershell
+        run: |
+          . ./scripts/windows/watchdog-install-transaction.ps1
+          function Show-FileAccess($stage,$path) {
+            $dacl = (Get-Acl -LiteralPath $path).GetSecurityDescriptorSddlForm('Access')
+            Write-Host "$stage $($dacl -replace 'S-1-5-21-[0-9-]+','LOCAL')"
+          }
+          $fixture = Join-Path $env:TEMP ('tray-' + [guid]::NewGuid().ToString('N'))
+          [void][IO.Directory]::CreateDirectory($fixture)
+          $file = Join-Path $fixture 'config.json'
+          [IO.File]::WriteAllText($file,'{}')
+          Show-FileAccess 'INITIAL' $file
+          $tx = Start-InstallTransaction $fixture @($file) @()
+          Show-FileAccess 'PRE' $file
+          Write-WatchdogAtomicJson $file @{changed=$true}
+          Show-FileAccess 'UPDATED' $file
+          try { Undo-InstallTransaction $tx } catch { Write-Host $_.ScriptStackTrace; throw }
+          Show-FileAccess 'RESTORED' $file
+          Assert-InstallFileAccess $file $tx.files[0].accessSddl
+          if ([IO.File]::ReadAllText($file) -cne '{}') { throw 'Rollback failed' }
