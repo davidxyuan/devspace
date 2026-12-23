@@ -516,15 +516,34 @@ launcher, compares 25 runtime and Setup files (including the Setup form)
 to Git and their extracted copies, and prints the local changes. This preview
 alone cannot run with `--apply`.
 
-### Verify a GitHub build when signing a ZIP review
+### Verify the Tray 35 build and Windows checks before personal approval
 
 From a trusted checkout, add `--verify-github-build` to the ZIP review
 above. Use the full commit and SHA-256 obtained independently from the
 release. Keep this option when signing, checking the signature and applying.
-Only a successful preview reports `verifiedGitHubBuildCommit`. The owner's
-signature binds this commit to the same archive, plan and any verified catalog.
-Changing the commit or omitting verification invalidates that signature.
-Offline content review remains available without this option.
+In this checkout, a preview reports `verifiedGitHubBuildCommit` only after
+both attestations pass. The native updater requires both for signing or
+checking an archive review of this ZIP. The owner signature binds the build
+and the verification run to the archive, account, computer, installation
+receipt, configuration, plan and any verified catalog. Earlier build-only
+signatures cannot authorize that combination. Offline comparison is still
+available. Applying requires a separate interactive confirmation each time.
+
+The protected [verification workflow](https://github.com/davidxyuan/devspace/actions/runs/51300815920)
+on `release/tray-35-verify1` checks the original upload and native rollback
+evidence by digest, the four build jobs, the Windows CI job and original
+provenance without executing the package. A separate job signs the
+`tray-windows-checks/v1` statement for the exact ZIP. The client pins each
+workflow, revision and run attempt independently and checks the statement
+against the build commit, Windows job and rollback artifact. The scope is
+Windows CI only. Both workflows belong to the same repository owner.
+
+This check runs from the reviewed updater checkout. The previously issued
+ZIP still contains its original updater. Do not substitute these new scripts
+in a staged signing directory. A different updater cannot inherit the archive's
+digest or its catalog. The current checkout rejects signing preparation if
+the updater bytes differ. Windows publisher trust, machine authorization,
+rollback and endpoint checks remain in force.
 
 The Windows updater uses a GitHub-signed GitHub CLI in Program Files or
 the user's WinGet links directory. It keeps the executable, ZIP and 16

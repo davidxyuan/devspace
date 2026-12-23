@@ -28,6 +28,34 @@ $ast = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [re
 if ($errors.Count) { throw $errors[0].Message }
 $source = [IO.File]::ReadAllText($path)
 & {
+    # Unit check of fields *after* gh has verified the signature. No deployment.
+    $fn = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-TrayWindowsChecks'}, $true)
+    if (!$fn) { throw 'Windows release evidence validator missing.' }
+    . ([scriptblock]::Create($fn.Extent.Text))
+    $expected = '792c332b5a1412afa6bc9c207d01be99e8e7210c'
+    $claim = @{commit=$expected; buildRun='51291563017'; windowsJob='158443841153'; rollbackArtifact='17644328560'; scope='windows-ci-only'}
+    if (!(Test-TrayWindowsChecks $claim $expected)) { throw 'Expected verified Windows checks.' }
+    if ((Test-TrayWindowsChecks $null $expected) -or (Test-TrayWindowsChecks $claim ('a'*40))) { throw 'Expected candidate mismatch.' }
+    foreach ($k in $claim.Keys) {
+        $copy = $claim.Clone()
+        $copy[$k] = 'other'
+        if (Test-TrayWindowsChecks $copy $expected) { throw "Accepted unrelated Windows evidence for $k." }
+        $copy.Remove($k)
+        if (Test-TrayWindowsChecks $copy $expected) { throw "Missing Windows evidence for $k." }
+    }
+    Write-Host 'PASS: release evidence binds build, Windows job, rollback and verification scope.'
+}
+& {
+    $release = @{ReviewedArchive=$missingInstall; ReviewedArchiveSHA256='94863733A232B7FEFDD26CC924BA394713B0EFE53A904A6C0353327AE155F542'
+        InstallDir=$missingInstall; SourceDir=$missingInstall; TrayOnly=$true; ExpectedMachineSlug='fixture'; ReviewedTrayPlanSHA256=('A'*64)}
+    foreach ($action in @(@{SignTrayPlan=$true}, @{TrayPlanSignature=(('A'*86)+'==')})) {
+        try { & $path @release @action; throw 'Accepted an unverified Tray 35 owner operation.' }
+        catch { if ($_.Exception.Message -notlike 'Signing or accepting this Tray 35 ZIP requires*') { throw } }
+    }
+    if (Test-Path -LiteralPath $missingInstall) { throw 'Release checks created an install directory.' }
+    Write-Host 'PASS: the original Tray 35 ZIP cannot drop the second proof at personal signing or verification.'
+}
+& {
     $workflow = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\..\.github\workflows\oneclick-fresh-windows.yml'))
     $branch = 'release/tray-35-build4'
     if (!$workflow.Contains("github.ref == 'refs/heads/$branch'") -or !$workflow.Contains("github.event_name == 'push'") -or
