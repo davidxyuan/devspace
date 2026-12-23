@@ -75,7 +75,7 @@ jobs:
           }
           $area = Join-Path $env:TEMP ('probe-' + [guid]::NewGuid().ToString('N'))
           [void][IO.Directory]::CreateDirectory($area)
-          try { Get-WatchdogRouterControlDirectory $area -Create } catch { Write-Host $_.Exception.Message }
+          Get-WatchdogRouterControlDirectory $area -Create
           Show-Access "$area\router-control"
           $backup = "$area\configuration-backups\fixture"
           [void][IO.Directory]::CreateDirectory("$backup\payload")
@@ -87,8 +87,14 @@ jobs:
           $plan = @(Get-InstallConfigRestorePlan $spec $backup $area)
           $safe = New-InstallConfigRestoreBackup $plan $area
           Show-Access "$area\$name"
-          try { [void](Restore-InstallConfigSet $plan $safe) } catch { Write-Host $_.Exception.Message }
+          [void](Restore-InstallConfigSet $plan $safe)
+          Assert-InstallFileAccess "$area\$name" $plan[0].accessSddl
           Get-ChildItem -LiteralPath $safe -File | ForEach-Object { Show-Access $_.FullName }
+      - name: Check legacy rollback and Router exit before packaging
+        shell: powershell
+        run: |
+          & ./scripts/windows/watchdog-install-transaction.test.ps1
+          & ./scripts/windows/watchdog-router-close.test.ps1
   all-checks:
     runs-on: windows-latest
     timeout-minutes: 15
