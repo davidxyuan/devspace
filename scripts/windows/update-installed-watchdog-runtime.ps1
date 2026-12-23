@@ -27,10 +27,6 @@ $signing = $PSBoundParameters.ContainsKey('SignTrayCatalogWith') -or $PSBoundPar
 $approving = $PSBoundParameters.ContainsKey('ApproveTrayCatalogSHA256')
 $verifyPlan = $PSBoundParameters.ContainsKey('TrayPlanSignature')
 $archiveReview = $PSBoundParameters.ContainsKey('ReviewedArchive') -or $PSBoundParameters.ContainsKey('ReviewedArchiveSHA256')
-$tray35Zip = '94863733a232b7fefdd26cc924ba394713b0efe53a904a6c0353327ae155f542'
-if ($ReviewedArchiveSHA256 -ieq $tray35Zip -and ($SignTrayPlan -or $verifyPlan) -and !$GitHubBuildCommit) {
-    throw 'Signing or accepting this Tray 35 ZIP requires GitHub build and Windows checks.'
-}
 if ($VerifyBuildOnly -or $PSBoundParameters.ContainsKey('GitHubBuildCommit')) {
     if ($GitHubBuildCommit -cnotmatch '\A[0-9a-f]{40}\z' -or !$ReviewedArchive -or
         $ReviewedArchiveSHA256 -notmatch '\A[a-f0-9]{64}\z' -or
@@ -42,6 +38,9 @@ if (!$VerifyBuildOnly -and ($archiveReview -or $ApproveArchive) -and ([bool]$App
     ($Apply -and (!$verifyPlan -or $SignTrayPlan)) -or !($SignTrayPlan -or $verifyPlan) -or !$ReviewedArchive -or
     $ReviewedArchiveSHA256 -notmatch '\A[a-fA-F0-9]{64}\z')) {
     throw 'Personal archive review requires the ZIP and digest. Applying requires ApproveArchive and a prior signature.'
+}
+if ($archiveReview -and ($SignTrayPlan -or $verifyPlan) -and !$GitHubBuildCommit) {
+    throw 'Signing or accepting this Tray 35 ZIP requires GitHub build and Windows checks.'
 }
 if ($SignTrayPlan -or $verifyPlan) {
     if (!$TrayOnly -or !$ExpectedMachineSlug -or !$ReviewedTrayPlanSHA256 -or $AllowHermesBusyTransport -or
@@ -117,8 +116,8 @@ function Get-TrayPlanProof([Security.Cryptography.CngKey]$Key, [string]$PlanHash
     if ($BuildCommit) {
         if (!$ArchiveHash -or $BuildCommit -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid GitHub build approval.' }
         # Never reuse a build-only signature for a release with the second verification.
-        $fields += @('DevSpace.GitHub.OneClick.release/tray-35-build4.v1', $BuildCommit,
-            'WindowsChecks.v1', '9bab87283d01aae9a34f45eeae6259103f67cfce', '51300815920/attempts/1')
+        $fields += @('DevSpace.GitHub.OneClick.release/tray-35-build5.v1', $BuildCommit,
+            'WindowsChecks.v1', 'ceecd0b91b5051e6b479344b8e7d48d5b5140ddd', 'attempts/1')
     }
     $message = [Text.Encoding]::UTF8.GetBytes(($fields -join [char]0))
     $signer = [Security.Cryptography.ECDsaCng]::new($Key)
@@ -312,18 +311,15 @@ function Assert-TrayArchive([string]$Path, [string]$ExpectedHash, [string]$Direc
     } finally { $zip.Dispose() }
 }
 
-function Test-TrayWindowsChecks($Claim, [string]$Commit) {
+function Test-TrayWindowsChecks($Claim, [string]$Commit, [string]$BuildRun) {
     return ($Claim.commit -is [string] -and $Claim.commit -ceq $Commit -and
-        $Claim.buildRun -is [string] -and $Claim.buildRun -ceq '51291563017' -and
-        $Claim.windowsJob -is [string] -and $Claim.windowsJob -ceq '158443841153' -and
-        $Claim.rollbackArtifact -is [string] -and $Claim.rollbackArtifact -ceq '17644328560' -and
+        $Claim.buildRun -is [string] -and $BuildRun -cmatch '\A[1-9][0-9]{0,19}\z' -and $Claim.buildRun -ceq $BuildRun -and
+        $Claim.windowsJob -is [string] -and $Claim.windowsJob -cmatch '\A[1-9][0-9]{0,19}\z' -and
+        $Claim.rollbackArtifact -is [string] -and $Claim.rollbackArtifact -cmatch '\A[1-9][0-9]{0,19}\z' -and
         $Claim.scope -is [string] -and $Claim.scope -ceq 'windows-ci-only')
 }
 
 function Assert-GitHubTrayBuild([string]$Path, [string]$Digest, [string]$Commit, $Handles) {
-    if ($Commit -cne '792c332b5a1412afa6bc9c207d01be99e8e7210c' -or $Digest -ine $tray35Zip) {
-        throw 'Expected the exact Tray 35 Windows release candidate.'
-    }
     # The caller holds the ZIP open for reading through consent and the transaction.
     # Never resolve an executable, trust root or verifier policy from the package.
     $gh = Join-Path $env:ProgramFiles 'GitHub CLI\gh.exe'
@@ -346,11 +342,12 @@ function Assert-GitHubTrayBuild([string]$Path, [string]$Digest, [string]$Commit,
     $repo = 'davidxyuan/devspace'
     # Each proof must have its own pinned workflow, repository, revision and run.
     $policies = @(
-        @{ref='refs/heads/release/tray-35-build4'; revision=$Commit; workflow='oneclick-fresh-windows.yml'
-          run='51291563017'; type='https://slsa.dev/provenance/v1'; checkWindows=$false},
-        @{ref='refs/heads/release/tray-35-verify1'; revision='9bab87283d01aae9a34f45eeae6259103f67cfce'; workflow='tray-35-verify.yml'
-          run='51300815920'; type="https://github.com/$repo/attestations/tray-windows-checks/v1"; checkWindows=$true}
+        @{ref='refs/heads/release/tray-35-build5'; revision=$Commit; workflow='oneclick-fresh-windows.yml'
+          type='https://slsa.dev/provenance/v1'; checkWindows=$false},
+        @{ref='refs/heads/release/tray-35-verify2'; revision='ceecd0b91b5051e6b479344b8e7d48d5b5140ddd'; workflow='tray-35-verify.yml'
+          type="https://github.com/$repo/attestations/tray-windows-checks/v1"; checkWindows=$true}
     )
+    $buildRun = $null
     foreach ($policy in $policies) {
         $identity = "https://github.com/$repo/.github/workflows/$($policy.workflow)@$($policy.ref)"
         $options = @('attestation','verify',[IO.Path]::GetFullPath($Path),'--repo',$repo,
@@ -363,14 +360,16 @@ function Assert-GitHubTrayBuild([string]$Path, [string]$Digest, [string]$Commit,
             $result = $attestation.verificationResult
             $cert = $result.signature.certificate
             $statement = $result.statement
+            $run = [regex]::Match([string]$cert.runInvocationURI, '\Ahttps://github\.com/davidxyuan/devspace/actions/runs/([1-9][0-9]{0,19})/attempts/1\z')
             if ($cert.sourceRepositoryIdentifier -ceq '1274438222' -and $cert.sourceRepositoryOwnerIdentifier -ceq '124700534' -and
                 $cert.buildConfigURI -ceq $identity -and $cert.buildTrigger -ceq 'push' -and
-                $cert.runInvocationURI -ceq "https://github.com/$repo/actions/runs/$($policy.run)/attempts/1" -and
+                $run.Success -and $run.Groups[1].Value -cne $buildRun -and
                 $cert.sourceRepositoryDigest -ceq $policy.revision -and $cert.buildSignerDigest -ceq $policy.revision -and
                 $cert.runnerEnvironment -ceq 'github-hosted' -and $result.verifiedTimestamps -and
                 $statement.predicateType -ceq $policy.type -and $statement.subject.Count -eq 1 -and
                 $statement.subject[0].digest.sha256 -ieq $Digest -and
-                (!$policy.checkWindows -or (Test-TrayWindowsChecks $statement.predicate $Commit))) {
+                (!$policy.checkWindows -or (Test-TrayWindowsChecks $statement.predicate $Commit $buildRun))) {
+                if (!$policy.checkWindows) { $buildRun = $run.Groups[1].Value }
                 $accepted = $true
                 break
             }
@@ -419,7 +418,7 @@ if ($archiveReview) {
     Assert-TrayArchive $ReviewedArchive $ReviewedArchiveSHA256 $SourceDir $catalogNames $releaseHandles
     if ($GitHubBuildCommit) {
         $verifiedBuildCommit = Assert-GitHubTrayBuild $ReviewedArchive $ReviewedArchiveSHA256 $GitHubBuildCommit $releaseHandles
-        Write-Host "Verified GitHub build $verifiedBuildCommit and Windows checks 51300815920. Device authorization is separate."
+        Write-Host "Verified GitHub build $verifiedBuildCommit and the separate Windows checks. Device authorization is separate."
     }
     Write-Host "Archive: $ReviewedArchive"
 }

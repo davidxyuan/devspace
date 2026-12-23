@@ -524,38 +524,38 @@ release. Keep this option when signing, checking the signature and applying.
 In this checkout, a preview reports `verifiedGitHubBuildCommit` only after
 both attestations pass. The native updater requires both for signing or
 checking an archive review of this ZIP. The owner signature binds the build
-and the verification run to the archive, account, computer, installation
+and the pinned verifier to the archive, account, computer, installation
 receipt, configuration, plan and any verified catalog. Earlier build-only
 signatures cannot authorize that combination. Offline comparison is still
 available. Applying requires a separate interactive confirmation each time.
 
-The protected [verification workflow](https://github.com/davidxyuan/devspace/actions/runs/51300815920)
-on `release/tray-35-verify1` checks the original upload and native rollback
-evidence by digest, the four build jobs, the Windows CI job and original
-provenance without executing the package. A separate job signs the
-`tray-windows-checks/v1` statement for the exact ZIP. The client pins each
-workflow, revision and run attempt independently and checks the statement
-against the build commit, Windows job and rollback artifact. The scope is
-Windows CI only. Both workflows belong to the same repository owner.
+The updater pins the verification workflow revision before packaging.
+It uses the reviewed ZIP digest and full build commit supplied from outside
+the package. The protected `release/tray-35-verify2` branch must be created
+at the pinned revision after the build and Windows CI pass. Its read-only
+job checks the protected build branch, direct parent, upload digests,
+four packaging jobs, Windows test job, rollback evidence and provenance.
+The isolated signing job issues a `tray-windows-checks/v1` statement for the
+same ZIP. The updater checks both workflow identities, first attempts,
+revisions and matching build run. The final Windows job checks that the
+updater in the archive matches source and runs its read-only verification.
 
-This check runs from the reviewed updater checkout. The previously issued
-ZIP still contains its original updater. Do not substitute these new scripts
-in a staged signing directory. A different updater cannot inherit the archive's
-digest or its catalog. The current checkout rejects signing preparation if
-the updater bytes differ. Windows publisher trust, machine authorization,
-rollback and endpoint checks remain in force.
+Both workflows are managed by the same repository owner. Their scope is
+Windows CI. Publisher trust and device authorization remain separate.
+No personal signing keys, computer identifiers or local configuration
+are sent to GitHub by this verification.
 
 The Windows updater uses a GitHub-signed GitHub CLI in Program Files or
 the user's WinGet links directory. It keeps the executable, ZIP and 16
 transaction files open while verifying. It checks GitHub Actions provenance
 against the repository and owner IDs, One-Click workflow on
-`release/tray-35-build4`, push event, hosted runner, source and signer revisions
+`release/tray-35-build5`, push event, hosted runner, source and signer revisions
 and single ZIP hash. This candidate has its own signature scope.
 GitHub receives a query for the digest. The updater does not upload the ZIP.
 Missing or invalid evidence stops the requested operation before consent.
 
 **One-Click Fresh Windows** runs on creation of the protected branch
-`release/tray-35-build4` in `davidxyuan/devspace`. Its rules must prevent further
+`release/tray-35-build5` in `davidxyuan/devspace`. Its rules must prevent further
 updates, deletion and force pushes. Review the actual branch rules
 and the workflow at the selected commit. The protection flag alone cannot
 prove independent review. The workflow tests the locked ZIP and checks the
@@ -665,7 +665,8 @@ trust, edits policy or changes endpoint protection.
 
 Two ZIPs can produce the same Tray-only plan when the installer or other
 files outside that plan change. To record exactly which ZIP you reviewed,
-add `--sign-archive-review` and `--expected-machine-slug SLUG` to the Node
+add `--verify-github-build`, `--sign-archive-review` and
+`--expected-machine-slug SLUG` to the Node
 archive review from the trusted checkout. Run it in your own console.
 Check the source commit, ZIP path and SHA-256, account, local file changes
 and plan digest before confirming. The first signature uses the personal

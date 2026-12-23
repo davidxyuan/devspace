@@ -3,7 +3,7 @@ name: One-Click Fresh Windows
 on:
   push:
     branches:
-      - release/tray-35-build4
+      - release/tray-35-build5
 
 permissions:
   contents: read
@@ -17,7 +17,7 @@ jobs:
     if: >-
       github.event_name == 'push' && github.event.created &&
       github.repository == 'davidxyuan/devspace' && github.repository_id == '1274438222' &&
-      github.ref == 'refs/heads/release/tray-35-build4' && github.ref_protected
+      github.ref == 'refs/heads/release/tray-35-build5' && github.ref_protected
     runs-on: windows-latest
     timeout-minutes: 30
     outputs:
@@ -173,7 +173,7 @@ jobs:
     needs: [fresh-oneclick, verify-upload]
     if: >-
       needs.verify-upload.result == 'success' && github.event_name == 'push' && github.event.created &&
-      github.ref_protected && github.ref == 'refs/heads/release/tray-35-build4' && github.repository_id == '1274438222'
+      github.ref_protected && github.ref == 'refs/heads/release/tray-35-build5' && github.repository_id == '1274438222'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -204,7 +204,7 @@ jobs:
           artifact-ids: ${{ needs.fresh-oneclick.outputs.artifact_id }}
           merge-multiple: true
           path: ${{ runner.temp }}/published
-      - name: Check the published ZIP with the Windows updater
+      - name: Verify published provenance on Windows before the separate checks
         shell: powershell
         env:
           GH_TOKEN: ${{ github.token }}
@@ -215,5 +215,8 @@ jobs:
           if ((Get-FileHash -LiteralPath $zip).Hash -ine $env:ZIP_SHA256) { throw 'Download changed.' }
           $root = Join-Path $env:RUNNER_TEMP 'verify-published'
           Expand-Archive -LiteralPath $zip -DestinationPath $root
-          $verified = & .\scripts\windows\update-installed-watchdog-runtime.ps1 -VerifyBuildOnly -SourceDir "$root\package\scripts\windows" -ReviewedArchive $zip -ReviewedArchiveSHA256 $env:ZIP_SHA256 -GitHubBuildCommit $env:GITHUB_SHA
-          if ($verified -cne $env:GITHUB_SHA) { throw 'Published build proof does not match this commit.' }
+          $packed = Join-Path $root 'package\scripts\windows\update-installed-watchdog-runtime.ps1'
+          if ((Get-FileHash $packed).Hash -ne (Get-FileHash 'scripts/windows/update-installed-watchdog-runtime.ps1').Hash) { throw 'Unexpected updater.' }
+          $identity = "https://github.com/$env:GITHUB_REPOSITORY/.github/workflows/oneclick-fresh-windows.yml@$env:GITHUB_REF"
+          gh attestation verify $zip --repo $env:GITHUB_REPOSITORY --deny-self-hosted-runners --cert-identity $identity --source-ref $env:GITHUB_REF --source-digest $env:GITHUB_SHA --signer-digest $env:GITHUB_SHA --predicate-type https://slsa.dev/provenance/v1
+          if ($LASTEXITCODE) { throw 'Published build proof does not match this commit.' }

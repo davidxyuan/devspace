@@ -220,8 +220,10 @@ try {
   assert.throws(() => parseArgs([...tray, github]), /GitHub build/);
   assert.throws(() => parseArgs([...personalReview, github, github]), /Duplicate/);
   const proof = ["--archive-review-signature", Buffer.alloc(64).toString("base64")];
-  assert.equal(parseArgs([...personalReview, sign]).signReview, true);
-  assert.equal(parseArgs([...personalReview, ...proof]).reviewSignature, proof[1]);
+  assert.throws(() => parseArgs([...personalReview, sign]), /requires --verify-github-build/);
+  assert.throws(() => parseArgs([...personalReview, ...proof]), /requires --verify-github-build/);
+  assert.equal(parseArgs([...personalReview, github, sign]).signReview, true);
+  assert.equal(parseArgs([...personalReview, github, ...proof]).reviewSignature, proof[1]);
   for (const invalid of [[...tray, sign], [...personalReview, sign, ...proof],
     [...personalReview, sign, "--apply"], [...personalReview, ...proof, "--apply"],
     [...personalReview, sign, ...stage], [...personalReview, sign, "--allow-hermes-busy"],
@@ -235,11 +237,12 @@ try {
   const consent = ["--approve-tray-catalog-sha256", "C".repeat(64), "--reviewed-tray-plan-sha256", "A".repeat(64)];
   const reviewedApply = [...personalReview, ...proof, "--apply", ...consent.slice(2)];
   assert.equal(parseArgs([...reviewedApply, github]).verifyGitHubBuild, true);
-  assert.equal(parseArgs(reviewedApply).reviewedPlan, consent[3]);
-  assert.equal(parseArgs([...reviewedApply, ...consent.slice(0, 2)]).approveCatalog, consent[1]);
+  assert.throws(() => parseArgs(reviewedApply), /requires --verify-github-build/);
+  assert.equal(parseArgs([...reviewedApply, github]).reviewedPlan, consent[3]);
+  assert.equal(parseArgs([...reviewedApply, github, ...consent.slice(0, 2)]).approveCatalog, consent[1]);
   for (const bad of [[...reviewedApply, ...stage], [...reviewedApply, sign], [...reviewedApply, "--allow-hermes-busy"],
     [...reviewedApply.slice(0, -1), "wrong"], [...personalReview, "--apply", ...consent],
-    [...personalReview, ...proof, ...consent.slice(2)]]) assert.throws(() => parseArgs(bad));
+    [...personalReview, ...proof, ...consent.slice(2)]]) assert.throws(() => parseArgs([...bad, github]));
   for (const invalid of [[...tray], [...requiredPaths, "--apply"], [...tray, "--apply", "--allow-hermes-busy"]]) {
     assert.throws(() => parseArgs([...invalid, ...consent]), /Owner approval/);
   }

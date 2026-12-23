@@ -277,6 +277,9 @@ function parseArgs(argv) {
       throw new Error("Personal archive review requires a Tray-only ZIP and machine slug. Apply requires a prior signature and an explicit reviewed plan.");
     }
   }
+  if ((args.signReview || args.reviewSignature) && !args.verifyGitHubBuild) {
+    throw new Error("Personal archive review requires --verify-github-build for both GitHub checks.");
+  }
   if (args.approveCatalog || (args.reviewedPlan && !useReview)) {
     if (!args.trayOnly || !args.apply || !args.expectedMachineSlug || args.allowHermesBusy ||
         !/^[a-f0-9]{64}$/i.test(args.approveCatalog) || !/^[a-f0-9]{64}$/i.test(args.reviewedPlan)) {
