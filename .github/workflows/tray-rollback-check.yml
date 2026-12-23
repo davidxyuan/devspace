@@ -11,7 +11,7 @@ jobs:
       matrix:
         node: [22, 24]
     runs-on: windows-latest
-    timeout-minutes: 8
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -22,18 +22,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
-      - name: Exercise the normal Windows sequence through component updates
-        shell: powershell
-        run: |
-          $checks = (Get-Content package.json -Raw | ConvertFrom-Json).scripts.'test:windows-watchdog' -split ' && '
-          foreach ($check in $checks) {
-            $exe, $parameters = $check -split ' '
-            if ($exe -notin 'node','powershell.exe') { throw "Unexpected test launcher $exe" }
-            Write-Host $check
-            & $exe $parameters
-            if ($LASTEXITCODE) { throw "Failed $check" }
-            if ($check -like '*stack-component-action.e2e.test.cjs') { break }
-          }
+      - run: npm run test:windows-watchdog
       - name: Identify the last fixture phase
         if: failure()
         shell: powershell

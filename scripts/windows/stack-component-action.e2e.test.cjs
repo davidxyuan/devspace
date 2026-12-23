@@ -38,8 +38,7 @@ function request(base, route, { method = "GET", body, token, headers = {} } = {}
       res.setEncoding("utf8"); res.on("data", chunk => { text += chunk; });
       res.on("end", () => { let data; try { data = JSON.parse(text); } catch {} resolve({ status: res.statusCode, text, data }); });
     });
-    if (method === "POST" || route === "/") console.log("fixture start", method, route, target.port);
-    req.setTimeout(10000, () => req.destroy(new Error("fixture HTTP timeout: " + method + " " + route + " socket=" + req.socket?.localPort + " reused=" + req.reusedSocket)));
+    req.setTimeout(10000, () => req.destroy(new Error("fixture HTTP timeout: " + method + " " + route)));
     req.on("error", reject); req.end(encoded);
   });
 }
