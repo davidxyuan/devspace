@@ -2554,7 +2554,9 @@ function Get-WatchdogRouterControlDirectory([string]$StateDir, [switch]$Create) 
         if ($PSVersionTable.PSEdition -eq 'Desktop') { $dir.Create($security) }
         else { [IO.FileSystemAclExtensions]::Create($dir, $security) }
     }
-    $actual = Get-Acl -LiteralPath $path -ErrorAction Stop
+    # A Node parent may pass the other PowerShell edition's module path.
+    $actual = if ($PSVersionTable.PSEdition -eq 'Desktop') { $dir.GetAccessControl() }
+              else { [IO.FileSystemAclExtensions]::GetAccessControl($dir) }
     if (([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) -or
         $actual.GetOwner([Security.Principal.SecurityIdentifier]) -ne $account -or
         $actual.GetSecurityDescriptorSddlForm('Access') -cne $security.GetSecurityDescriptorSddlForm('Access')) {

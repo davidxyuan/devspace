@@ -16,6 +16,7 @@ try {
     $config = [pscustomobject]@{nodePath=$node; routerPath=$path; routerPort=$port; configPath=$configPath; stateDir=$area; machineSlug='test-router'; port=1}
     [IO.File]::WriteAllText($configPath, ($config|ConvertTo-Json), [Text.UTF8Encoding]::new($false))
     $control = Get-WatchdogRouterControlDirectory $area -Create
+    Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
     $owner = (Get-Acl -LiteralPath $control).GetOwner([Security.Principal.SecurityIdentifier])
     if ($owner -ne [Security.Principal.WindowsIdentity]::GetCurrent().User) { throw 'Router control owner is not the current account.' }
     $child = Start-Process -WindowStyle Hidden -FilePath $node -ArgumentList ('"'+$path+'" "'+$configPath+'" --managed-shutdown') -WorkingDirectory $area -RedirectStandardOutput "$area/stdout.log" -RedirectStandardError "$area/stderr.log" -PassThru
