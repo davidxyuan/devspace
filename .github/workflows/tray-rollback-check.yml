@@ -5,6 +5,23 @@ on:
 permissions:
   contents: read
 jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: a26961b72f24f5a3d3c84565a624234b4eeba603
+          path: .native-baseline
+          sparse-checkout: scripts/windows
+          persist-credentials: false
+      - name: Update and recover an isolated Windows installation
+        shell: powershell
+        run: |
+          & scripts/windows/watchdog-native-update.test.ps1 -BaselineDirectory "$env:GITHUB_WORKSPACE\.native-baseline\scripts\windows" -WorkRoot "$env:RUNNER_TEMP\watchdog-native-update"
   rollback:
     runs-on: windows-latest
     timeout-minutes: 15
