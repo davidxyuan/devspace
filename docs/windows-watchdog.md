@@ -619,10 +619,13 @@ the proof. Signing and staging cannot apply changes.
 
 On an eligible installation, repeat the verification command with the original
 `--archive-review-signature VALUE`, adding `--reviewed-tray-plan-sha256 PLAN`
-and `--apply`. Use the plan digest you reviewed before signing. The native
-updater asks for interactive confirmation on the target computer. It checks
-the signature against the current account, installation and exact archive
-before backup or downtime. The update uses the usual Tray transaction and
+and `--apply`. Use the plan digest you reviewed before signing. Before asking
+you to confirm, the native updater verifies the signature against the current
+account, installation and exact archive and displays the file changes. It
+waits without locking other maintenance operations. After confirmation it
+acquires the update lock, repeats the checks and stops before backup if the
+plan, receipt, settings, login entry, task or Router identity changed.
+The update uses the usual Tray transaction and
 rollback. It never changes the Router or enables an old login entry.
 
 The same release rules apply. Where a signed catalog is required, it must

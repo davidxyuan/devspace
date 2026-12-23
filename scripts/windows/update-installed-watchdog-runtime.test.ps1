@@ -34,6 +34,14 @@ $source = [IO.File]::ReadAllText($path)
     if (Test-Path -LiteralPath $missingInstall) { throw 'Owner argument validation created a directory.' }
     $publisher = $source.IndexOf('Assert-UpdateCatalog $PSScriptRoot $catalogNames')
     $consent = $source.IndexOf('Confirm-TrayOwnerAction "APPROVE $computer"')
+    $proof = $source.IndexOf('Invoke-TrayPlanApproval $ReviewedTrayPlanSHA256')
+    $review = $source.IndexOf('. $readUpdatePlan')
+    $lockedReview = $source.IndexOf('. $readUpdatePlan 6>$null')
+    if ($proof -lt 0 -or $proof -ge $review -or $review -ge $consent -or
+        $lockedReview -le $source.IndexOf('$lease = Enter-StackOperation') -or
+        $lockedReview -ge $source.IndexOf('$backupSet = New-UpdateBackup')) {
+        throw 'Verify the actual target, plan and proof before owner consent and again under the lease.'
+    }
     if ($publisher -lt 0 -or $consent -le $publisher -or $consent -ge $source.IndexOf('$lease = Enter-StackOperation') -or
         $source.IndexOf('Assert-ReviewedTrayPlan $ReviewedTrayPlanSHA256') -ge $source.IndexOf('$backupSet = New-UpdateBackup')) {
         throw 'Owner approval must follow signed release verification, with a plan check before backup.'
@@ -980,6 +988,56 @@ try {
     $env:DEVSPACE_STACK_JOB_ID = $null
     $gateInstall = Join-Path $gateRoot "installed-'fixture"
     [void][IO.Directory]::CreateDirectory($gateInstall)
+    & {
+        # Only exercise the confirmation boundary. No installer, live key, or runtime changes.
+        . (Join-Path $PSScriptRoot 'watchdog-control-core.ps1')
+        $start = $source.IndexOf('$confirmUpdate = $Apply')
+        $end = $source.IndexOf('if ($SignTrayPlan) { return }', $start)
+        $confirm = [scriptblock]::Create($source.Substring($start, $end - $start))
+        $InstallDir = $gateInstall
+        $Apply = $ApproveArchive = $true
+        $preflight = @{services=@{router=@{pid=42; processStartTicks=123}}}
+        $changes = @('fixture.txt')
+        $receipt = Join-Path $InstallDir 'receipt.txt'
+        $readUpdatePlan = {
+            $checks++
+            if ((Test-StackOperationBusy $InstallDir) -ne ($checks -eq 2)) { throw 'Incorrect verification lease.' }
+            $plannedRecordHash = Get-WatchdogFileSha256 $receipt
+            [void](Get-TrayPlanProof $key ('A'*64) $plannedRecordHash ('B'*64) $proof)
+        }
+        function Confirm-TrayOwnerAction($Phrase) {
+            if ($checks -ne 1 -or (Test-StackOperationBusy $InstallDir)) { throw 'Unexpected confirmation timing.' }
+            $events.Add($Phrase)
+            if ($case -eq 'cancel') { throw 'Cancelled.' }
+            if ($case -eq 'receipt') { [IO.File]::WriteAllText($receipt, 'edited') }
+            if ($case -eq 'router') { $preflight.services.router.processStartTicks++ }
+        }
+        $fn = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-TrayPlanProof'}, $true)
+        . ([scriptblock]::Create($fn.Extent.Text))
+        $key = [Security.Cryptography.CngKey]::Create([Security.Cryptography.CngAlgorithm]::ECDsaP256)
+        try {
+            foreach ($case in 'invalid','cancel','receipt','router','unchanged') {
+                $lease = $failure = $null
+                $checks = 0
+                $events = [Collections.Generic.List[string]]::new()
+                [IO.File]::WriteAllText($receipt, 'original')
+                $proof = Get-TrayPlanProof $key ('A'*64) (Get-WatchdogFileSha256 $receipt) ('B'*64)
+                if ($case -eq 'invalid') { [IO.File]::WriteAllText($receipt, 'mismatch') }
+                try { . $confirm 6>$null }
+                catch { $failure = $_.Exception.Message }
+                finally { if ($lease) { Exit-StackOperation $lease } }
+                $expected = switch ($case) {
+                    'cancel' { 'Cancelled.' }
+                    'router' { 'Tray installation changed during confirmation.*' }
+                    'unchanged' { '' }
+                    default { 'Personal Tray approval does not match*' }
+                }
+                if ([string]$failure -notlike $expected -or $events.Count -ne [int]($case -ne 'invalid') -or
+                    $checks -ne (1 + [int]($case -notin 'invalid','cancel'))) { throw "Confirmation case $case failed: $failure" }
+            }
+        } finally { $key.Dispose() }
+        Write-Host 'PASS: verify before confirmation, wait outside lease, reject cancellation and changed receipt or Router.'
+    }
     $securityPredicate = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-UpdateKasperskyEndpointSecurity'}, $true)
     . ([scriptblock]::Create($securityPredicate.Extent.Text))
     $restricted = Test-UpdateKasperskyEndpointSecurity

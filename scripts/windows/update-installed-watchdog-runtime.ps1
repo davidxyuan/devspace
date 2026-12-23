@@ -326,14 +326,6 @@ if ($archiveReview) {
     Assert-TrayArchive $ReviewedArchive $ReviewedArchiveSHA256 $SourceDir $catalogNames $releaseHandles
     Write-Host "Archive: $ReviewedArchive"
 }
-if ($Apply -and ($approving -or $ApproveArchive)) {
-    $computer = [Environment]::MachineName
-    Write-Host "Tray only on $computer ($ExpectedMachineSlug) in $InstallDir"
-    if ($approving) { Write-Host "Signed catalog $ApproveTrayCatalogSHA256" }
-    if ($ApproveArchive) { Write-Host "ZIP SHA-256 $ReviewedArchiveSHA256" }
-    Write-Host "Reviewed plan $ReviewedTrayPlanSHA256"
-    Confirm-TrayOwnerAction "APPROVE $computer"
-}
 foreach ($name in @('watchdog-control-core.ps1','watchdog-install-transaction.ps1','stack-operation.ps1','devspace-watchdog-bootstrap.ps1')) {
     $required = Join-Path $SourceDir $name
     if (-not [IO.File]::Exists($required)) { throw "Update source is incomplete: $required" }
@@ -627,13 +619,8 @@ function Get-UpdateStableHealth([int]$Attempts = 8, [int]$DelayMilliseconds = 75
     throw 'Watchdog services did not remain healthy for two consecutive preflight checks.'
 }
 
-if ($Apply) {
-    if ([IO.File]::Exists((Join-Path $InstallDir 'stack-management\node-runtime-update.lock'))) {
-        throw 'An older Node runtime update is running or needs recovery; inspect its lock and backup before continuing.'
-    }
-    # Hold the shared lease while reading the plan, taking backups and recovering.
-    $lease = Enter-StackOperation $InstallDir
-}
+# Read in the transaction's scope so backup and recovery use the locked snapshot.
+$readUpdatePlan = {
 if (-not [IO.File]::Exists($configPath) -or -not [IO.File]::Exists($recordPath)) { throw 'This updater requires an existing verified Watchdog Tray installation.' }
 foreach ($name in $allFiles) {
     $source = Join-Path $SourceDir $name
@@ -739,8 +726,43 @@ if ($SignTrayPlan -or $verifyPlan) {
     }
     Write-Host "Account $([Security.Principal.WindowsIdentity]::GetCurrent().Name). Receipt $plannedRecordHash. Configuration $plannedConfigHash."
     Invoke-TrayPlanApproval $ReviewedTrayPlanSHA256 $plannedRecordHash $plannedConfigHash $TrayPlanSignature -CatalogHash $verifiedCatalogHash -ArchiveHash $ReviewedArchiveSHA256
-    if ($SignTrayPlan) { return }
 }
+}
+
+# Wait for the owner without holding the operation lease. Never apply the unlocked snapshot.
+$confirmUpdate = $Apply -and ($approving -or $ApproveArchive)
+if ($confirmUpdate) {
+    . $readUpdatePlan
+    if (!$changes.Count) { throw 'No Tray changes to approve.' }
+    $approvedRecord = $plannedRecordHash
+    $approvedConfig = $plannedConfigHash
+    $approvedLogin = $plannedLogin
+    $approvedTask = $previousSupervisorTaskXml
+    $approvedRouter = Get-WatchdogTransportIdentity $preflight.services.router
+    $computer = [Environment]::MachineName
+    Write-Host "Tray only on $computer ($ExpectedMachineSlug) in $InstallDir"
+    if ($approving) { Write-Host "Signed catalog $ApproveTrayCatalogSHA256" }
+    if ($ApproveArchive) { Write-Host "ZIP SHA-256 $ReviewedArchiveSHA256" }
+    Write-Host "Reviewed plan $ReviewedTrayPlanSHA256"
+    Confirm-TrayOwnerAction "APPROVE $computer"
+}
+if ($Apply) {
+    if ([IO.File]::Exists((Join-Path $InstallDir 'stack-management\node-runtime-update.lock'))) {
+        throw 'An older Node runtime update is running or needs recovery; inspect its lock and backup before continuing.'
+    }
+    $lease = Enter-StackOperation $InstallDir
+}
+if ($confirmUpdate) {
+    . $readUpdatePlan 6>$null
+    if ($approvedRecord -cne $plannedRecordHash -or $approvedConfig -cne $plannedConfigHash -or
+        ![object]::Equals($approvedLogin,$plannedLogin) -or $approvedTask -cne $previousSupervisorTaskXml -or
+        $approvedRouter -cne (Get-WatchdogTransportIdentity $preflight.services.router)) {
+        throw 'Tray installation changed during confirmation. Review the current installation again.'
+    }
+} else {
+    . $readUpdatePlan
+}
+if ($SignTrayPlan) { return }
 if (-not $changes.Count) {
     if ($TrayOnly) { Write-Host 'Tray files already match. Backend updates excluded.' }
     else { Write-Host 'Installed Watchdog runtime already matches this source.' }
