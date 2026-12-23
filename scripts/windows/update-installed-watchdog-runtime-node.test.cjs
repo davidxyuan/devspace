@@ -229,6 +229,12 @@ try {
   assert.throws(() => parseArgs([...requiredPaths, "--tray-only", ...review, ...stage]), /expected-machine-slug/);
   assert.equal(parseArgs([...tray, ...review, ...stage]).stageSigning, stage[1]);
   const consent = ["--approve-tray-catalog-sha256", "C".repeat(64), "--reviewed-tray-plan-sha256", "A".repeat(64)];
+  const reviewedApply = [...personalReview, ...proof, "--apply", ...consent.slice(2)];
+  assert.equal(parseArgs(reviewedApply).reviewedPlan, consent[3]);
+  assert.equal(parseArgs([...reviewedApply, ...consent.slice(0, 2)]).approveCatalog, consent[1]);
+  for (const bad of [[...reviewedApply, ...stage], [...reviewedApply, sign], [...reviewedApply, "--allow-hermes-busy"],
+    [...reviewedApply.slice(0, -1), "wrong"], [...personalReview, "--apply", ...consent],
+    [...personalReview, ...proof, ...consent.slice(2)]]) assert.throws(() => parseArgs(bad));
   for (const invalid of [[...tray], [...requiredPaths, "--apply"], [...tray, "--apply", "--allow-hermes-busy"]]) {
     assert.throws(() => parseArgs([...invalid, ...consent]), /Owner approval/);
   }
@@ -326,6 +332,14 @@ async function delegationChecks() {
       const review = { installDir, sourceDir, trayOnly: true, expectedMachineSlug: "fixture",
         reviewArchive: path.join(installDir, "test.zip"), sha256: "A".repeat(64), reviewedPlan: "B".repeat(64) };
       const reviewSignature = Buffer.alloc(64).toString("base64");
+      assert.throws(() => context.module.exports.applyWithPowerShell({...review, reviewSignature,
+        apply: true, approveCatalog: "C".repeat(64)}), /runtime update failed/);
+      const passed = invocations.pop().args;
+      for (const flag of ["-Apply", "-ApproveArchive", "-ReviewedTrayPlanSHA256", "-ApproveTrayCatalogSHA256",
+        "-ReviewedArchive", "-ReviewedArchiveSHA256", "-TrayPlanSignature"]) {
+        assert.equal(passed.filter(arg => arg === flag).length, 1, flag);
+      }
+      assert.ok(!passed.includes("-SignTrayPlan"));
       for (const action of [{signReview: true}, {reviewSignature}]) {
         assert.throws(() => context.module.exports.applyWithPowerShell({...review, ...action}), /No update was attempted/);
         const {args} = invocations.pop();

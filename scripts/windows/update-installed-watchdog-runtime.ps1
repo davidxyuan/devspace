@@ -16,7 +16,8 @@ param(
     [switch]$SignTrayPlan,
     [string]$TrayPlanSignature,
     [string]$ReviewedArchive,
-    [string]$ReviewedArchiveSHA256
+    [string]$ReviewedArchiveSHA256,
+    [switch]$ApproveArchive
 )
 
 $ErrorActionPreference = 'Stop'
@@ -24,9 +25,10 @@ $signing = $PSBoundParameters.ContainsKey('SignTrayCatalogWith') -or $PSBoundPar
 $approving = $PSBoundParameters.ContainsKey('ApproveTrayCatalogSHA256')
 $verifyPlan = $PSBoundParameters.ContainsKey('TrayPlanSignature')
 $archiveReview = $PSBoundParameters.ContainsKey('ReviewedArchive') -or $PSBoundParameters.ContainsKey('ReviewedArchiveSHA256')
-if ($archiveReview -and ($Apply -or !($SignTrayPlan -or $verifyPlan) -or !$ReviewedArchive -or
+if (($archiveReview -or $ApproveArchive) -and ([bool]$Apply -ne [bool]$ApproveArchive -or
+    ($Apply -and (!$verifyPlan -or $SignTrayPlan)) -or !($SignTrayPlan -or $verifyPlan) -or !$ReviewedArchive -or
     $ReviewedArchiveSHA256 -notmatch '\A[a-fA-F0-9]{64}\z')) {
-    throw 'Personal archive review requires the ZIP, its digest and a signing or verification preview. It cannot apply.'
+    throw 'Personal archive review requires the ZIP and digest. Applying requires ApproveArchive and a prior signature.'
 }
 if ($SignTrayPlan -or $verifyPlan) {
     if (!$TrayOnly -or !$ExpectedMachineSlug -or !$ReviewedTrayPlanSHA256 -or $AllowHermesBusyTransport -or
@@ -253,6 +255,44 @@ function Assert-UpdateCatalog([string]$Directory, [string[]]$Names, $Handles) {
     return $digest
 }
 
+function Assert-TrayArchive([string]$Path, [string]$ExpectedHash, [string]$Directory, [string[]]$Names, $Handles) {
+    Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1') -ErrorAction Stop
+    Add-Type -AssemblyName System.IO.Compression
+    if ([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked review archive.' }
+    $stream = [IO.File]::OpenRead($Path)
+    $Handles.Add($stream)
+    if ($stream.Length -gt 64MB -or
+        (Microsoft.PowerShell.Utility\Get-FileHash -InputStream $stream -Algorithm SHA256 -ErrorAction Stop).Hash -ine $ExpectedHash) {
+        throw 'ZIP changed after review.'
+    }
+    # The bootstrap can run even when it is absent from the list of changed files.
+    $stream.Position = 0
+    $zip = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read, $true)
+    try {
+        $files = @{}
+        foreach ($entry in $zip.Entries) {
+            if ($files.ContainsKey($entry.FullName)) { throw 'Duplicate ZIP entry.' }
+            $files[$entry.FullName] = $entry
+        }
+        foreach ($name in $Names) {
+            $key = "package/scripts/windows/$name"
+            $item = $files[$key]
+            $file = Join-Path $Directory $name
+            if (!$item -or $item.FullName -cne $key -or $item.Length -gt 64MB -or
+                ([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint)) { throw "Invalid archive input: $name" }
+            $inputFile = [IO.File]::OpenRead($file)
+            $Handles.Add($inputFile)
+            $packed = $item.Open()
+            try { $hash = (Microsoft.PowerShell.Utility\Get-FileHash -InputStream $packed -Algorithm SHA256 -ErrorAction Stop).Hash }
+            finally { $packed.Dispose() }
+            if ($item.Length -ne $inputFile.Length -or !$hash -or
+                $hash -cne (Microsoft.PowerShell.Utility\Get-FileHash -InputStream $inputFile -Algorithm SHA256 -ErrorAction Stop).Hash) {
+                throw "Runtime differs from reviewed ZIP: $name"
+            }
+        }
+    } finally { $zip.Dispose() }
+}
+
 $lease = $null
 $releaseHandles = [Collections.Generic.List[IO.FileStream]]::new()
 try {
@@ -260,6 +300,11 @@ $applyRestriction = if (Test-UpdateKasperskyEndpointSecurity) {
     'DevSpace updater rule triggered by Kaspersky installation indicators. Batch updates are disabled without an approved signed runtime catalog. No file verdict was queried. Company signing policy was not assessed.'
 }
 $verifiedCatalogHash = $null
+if ($ApproveArchive -and ([IO.File]::Exists((Join-Path $SourceDir 'devspace-watchdog-runtime.cat')) -or
+    [IO.File]::Exists((Join-Path $SourceDir 'devspace-watchdog-runtime.unsigned.cat')) -or
+    $null -ne [Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\SOFTWARE\Policies\DevSpace\Watchdog', 'ApprovedRuntimeCatalogSHA256', $null))) {
+    $RequireSignedCatalog = $true
+}
 if ($RequireSignedCatalog -or [IO.File]::Exists((Join-Path $PSScriptRoot 'devspace-watchdog-runtime.cat'))) {
     try {
         if ($SourceDir -cne $PSScriptRoot) { throw 'The signed updater and runtime must share one directory.' }
@@ -276,13 +321,18 @@ if ($RequireSignedCatalog -or [IO.File]::Exists((Join-Path $PSScriptRoot 'devspa
 }
 if ($Apply) {
     if ($applyRestriction) { throw $applyRestriction }
-    if ($approving) {
-        $computer = [Environment]::MachineName
-        Write-Host "Tray only on $computer ($ExpectedMachineSlug) in $InstallDir"
-        Write-Host "Signed catalog $ApproveTrayCatalogSHA256"
-        Write-Host "Reviewed plan $ReviewedTrayPlanSHA256"
-        Confirm-TrayOwnerAction "APPROVE $computer"
-    }
+}
+if ($archiveReview) {
+    Assert-TrayArchive $ReviewedArchive $ReviewedArchiveSHA256 $SourceDir $catalogNames $releaseHandles
+    Write-Host "Archive: $ReviewedArchive"
+}
+if ($Apply -and ($approving -or $ApproveArchive)) {
+    $computer = [Environment]::MachineName
+    Write-Host "Tray only on $computer ($ExpectedMachineSlug) in $InstallDir"
+    if ($approving) { Write-Host "Signed catalog $ApproveTrayCatalogSHA256" }
+    if ($ApproveArchive) { Write-Host "ZIP SHA-256 $ReviewedArchiveSHA256" }
+    Write-Host "Reviewed plan $ReviewedTrayPlanSHA256"
+    Confirm-TrayOwnerAction "APPROVE $computer"
 }
 foreach ($name in @('watchdog-control-core.ps1','watchdog-install-transaction.ps1','stack-operation.ps1','devspace-watchdog-bootstrap.ps1')) {
     $required = Join-Path $SourceDir $name
@@ -682,17 +732,6 @@ if ($null -ne $plannedLogin -and -not [object]::Equals($plannedLogin,$record.run
 }
 if ($SignTrayPlan -or $verifyPlan) {
     if (!$changes.Count) { throw 'No Tray changes to approve.' }
-    if ($archiveReview) {
-        # Recheck the exact bytes in the owner's console and keep the file open through consent.
-        Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1') -ErrorAction Stop
-        if ([IO.File]::GetAttributes($ReviewedArchive) -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked review archive.' }
-        $zipStream = [IO.File]::OpenRead($ReviewedArchive)
-        $releaseHandles.Add($zipStream)
-        if ((Microsoft.PowerShell.Utility\Get-FileHash -InputStream $zipStream -Algorithm SHA256 -ErrorAction Stop).Hash -ine $ReviewedArchiveSHA256) {
-            throw 'ZIP changed after review.'
-        }
-        Write-Host "Archive: $ReviewedArchive"
-    }
     if ($SignTrayPlan) {
         Write-Host "Source: $SourceDir"
         foreach ($change in $changes) { Write-Host "$($change.name) $($change.targetHash) -> $($change.sourceHash)" }

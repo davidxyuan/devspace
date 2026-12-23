@@ -51,6 +51,19 @@ $source = [IO.File]::ReadAllText($path)
     }
     $approvalIndex = $source.IndexOf('Invoke-TrayPlanApproval $ReviewedTrayPlanSHA256')
     $zipReview = @{ReviewedArchive='test.zip'; ReviewedArchiveSHA256=('D'*64)}
+    $useReview = $opts + $zipReview + @{ApproveArchive=$true;Apply=$true}
+    foreach ($invalidApproval in @($useReview, ($useReview + @{SignTrayPlan=$true}),
+        ($opts + @{ApproveArchive=$true;TrayPlanSignature=$signature;Apply=$true}),
+        ($opts + $zipReview + @{ApproveArchive=$true;TrayPlanSignature=$signature}))) {
+        try { & $path -InstallDir $missingInstall @invalidApproval; throw 'Unexpected archive approval.' }
+        catch { if ($_.Exception.Message -notlike 'Personal archive review*') { throw } }
+    }
+    # Use an absent source so the real updater must stop at the required catalog, without any transaction.
+    try {
+        & $path -SourceDir $missingInstall -InstallDir $missingInstall @useReview -TrayPlanSignature $signature -ApproveTrayCatalogSHA256 ('C'*64)
+        throw 'Archive signature accepted without a signed release.'
+    } catch { if ($_.Exception.Message -notlike '*Runtime release verification failed*') { throw } }
+    if (Test-Path -LiteralPath $missingInstall) { throw 'Approval created an install directory.' }
     foreach ($unsafe in @($zipReview, ($opts + $zipReview), ($opts + $zipReview + @{TrayPlanSignature=$signature;Apply=$true}),
         ($opts + @{SignTrayPlan=$true;ReviewedArchiveSHA256=('D'*64)}))) {
         try { & $path -InstallDir $missingInstall @unsafe; throw 'Unsafe archive review accepted.' }
@@ -70,9 +83,16 @@ $source = [IO.File]::ReadAllText($path)
         if ((Get-TrayPlanProof @values -Signature $signed) -cne $signed) { throw 'Lost personal plan signature.' }
         $release = Get-TrayPlanProof @values -CatalogHash ('D'*64)
         $zipProof = Get-TrayPlanProof @values -ArchiveHash ('D'*64)
+        $combined = Get-TrayPlanProof @values -ArchiveHash ('D'*64) -CatalogHash ('C'*64)
+        if ((Get-TrayPlanProof @values -Signature $combined -ArchiveHash ('D'*64) -CatalogHash ('C'*64)) -cne $combined) {
+            throw 'Lost catalog and archive approval.'
+        }
         if ((Get-TrayPlanProof @values -Signature $zipProof -ArchiveHash ('d'*64)) -cne $zipProof) { throw 'Lost archive approval.' }
         if ((Get-TrayPlanProof @values -Signature $release -CatalogHash ('d'*64)) -cne $release) { throw 'Lost release-bound signature.' }
         foreach ($otherScope in @(
+            @{Signature=$zipProof; ArchiveHash=('D'*64); CatalogHash=('C'*64)},
+            @{Signature=$combined; ArchiveHash=('D'*64); CatalogHash=('B'*64)},
+            @{Signature=$combined; ArchiveHash=('D'*64)},
             @{Signature=$zipProof; ArchiveHash=('E'*64)},
             @{Signature=$zipProof; CatalogHash=('D'*64)},
             @{Signature=$zipProof},
@@ -95,7 +115,46 @@ $source = [IO.File]::ReadAllText($path)
             catch { if ($_.Exception.Message -notlike 'Personal Tray approval does not match*') { throw } }
         }
     } finally { $key.Dispose(); $other.Dispose() }
-    Write-Host 'PASS: Windows plan signatures bind the account key, plan, receipt, configuration and verified catalog when present.'
+    Write-Host 'PASS: Windows plan signatures bind the account key, plan, receipt, configuration, archive and verified catalog when present.'
+}
+& {
+    $fn = $ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-TrayArchive'}, $true)
+    . ([scriptblock]::Create($fn.Extent.Text))
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('tray-archive-' + [guid]::NewGuid().ToString('N'))
+    $inputs = Join-Path $root 'package\scripts\windows'
+    $file = Join-Path $inputs 'payload.txt'
+    $archive = Join-Path $root 'input.zip'
+    [void][IO.Directory]::CreateDirectory($inputs)
+    try {
+        [IO.File]::WriteAllText($file, 'original')
+        $z = [IO.Compression.ZipFile]::Open($archive, 'Create')
+        try { [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $file, 'package/scripts/windows/payload.txt') }
+        finally { $z.Dispose() }
+        $digest = (Get-FileHash -LiteralPath $archive).Hash
+        foreach ($case in 'valid','wrong-zip','wrong-payload') {
+            $handles = [Collections.Generic.List[IO.FileStream]]::new()
+            if ($case -eq 'wrong-payload') { [IO.File]::WriteAllText($file, 'modified') }
+            $expected = if ($case -eq 'wrong-zip') { 'F'*64 } else { $digest }
+            try {
+                Assert-TrayArchive $archive $expected $inputs @('payload.txt') $handles
+                if ($case -ne 'valid') { throw 'Accepted a changed archive or source.' }
+                foreach ($pathToPin in $file,$archive) {
+                    try { [IO.File]::OpenWrite($pathToPin).Dispose(); throw 'Reviewed input remained writable.' }
+                    catch [IO.IOException] {}
+                }
+            } catch {
+                if ($case -eq 'valid' -or ($case -eq 'wrong-zip' -and $_.Exception.Message -ne 'ZIP changed after review.') -or
+                    ($case -eq 'wrong-payload' -and $_.Exception.Message -ne 'Runtime differs from reviewed ZIP: payload.txt')) { throw }
+            } finally { foreach ($handle in $handles) { $handle.Dispose() } }
+        }
+    } finally {
+        [IO.File]::Delete($file)
+        [IO.File]::Delete($archive)
+        foreach ($leaf in 'package\scripts\windows','package\scripts','package') { [IO.Directory]::Delete((Join-Path $root $leaf)) }
+        [IO.Directory]::Delete($root)
+    }
+    Write-Host 'PASS: reviewed ZIP and runtime inputs are checked and pinned, then released.'
 }
 $legacyLauncher = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'devspace-watchdog.ps1'))
 if ($legacyLauncher.Length -gt 4096) { throw 'legacy watchdog launcher must remain tiny so ACL-protected pollers exit before parsing the full implementation.' }

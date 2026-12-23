@@ -512,7 +512,7 @@ source directory and machine slug. Supply `--tray-only --review-archive ZIP
 build digest and commit. This read-only mode needs Git and the Windows
 Python 3 launcher in the Windows directory. It checks ZIP inventory,
 compares 24 runtime and Setup files to Git and the extracted files to the ZIP, and prints
-the local changes. It cannot run with `--apply`.
+the local changes. This preview alone cannot run with `--apply`.
 
 ### Prepare the next package as a standard user
 
@@ -611,10 +611,28 @@ Windows key described below. Save the printed `ArchiveReviewSignature`.
 To verify, use the same review command with `--archive-review-signature VALUE`
 in place of `--sign-archive-review`. The checkout rechecks the Git and ZIP
 inputs, verifies the local plan and holds the ZIP open during confirmation.
-This proof is specific to the ZIP and local plan. It cannot be exchanged
-for a plan-only signature, a publisher signature or a machine approval.
-Both actions exclude staging and deployment. They leave the running version
-and rollback data in place.
+The review checks all 16 runtime and updater files against the ZIP. A change
+to the ZIP, local plan, configuration, receipt or verified catalog invalidates
+the proof. Signing and staging cannot apply changes.
+
+### Use a signed review in the current user's Tray update
+
+On an eligible installation, repeat the verification command with the original
+`--archive-review-signature VALUE`, adding `--reviewed-tray-plan-sha256 PLAN`
+and `--apply`. Use the plan digest you reviewed before signing. The native
+updater asks for interactive confirmation on the target computer. It checks
+the signature against the current account, installation and exact archive
+before backup or downtime. The update uses the usual Tray transaction and
+rollback. It never changes the Router or enables an old login entry.
+
+The same release rules apply. Where a signed catalog is required, it must
+already be trusted and approved for that machine. Use the native updater
+in the verified release directory described above. Include `-ReviewedArchive ZIP`
+and `-ReviewedArchiveSHA256 DIGEST` with `-SignTrayPlan` in preview. For the
+approved release, replace `-SignTrayPlan` with `-TrayPlanSignature VALUE` and
+`-ApproveArchive` alongside the existing catalog approval and apply options.
+The proof must cover both the catalog and archive. A review signed before
+catalog verification cannot authorize this release.
 
 ### Sign a local Tray change plan as the current user
 

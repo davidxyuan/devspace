@@ -264,14 +264,15 @@ function parseArgs(argv) {
     } else throw new Error(`Unknown argument: ${key}`);
   }
   if (!args.installDir || !args.sourceDir) throw new Error("--install-dir and --source-dir are required.");
+  const useReview = args.apply && !!args.reviewSignature;
   if (args.signReview || args.reviewSignature) {
-    if (!args.reviewArchive || !args.trayOnly || !args.expectedMachineSlug || args.apply || args.allowHermesBusy ||
-        args.approveCatalog || args.reviewedPlan || args.stageSigning ||
+    if (!args.reviewArchive || !args.trayOnly || !args.expectedMachineSlug || args.allowHermesBusy || args.stageSigning ||
+        (useReview ? !/^[a-f0-9]{64}$/i.test(args.reviewedPlan) : args.apply || args.approveCatalog || args.reviewedPlan) ||
         (args.reviewSignature && (args.signReview || !/^[A-Za-z0-9+/]{86}==$/.test(args.reviewSignature)))) {
-      throw new Error("Personal archive review requires a Tray-only ZIP review and machine slug. Sign or verify separately without staging or applying.");
+      throw new Error("Personal archive review requires a Tray-only ZIP and machine slug. Apply requires a prior signature and an explicit reviewed plan.");
     }
   }
-  if (args.approveCatalog || args.reviewedPlan) {
+  if (args.approveCatalog || (args.reviewedPlan && !useReview)) {
     if (!args.trayOnly || !args.apply || !args.expectedMachineSlug || args.allowHermesBusy ||
         !/^[a-f0-9]{64}$/i.test(args.approveCatalog) || !/^[a-f0-9]{64}$/i.test(args.reviewedPlan)) {
       throw new Error("Owner approval requires --tray-only --apply, the machine slug and both catalog and plan SHA-256 digests.");
@@ -281,8 +282,8 @@ function parseArgs(argv) {
     throw new Error("Signing preparation requires --expected-machine-slug and a normal Tray archive review.");
   }
   if (args.reviewArchive || args.commit || args.sha256 || args.stageSigning) {
-    if (args.apply || !args.trayOnly || !args.reviewArchive || !/^[a-f0-9]{40}$/.test(args.commit) || !/^[a-f0-9]{64}$/i.test(args.sha256)) {
-      throw new Error("Archive review requires --tray-only --review-archive ZIP --commit FULL_ID --sha256 DIGEST and cannot use --apply.");
+    if ((args.apply && !useReview) || !args.trayOnly || !args.reviewArchive || !/^[a-f0-9]{40}$/.test(args.commit) || !/^[a-f0-9]{64}$/i.test(args.sha256)) {
+      throw new Error("Archive review requires --tray-only --review-archive ZIP --commit FULL_ID --sha256 DIGEST and cannot use --apply without a signed review.");
     }
   }
   return args;
@@ -362,10 +363,11 @@ function applyWithPowerShell(args) {
   if (args.apply) parameters.push("-Apply");
   if (args.trayOnly) parameters.push("-TrayOnly");
   if (args.requireSignedCatalog) parameters.push("-RequireSignedCatalog");
-  if (args.approveCatalog) parameters.push("-ApproveTrayCatalogSHA256", args.approveCatalog, "-ReviewedTrayPlanSHA256", args.reviewedPlan);
+  if (args.approveCatalog) parameters.push("-ApproveTrayCatalogSHA256", args.approveCatalog);
+  if (args.reviewedPlan) parameters.push("-ReviewedTrayPlanSHA256", args.reviewedPlan);
   if (args.signReview || args.reviewSignature) {
-    parameters.push("-ReviewedArchive", path.resolve(args.reviewArchive), "-ReviewedArchiveSHA256", args.sha256,
-      "-ReviewedTrayPlanSHA256", args.reviewedPlan);
+    parameters.push("-ReviewedArchive", path.resolve(args.reviewArchive), "-ReviewedArchiveSHA256", args.sha256);
+    if (args.apply) parameters.push("-ApproveArchive");
     if (args.signReview) parameters.push("-SignTrayPlan");
     else parameters.push("-TrayPlanSignature", args.reviewSignature);
   }
@@ -375,28 +377,32 @@ function applyWithPowerShell(args) {
   // Do not kill that owner on a Node-side timeout during a file replacement.
   const result = spawnSync(powershell, parameters, { windowsHide: true, stdio: "inherit" });
   if (result.error) throw result.error;
-  if (result.status !== 0 && args.reviewArchive) throw new Error("Personal archive review failed. No update was attempted.");
+  if (result.status !== 0 && args.reviewArchive && !args.apply) throw new Error("Personal archive review failed. No update was attempted.");
   if (result.status !== 0) throw new Error(`PowerShell runtime update failed (exit ${result.status}, signal ${result.signal || "none"}); inspect its diagnostics and backup.`);
 }
 async function main(argv = process.argv.slice(2)) {
   const args = parseArgs(argv);
-  if (args.reviewArchive) {
-    const review = reviewArchive(args);
-    const plan = buildPlan(args);
+  const review = args.reviewArchive ? reviewArchive(args) : null;
+  const plan = buildPlan(args);
+  if (review) {
     const digest = trayPlanSha256(plan, review.sourceHashes);
     if (args.signReview || args.reviewSignature) {
       if (plan.autostartRestriction || !plan.changes.length) throw new Error("Expected a valid, nonempty Tray plan.");
-      console.log("Reviewing ZIP from Git commit " + review.commit + ". This does not authorize deployment.");
-      return applyWithPowerShell({ ...args, reviewedPlan: digest });
+      if (!args.apply) {
+        console.log("Reviewing ZIP from Git commit " + review.commit + ". This does not authorize deployment.");
+        return applyWithPowerShell({ ...args, reviewedPlan: digest });
+      }
+      if (digest !== args.reviewedPlan.toLowerCase()) throw new Error("Tray changes differ from the reviewed plan.");
+      // Continue through the same health, release and transaction checks as every other update.
+    } else {
+      const signing = args.stageSigning ? stageSigning(args.stageSigning, plan, review) : undefined;
+      console.log(JSON.stringify({ ...review, machine: plan.config.machineSlug, installDir: plan.installDir,
+        trayPlanSha256: digest, signing,
+        trayOnly: true, changes: plan.changes, autostartRestriction: plan.autostartRestriction,
+        ...catalogReview(plan.sourceDir, kasperskyEndpointSecurityActive()), nativeChecks: "not run" }, null, 2));
+      return;
     }
-    const signing = args.stageSigning ? stageSigning(args.stageSigning, plan, review) : undefined;
-    console.log(JSON.stringify({ ...review, machine: plan.config.machineSlug, installDir: plan.installDir,
-      trayPlanSha256: digest, signing,
-      trayOnly: true, changes: plan.changes, autostartRestriction: plan.autostartRestriction,
-      ...catalogReview(plan.sourceDir, kasperskyEndpointSecurityActive()), nativeChecks: "not run" }, null, 2));
-    return;
   }
-  const plan = buildPlan(args);
   const setting = plan.config.controlCenter?.dashboardPort ?? 8777;
   const port = Number(setting);
   if (!["string", "number"].includes(typeof setting) || !/^\+?\d+$/.test(String(setting).trim()) || port < 1 || port > 65535) {
