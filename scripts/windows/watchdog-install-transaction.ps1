@@ -504,18 +504,24 @@ function New-InstallFileAccess([string]$RestoreAccessSddl) {
     return $access
 }
 
-function Copy-InstallPrivateFile([string]$Source, [string]$Destination, [string]$RestoreAccessSddl = '') {
-    $access = New-InstallFileAccess $RestoreAccessSddl
-    # Secure the empty file while exclusively open, before copying any credentials.
+function Open-InstallPrivateFile([string]$Destination, [string]$RestoreAccessSddl) {
+    # Keep the verified handle open through the write. Reapplying inherited rules can duplicate them.
     $empty = [IO.File]::Open($Destination, 'CreateNew', 'Write', 'None')
     try {
         if (!$RestoreAccessSddl -or !(Test-InstallFileAccessMatch (Get-Acl -LiteralPath $Destination -ErrorAction Stop).GetSecurityDescriptorSddlForm('Access') $RestoreAccessSddl)) {
-            Set-InstallFileAccess $Destination $access
+            Set-InstallFileAccess $Destination (New-InstallFileAccess $RestoreAccessSddl)
         }
         Assert-InstallFileAccess $Destination $RestoreAccessSddl
-    }
-    finally { $empty.Dispose() }
-    [IO.File]::Copy($Source, $Destination, $true)
+        return $empty
+    } catch { $empty.Dispose(); throw }
+}
+
+function Copy-InstallPrivateFile([string]$Source, [string]$Destination, [string]$RestoreAccessSddl = '') {
+    $output = Open-InstallPrivateFile $Destination $RestoreAccessSddl
+    try {
+        $reader = [IO.File]::OpenRead($Source)
+        try { $reader.CopyTo($output) } finally { $reader.Dispose() }
+    } finally { $output.Dispose() }
 }
 
 function Write-InstallCandidateConfig($Item, $Config) {
@@ -527,17 +533,19 @@ function Write-InstallCandidateConfig($Item, $Config) {
     # ReplaceFile promotes inherited ACEs to explicit grants on DACLs without AI.
     # Rename a verified sibling instead. Windows PowerShell lacks File.Move(overwrite).
     $stage = "$path.$([guid]::NewGuid().ToString('N')).tmp"
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($Config | ConvertTo-Json -Depth 40) + [Environment]::NewLine)
+    $output = Open-InstallPrivateFile $stage $Item.accessSddl
     try {
-        Copy-InstallPrivateFile $Item.backup $stage -RestoreAccessSddl $Item.accessSddl
-        Assert-InstallFileAccess $stage $Item.accessSddl
-        [IO.File]::WriteAllText($stage, ($Config | ConvertTo-Json -Depth 40) + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
+        try { $output.Write($bytes,0,$bytes.Length); $output.Flush($true) } finally { $output.Dispose() }
         if ($PSVersionTable.PSEdition -eq 'Desktop') { Add-Type -AssemblyName Microsoft.VisualBasic }
         if (!(Test-InstallTransactionFile $path) -or (Get-WatchdogFileSha256 $path) -ne $Item.sha256) { throw "Configuration changed during activation: $path" }
         Assert-InstallFileAccess $path $Item.accessSddl
+        Assert-InstallFileAccess $stage $Item.accessSddl
         if ((Get-Acl -LiteralPath $path).Owner -cne (Get-Acl -LiteralPath $stage).Owner) { throw 'Configuration owner would change.' }
         if ($PSVersionTable.PSEdition -eq 'Desktop') { [Microsoft.VisualBasic.FileIO.FileSystem]::MoveFile($stage,$path,$true) }
         else { [IO.File]::Move($stage,$path,$true) }
         Assert-InstallFileAccess $path $Item.accessSddl
+        if (![Linq.Enumerable]::SequenceEqual([IO.File]::ReadAllBytes($path), $bytes)) { throw 'Published configuration changed.' }
     } finally { if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) } }
 }
 

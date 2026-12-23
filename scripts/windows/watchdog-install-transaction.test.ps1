@@ -55,6 +55,10 @@ try {
         Undo-InstallTransaction $tx
         Assert-InstallFileAccess $probe $tx.files[0].accessSddl
         Assert-InstallTest ([IO.File]::ReadAllText($probe) -ceq '{}') 'Rollback changed the original configuration.'
+        [IO.File]::WriteAllText($probe,'{"edit":true}')
+        try { Write-InstallCandidateConfig $tx.files[0] @{changed=$true}; throw 'Concurrent edit overwritten.' }
+        catch { if ($_.Exception.Message -notlike 'Configuration changed during activation:*') { throw } }
+        Assert-InstallTest (Read-WatchdogJson $probe).edit 'Lost a later configuration change.'
     }
     $keyName = 'DevSpaceTrayTest-' + [guid]::NewGuid().ToString('N')
     $testKey = "HKCU:\Software\$keyName"
