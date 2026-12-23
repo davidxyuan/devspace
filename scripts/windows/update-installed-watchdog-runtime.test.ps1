@@ -25,7 +25,7 @@ if ($errors.Count) { throw $errors[0].Message }
 $source = [IO.File]::ReadAllText($path)
 & {
     $workflow = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\..\.github\workflows\oneclick-fresh-windows.yml'))
-    $branch = 'release/tray-35-build2'
+    $branch = 'release/tray-35-build3'
     if (!$workflow.Contains("github.ref == 'refs/heads/$branch'") -or !$workflow.Contains("github.event_name == 'push'") -or
         !$workflow.Contains('github.event.created') -or !$workflow.Contains('github.ref_protected') -or
         !$source.Contains("refs/heads/$branch") -or !$source.Contains("buildTrigger -ceq 'push'") -or

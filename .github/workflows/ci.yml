@@ -5,7 +5,7 @@ on:
     branches:
       - main
       - codex/tray-release-readiness-20261018
-      - release/tray-35-build2
+      - release/tray-35-build3
   pull_request:
   workflow_dispatch:
 

@@ -530,13 +530,13 @@ The Windows updater uses a GitHub-signed GitHub CLI in Program Files or
 the user's WinGet links directory. It keeps the executable, ZIP and 16
 transaction files open while verifying. It checks GitHub Actions provenance
 against the repository and owner IDs, One-Click workflow on
-`release/tray-35-build2`, push event, hosted runner, source and signer revisions
+`release/tray-35-build3`, push event, hosted runner, source and signer revisions
 and single ZIP hash. This candidate has its own signature scope.
 GitHub receives a query for the digest. The updater does not upload the ZIP.
 Missing or invalid evidence stops the requested operation before consent.
 
 **One-Click Fresh Windows** runs on creation of the protected branch
-`release/tray-35-build2` in `davidxyuan/devspace`. Its rules must prevent further
+`release/tray-35-build3` in `davidxyuan/devspace`. Its rules must prevent further
 updates, deletion and force pushes. Review the actual branch rules
 and the workflow at the selected commit. The protection flag alone cannot
 prove independent review. The workflow tests the locked ZIP and checks the
