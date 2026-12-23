@@ -18,14 +18,15 @@ class ArchiveCheck(unittest.TestCase):
         cls.source = {"scripts/windows/" + name: git("cat-file", "blob", cls.commit + ":scripts/windows/" + name)
                       for name in TRAY}
 
-    def package(self, changes=None, extra=None):
+    def package(self, changes=None, extra=None,
+                launcher=b'@echo off\r\ncall "%~dp0package\\scripts\\windows\\install-devspace-stack.cmd" %*\r\n'):
         files = {**self.source, **(changes or {})}
         manifest = {"head": self.commit, "dirty": False,
                     "files": [{"path": path, "sha256": hashlib.sha256(data).hexdigest()}
                               for path, data in files.items()]}
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w") as archive:
-            archive.writestr("Install-DevSpace.cmd", "")
+            archive.writestr("Install-DevSpace.cmd", launcher)
             archive.writestr("README.txt", "")
             archive.writestr("package/oneclick-payload.json", json.dumps(manifest))
             for path, data in files.items():
@@ -38,13 +39,22 @@ class ArchiveCheck(unittest.TestCase):
     def test_consistent(self):
         package = self.package()
         review = check_archive(*package)
-        self.assertEqual(len(review["gitSourceMatches"]), 24)
+        self.assertEqual(len(review["gitSourceMatches"]), 25)
+        self.assertIn("devspace-stack-setup.html", review["gitSourceMatches"])
         with zipfile.ZipFile(io.BytesIO(package[0])) as archive:
             self.assertEqual(review["manifestSha256"], hashlib.sha256(archive.read("package/oneclick-payload.json")).hexdigest())
 
     def test_bootstrap_must_match_git_even_if_manifest_was_updated(self):
         with self.assertRaisesRegex(ValueError, "Git source mismatch"):
             check_archive(*self.package({"scripts/windows/install-devspace-stack.ps1": b"edited"}))
+
+    def test_setup_form_must_match_git_even_if_manifest_was_updated(self):
+        with self.assertRaisesRegex(ValueError, "Git source mismatch: devspace-stack-setup.html"):
+            check_archive(*self.package({"scripts/windows/devspace-stack-setup.html": b"edited"}))
+
+    def test_generated_launcher_must_match_even_with_fresh_zip_digest(self):
+        with self.assertRaisesRegex(ValueError, "Unexpected installer launcher"):
+            check_archive(*self.package(launcher=b"@echo off\r\n"))
 
     def test_verified_zip_must_also_match_extracted_files(self):
         package = self.package()
@@ -53,6 +63,11 @@ class ArchiveCheck(unittest.TestCase):
             for name, data in self.source.items():
                 (source / Path(name).name).write_bytes(data)
             self.assertTrue(check_archive(*package, source)["extractedFilesMatch"])
+            page = source / "devspace-stack-setup.html"
+            page.write_bytes(b"edited after extraction")
+            with self.assertRaisesRegex(ValueError, "Extracted file mismatch: devspace-stack-setup.html"):
+                check_archive(*package, source)
+            page.write_bytes(self.source["scripts/windows/devspace-stack-setup.html"])
             (source / "devspace-watchdog-tray.ps1").write_bytes(b"changed")
             with self.assertRaisesRegex(ValueError, "Extracted file mismatch"):
                 check_archive(*package, source)

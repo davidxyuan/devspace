@@ -22,7 +22,7 @@ TRAY = (
     "update-installed-watchdog-runtime.ps1", "update-installed-watchdog-runtime.cjs",
     "stack-release-manifest.json",
     "install-devspace-stack.ps1", "install-devspace-stack.cmd",
-    "devspace-stack-setup.cjs", "stack-setup-apply.cjs", "stack-apply-parameters.ps1",
+    "devspace-stack-setup.cjs", "devspace-stack-setup.html", "stack-setup-apply.cjs", "stack-apply-parameters.ps1",
     "install-devspace-watchdog.ps1", "install-devspace-watchdog-tray.ps1",
 )
 MAX_BYTES = 64 * 1024 * 1024
@@ -64,6 +64,9 @@ def check_archive(data, sha256, commit, source_dir=None):
         expected.update(("Install-DevSpace.cmd", "README.txt", "package/oneclick-payload.json"))
         if names != expected or len(entries) != len(manifest["files"]):
             raise ValueError("Package inventory differs from the manifest")
+        # The builder generates this entry outside the payload manifest.
+        if archive.read("Install-DevSpace.cmd") != b'@echo off\r\ncall "%~dp0package\\scripts\\windows\\install-devspace-stack.cmd" %*\r\n':
+            raise ValueError("Unexpected installer launcher")
         for name, expected_hash in entries.items():
             actual = hashlib.sha256(archive.read("package/" + name)).hexdigest()
             if actual != expected_hash:

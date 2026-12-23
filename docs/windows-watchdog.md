@@ -511,8 +511,10 @@ source directory and machine slug. Supply `--tray-only --review-archive ZIP
 --commit FULL_COMMIT --sha256 ZIP_SHA256` with the separately recorded
 build digest and commit. This read-only mode needs Git and the Windows
 Python 3 launcher in the Windows directory. It checks ZIP inventory,
-compares 24 runtime and Setup files to Git and the extracted files to the ZIP, and prints
-the local changes. This preview alone cannot run with `--apply`.
+checks the generated `Install-DevSpace.cmd` inside the ZIP against the expected
+launcher, compares 25 runtime and Setup files (including the Setup form)
+to Git and their extracted copies, and prints the local changes. This preview
+alone cannot run with `--apply`.
 
 ### Prepare the next package as a standard user
 
