@@ -854,8 +854,9 @@ function Restore-InstallConfigSet($Plan, [string]$Directory) {
             $change = [pscustomobject]@{item=$item;original=$null;published=$false;siblings=@()}
             if ($item.existed) {
                 # Claim the actual file, retain its ACL and never overwrite a new arrival.
-                # Moving the original into the private directory can turn inherited permissions
-                # into explicit grants. Verify and replace it under its original parent.
+                # Check the staged file before withdrawing a working configuration.
+                try { [IO.File]::Open($stage,'Open','Read','None').Dispose() }
+                catch [IO.IOException] { throw "Staged configuration unavailable: $($item.name). $($_.Exception.Message)" }
                 $held = "$($item.target).$([guid]::NewGuid().ToString('N')).tmp"
                 $previous = Join-Path $Directory "displaced-$($item.name)"
                 if (Test-InstallTransactionFile $previous) { throw "Restore directory already used: $Directory" }
@@ -868,16 +869,14 @@ function Restore-InstallConfigSet($Plan, [string]$Directory) {
                 }
                 $local = "$($item.target).$([guid]::NewGuid().ToString('N')).tmp"
                 $change.siblings = @($held, $local)
-                [IO.File]::Move($stage, $local)
-                try { [IO.File]::Replace($local, $held, $previous) }
-                finally {
-                    if ([IO.File]::Exists($previous)) {
-                        $change.original = $previous
-                        if ([IO.File]::Exists($held)) { [IO.File]::Move($held, $stage) }
-                    }
-                    if ([IO.File]::Exists($local)) { [IO.File]::Move($local, $stage) }
-                }
+                # File.Replace can duplicate inherited grants. Stage under the original parent.
+                [IO.File]::Move($held, $previous)
+                $change.original = $previous
+                Assert-InstallFileAccess $previous $item.accessSddl
                 if ((Get-WatchdogFileSha256 $previous) -ne $item.sha256) { throw "Concurrent edit: $($item.name)" }
+                Copy-InstallPrivateFile $stage $local -RestoreAccessSddl $item.accessSddl
+                if ((Get-Acl -LiteralPath $previous).Owner -cne (Get-Acl -LiteralPath $local).Owner) { throw 'Restore would change file owner.' }
+                $stage = $local
             } else { $changes = @($change) + $changes }
             Assert-InstallFileAccess $stage $item.accessSddl
             if ((Get-WatchdogFileSha256 $stage) -ne $item.expected) { throw "Staged configuration changed: $($item.name)" }

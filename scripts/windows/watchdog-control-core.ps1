@@ -2544,6 +2544,8 @@ function Get-WatchdogRouterControlDirectory([string]$StateDir, [switch]$Create) 
     $account = [Security.Principal.WindowsIdentity]::GetCurrent().User
     $network = [Security.Principal.SecurityIdentifier]::new('S-1-5-2')
     $security = [Security.AccessControl.DirectorySecurity]::new()
+    # The token's default owner can be a group even for a local directory.
+    $security.SetOwner($account)
     $security.SetAccessRuleProtection($true,$false)
     $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($network,'FullControl','ContainerInherit, ObjectInherit','None','Deny'))
     $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($account,'FullControl','ContainerInherit, ObjectInherit','None','Allow'))
