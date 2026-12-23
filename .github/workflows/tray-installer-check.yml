@@ -1,0 +1,107 @@
+name: Tray installer preflight
+on:
+  push:
+    branches:
+      - codex/tray35-module-check-20261223
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: windows-latest
+    timeout-minutes: 22
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Confirm Tray release identity
+        shell: powershell
+        run: |
+          $release = Get-Content -LiteralPath scripts/windows/stack-release-manifest.json -Raw | ConvertFrom-Json
+          if ($release.id -cne 'tray-20261222-candidate.35' -or $release.channel -cne 'candidate') {
+            throw 'Expected the pinned Tray 35 candidate.'
+          }
+      - name: Setup Node 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install build dependencies
+        run: npm ci
+      - name: Verify clean source
+        shell: powershell
+        run: |
+          if (git status --porcelain) { throw "Checkout is dirty before packaging." }
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Build runtime from source
+        run: npm run build
+      - name: Verify the build leaves committed outputs unchanged
+        shell: powershell
+        run: |
+          $changes = @(git status --porcelain --untracked-files=all)
+          if ($LASTEXITCODE -ne 0) { throw "Cannot inspect the built checkout." }
+          if ($changes.Count) {
+            $changes | Write-Output
+            git diff --numstat
+            throw "Built output differs from the committed candidate; preserve and review the differences."
+          }
+      - name: Inspect the hosted GitHub CLI identity
+        shell: powershell
+        run: |-
+          $exe = (Get-Command gh.exe).Source
+          $signature = Get-AuthenticodeSignature -LiteralPath $exe
+          $exe
+          $signature.Status
+          $signature.SignerCertificate.GetNameInfo("SimpleName",$false)
+          [Diagnostics.FileVersionInfo]::GetVersionInfo($exe).OriginalFilename
+          gh version
+      - name: Check updater modules and following three commands
+        shell: cmd
+        run: powershell.exe -NoProfile -File scripts/windows/update-installed-watchdog-runtime.test.ps1 && node scripts/windows/update-installed-watchdog-runtime-node.test.cjs && powershell.exe -NoProfile -File scripts/windows/update-cloud-endpoint-domain.test.ps1 && powershell.exe -NoProfile -File scripts/windows/validate-tested-stack-installer-package.ps1
+      - name: Start built runtime in isolated state
+        run: node scripts/windows/stack-runtime-smoke.cjs
+      - name: Build One-Click ZIP
+        id: package
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\oneclick" | Out-Null
+          $result = & .\scripts\windows\build-oneclick-package.ps1 -OutputDirectory "$env:RUNNER_TEMP\oneclick" | ConvertFrom-Json
+          "ZIP_PATH=$($result.path)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "sha256=$($result.sha256.ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "ZIP_FINGERPRINT=$($result.fingerprint)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $result | ConvertTo-Json -Depth 6 | Set-Content "$env:RUNNER_TEMP\oneclick\build-result.json"
+      - name: Fresh-machine ZIP E2E
+        shell: powershell
+        env:
+          ZIP_SHA256: ${{ steps.package.outputs.sha256 }}
+        run: |
+          $file = [IO.File]::OpenRead($env:ZIP_PATH)
+          try {
+            if ((Get-FileHash -InputStream $file -Algorithm SHA256).Hash -ine $env:ZIP_SHA256) { throw 'ZIP changed before E2E.' }
+            & .\scripts\windows\oneclick-fresh-vm.test.ps1 -ZipPath "$env:ZIP_PATH" -WorkRoot "$env:RUNNER_TEMP\fresh-vm" -KeepArtifacts
+          } finally { $file.Dispose() }
+          Get-Content "$env:RUNNER_TEMP\fresh-vm\fresh-vm-result.json"
+      - name: Verify source commit and clean package
+        id: verified
+        shell: powershell
+        env:
+          ZIP_SHA256: ${{ steps.package.outputs.sha256 }}
+        run: |
+          Expand-Archive -LiteralPath "$env:ZIP_PATH" -DestinationPath "$env:RUNNER_TEMP\verify-zip" -Force
+          $manifest = Get-Content "$env:RUNNER_TEMP\verify-zip\package\oneclick-payload.json" -Raw | ConvertFrom-Json
+          if ($manifest.head -ne "$env:GITHUB_SHA") { throw "ZIP HEAD $($manifest.head) does not match workflow SHA $env:GITHUB_SHA" }
+          if ([bool]$manifest.dirty) { throw "ZIP manifest reports a dirty source tree." }
+          if ($manifest.fingerprint -ne "$env:ZIP_FINGERPRINT") { throw "ZIP fingerprint changed after build." }
+          $paths = @($manifest.files | ForEach-Object { $_.path })
+          for ($i = 1; $i -lt $paths.Count; $i++) {
+            if ([StringComparer]::Ordinal.Compare($paths[$i-1], $paths[$i]) -ge 0) { throw "ZIP paths must be unique and in ordinal order." }
+          }
+          $name = [IO.Path]::GetFileName($env:ZIP_PATH)
+          $hash = (Get-FileHash -LiteralPath $env:ZIP_PATH -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($name -cnotmatch '^DevSpace-OneClick-[0-9]{8}-[0-9]{6}\.zip$' -or $hash -ine $env:ZIP_SHA256) {
+            throw 'The tested ZIP changed after packaging.'
+          }
+          python -I -B .github/tests/verify_tray_archive.py $env:ZIP_PATH --commit $env:GITHUB_SHA --sha256 $hash --source-dir "$env:RUNNER_TEMP\verify-zip\package\scripts\windows"
+          if ($LASTEXITCODE) { throw 'Tray archive review failed.' }
+          "name=$name" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
