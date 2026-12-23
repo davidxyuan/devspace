@@ -7,7 +7,7 @@ permissions:
 jobs:
   rollback:
     runs-on: windows-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -27,9 +27,16 @@ jobs:
           Show-FileAccess 'INITIAL' $file
           $tx = Start-InstallTransaction $fixture @($file) @()
           Show-FileAccess 'PRE' $file
-          Write-WatchdogAtomicJson $file @{changed=$true}
+          Write-InstallCandidateConfig $tx.files[0] @{changed=$true}
           Show-FileAccess 'UPDATED' $file
           try { Undo-InstallTransaction $tx } catch { Write-Host $_.ScriptStackTrace; throw }
           Show-FileAccess 'RESTORED' $file
           Assert-InstallFileAccess $file $tx.files[0].accessSddl
           if ([IO.File]::ReadAllText($file) -cne '{}') { throw 'Rollback failed' }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm run test:windows-watchdog
