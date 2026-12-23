@@ -58,6 +58,44 @@ jobs:
           Show-FileAccess 'RESTORED' $file
           Assert-InstallFileAccess $file $tx.files[0].accessSddl
           if ([IO.File]::ReadAllText($file) -cne '{}') { throw 'Rollback failed' }
+  inspect:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Inspect hosted directory and configuration ownership
+        shell: powershell
+        run: |
+          . ./scripts/windows/watchdog-install-transaction.ps1
+          function Show-Access($path) {
+            $access = Get-Acl -LiteralPath $path
+            Write-Host ("{0} ownerCurrent={1} dacl={2}" -f (Split-Path $path -Leaf), ($access.GetOwner([Security.Principal.SecurityIdentifier]) -eq [Security.Principal.WindowsIdentity]::GetCurrent().User), ($access.GetSecurityDescriptorSddlForm('Access') -replace 'S-1-5-21-[0-9-]+','LOCAL'))
+          }
+          $area = Join-Path $env:TEMP ('probe-' + [guid]::NewGuid().ToString('N'))
+          [void][IO.Directory]::CreateDirectory($area)
+          try { Get-WatchdogRouterControlDirectory $area -Create } catch { Write-Host $_.Exception.Message }
+          Show-Access "$area\router-control"
+          $backup = "$area\configuration-backups\fixture"
+          [void][IO.Directory]::CreateDirectory("$backup\payload")
+          $name = 'devspace-watchdog.config.json'
+          [IO.File]::WriteAllText("$area\$name",'current')
+          $source = "$backup\payload\pre-install-$name"
+          [IO.File]::WriteAllText($source,'previous')
+          $spec = @{configBackups=@(@{targetName=$name;backupName="pre-install-$name";sha256=(Get-WatchdogFileSha256 $source)})}
+          $plan = @(Get-InstallConfigRestorePlan $spec $backup $area)
+          $safe = New-InstallConfigRestoreBackup $plan $area
+          Show-Access "$area\$name"
+          try { [void](Restore-InstallConfigSet $plan $safe) } catch { Write-Host $_.Exception.Message }
+          Get-ChildItem -LiteralPath $safe -File | ForEach-Object { Show-Access $_.FullName }
+  all-checks:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24
@@ -73,7 +111,7 @@ jobs:
             $exe, $parameters = $check -split ' '
             if ($exe -notin 'node','powershell.exe') { throw "Unexpected test launcher $exe" }
             Write-Host "::group::$check"
-            & $exe @parameters
+            & $exe $parameters
             if ($LASTEXITCODE) { $failed += $check; Write-Host "::error::Failed $check" }
             Write-Host '::endgroup::'
           }
