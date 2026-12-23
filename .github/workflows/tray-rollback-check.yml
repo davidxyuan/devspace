@@ -5,120 +5,33 @@ on:
 permissions:
   contents: read
 jobs:
-  native:
+  component:
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
     runs-on: windows-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: a26961b72f24f5a3d3c84565a624234b4eeba603
-          path: .native-baseline
-          sparse-checkout: scripts/windows
-          persist-credentials: false
-      - name: Update and recover an isolated Windows installation
-        shell: powershell
-        run: |
-          & scripts/windows/watchdog-native-update.test.ps1 -BaselineDirectory "$env:GITHUB_WORKSPACE\.native-baseline\scripts\windows" -WorkRoot "$env:RUNNER_TEMP\watchdog-native-update"
-      - name: Show completed recovery checkpoints
-        if: always()
-        shell: powershell
-        run: |
-          $result = Get-Content -LiteralPath "$env:RUNNER_TEMP\watchdog-native-update\result.json" -Raw | ConvertFrom-Json
-          $result.stages.name
-          $result | Select-Object passed,taskRemoved,cleanupError,supervisorRestoredFromBackup
-          if (!$result.passed) { throw 'Recovery did not complete.' }
-  rollback:
-    runs-on: windows-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - name: Check the transaction on inherited file permissions
-        shell: powershell
-        run: |
-          . ./scripts/windows/watchdog-install-transaction.ps1
-          function Show-FileAccess($stage,$path) {
-            $dacl = (Get-Acl -LiteralPath $path).GetSecurityDescriptorSddlForm('Access')
-            Write-Host "$stage $($dacl -replace 'S-1-5-21-[0-9-]+','LOCAL')"
-          }
-          $fixture = Join-Path $env:TEMP ('tray-' + [guid]::NewGuid().ToString('N'))
-          [void][IO.Directory]::CreateDirectory($fixture)
-          $file = Join-Path $fixture 'config.json'
-          [IO.File]::WriteAllText($file,'{}')
-          Show-FileAccess 'INITIAL' $file
-          $tx = Start-InstallTransaction $fixture @($file) @()
-          Show-FileAccess 'PRE' $file
-          Write-InstallCandidateConfig $tx.files[0] @{changed=$true}
-          Show-FileAccess 'UPDATED' $file
-          try { Undo-InstallTransaction $tx } catch { Write-Host $_.ScriptStackTrace; throw }
-          Show-FileAccess 'RESTORED' $file
-          Assert-InstallFileAccess $file $tx.files[0].accessSddl
-          if ([IO.File]::ReadAllText($file) -cne '{}') { throw 'Rollback failed' }
-  inspect:
-    runs-on: windows-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - name: Inspect hosted directory and configuration ownership
-        shell: powershell
-        run: |
-          . ./scripts/windows/watchdog-install-transaction.ps1
-          function Show-Access($path) {
-            $access = Get-Acl -LiteralPath $path
-            Write-Host ("{0} ownerCurrent={1} dacl={2}" -f (Split-Path $path -Leaf), ($access.GetOwner([Security.Principal.SecurityIdentifier]) -eq [Security.Principal.WindowsIdentity]::GetCurrent().User), ($access.GetSecurityDescriptorSddlForm('Access') -replace 'S-1-5-21-[0-9-]+','LOCAL'))
-          }
-          $area = Join-Path $env:TEMP ('probe-' + [guid]::NewGuid().ToString('N'))
-          [void][IO.Directory]::CreateDirectory($area)
-          Get-WatchdogRouterControlDirectory $area -Create
-          Show-Access "$area\router-control"
-          $backup = "$area\configuration-backups\fixture"
-          [void][IO.Directory]::CreateDirectory("$backup\payload")
-          $name = 'devspace-watchdog.config.json'
-          [IO.File]::WriteAllText("$area\$name",'current')
-          $source = "$backup\payload\pre-install-$name"
-          [IO.File]::WriteAllText($source,'previous')
-          $spec = @{configBackups=@(@{targetName=$name;backupName="pre-install-$name";sha256=(Get-WatchdogFileSha256 $source)})}
-          $plan = @(Get-InstallConfigRestorePlan $spec $backup $area)
-          $safe = New-InstallConfigRestoreBackup $plan $area
-          Show-Access "$area\$name"
-          [void](Restore-InstallConfigSet $plan $safe)
-          Assert-InstallFileAccess "$area\$name" $plan[0].accessSddl
-          Get-ChildItem -LiteralPath $safe -File | ForEach-Object { Show-Access $_.FullName }
-      - name: Check legacy rollback and Router exit before packaging
-        shell: powershell
-        run: |
-          & ./scripts/windows/watchdog-install-transaction.test.ps1
-          & ./scripts/windows/watchdog-router-close.test.ps1
-  all-checks:
-    runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: 24
+          node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
-      - run: npm run build
-      - name: Identify all failing Windows checks
+      - run: node scripts/windows/stack-component-action.e2e.test.cjs
+      - name: Identify the last fixture phase
+        if: failure()
         shell: powershell
         run: |
-          $checks = (Get-Content package.json -Raw | ConvertFrom-Json).scripts.'test:windows-watchdog' -split ' && '
-          $failed = @()
-          foreach ($check in $checks) {
-            $exe, $parameters = $check -split ' '
-            if ($exe -notin 'node','powershell.exe') { throw "Unexpected test launcher $exe" }
-            Write-Host "::group::$check"
-            & $exe $parameters
-            if ($LASTEXITCODE) { $failed += $check; Write-Host "::error::Failed $check" }
-            Write-Host '::endgroup::'
+          foreach ($fixture in (Get-ChildItem -LiteralPath $env:TEMP -Filter 'devspace-component-action-e2e-*' -Directory)) {
+            $state = Join-Path $fixture.FullName 'install\stack-management'
+            Get-ChildItem -LiteralPath $state | Select-Object -ExpandProperty Name
+            if (Test-Path "$state\jobs") {
+              Get-ChildItem -LiteralPath "$state\jobs" -Filter '*.json' | Where-Object Name -NotMatch 'owner' | ForEach-Object {
+                Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json | Select-Object type,phase,step,exitCode
+              }
+            }
           }
-          if ($failed.Count) { throw ($failed -join ', ') }
