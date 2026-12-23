@@ -3,7 +3,7 @@ name: One-Click Fresh Windows
 on:
   push:
     branches:
-      - release/tray-35
+      - release/tray-35-build2
 
 permissions:
   contents: read
@@ -17,7 +17,7 @@ jobs:
     if: >-
       github.event_name == 'push' && github.event.created &&
       github.repository == 'davidxyuan/devspace' && github.repository_id == '1274438222' &&
-      github.ref == 'refs/heads/release/tray-35' && github.ref_protected
+      github.ref == 'refs/heads/release/tray-35-build2' && github.ref_protected
     runs-on: windows-latest
     timeout-minutes: 30
     outputs:
@@ -173,7 +173,7 @@ jobs:
     needs: [fresh-oneclick, verify-upload]
     if: >-
       needs.verify-upload.result == 'success' && github.event_name == 'push' && github.event.created &&
-      github.ref_protected && github.ref == 'refs/heads/release/tray-35' && github.repository_id == '1274438222'
+      github.ref_protected && github.ref == 'refs/heads/release/tray-35-build2' && github.repository_id == '1274438222'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
