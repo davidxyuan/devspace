@@ -820,13 +820,17 @@ function Undo-InstallConfigSet($Changes, [string]$Directory, [string]$Failure) {
             if ($change.published) {
                 # Only withdraw our own version. Put an intervening edit back as found.
                 $failed = Join-Path $Directory "failed-$($item.name)"
-                [IO.File]::Move($item.target, $failed)
+                # Moving to the private backup folder can change inherited permissions.
+                # Validate the actual withdrawn file under its own parent first.
+                $withdrawn = "$($item.target).$([guid]::NewGuid().ToString('N')).tmp"
+                [IO.File]::Move($item.target, $withdrawn)
                 try {
-                    Assert-InstallFileAccess $failed $item.accessSddl
-                    if (-not (Test-InstallTransactionFile $failed) -or (Get-WatchdogFileSha256 $failed) -ne $item.expected) {
+                    Assert-InstallFileAccess $withdrawn $item.accessSddl
+                    if (-not (Test-InstallTransactionFile $withdrawn) -or (Get-WatchdogFileSha256 $withdrawn) -ne $item.expected) {
                         throw "Later edit retained: $($item.name)"
                     }
-                } catch { [IO.File]::Move($failed, $item.target); throw }
+                    [IO.File]::Move($withdrawn, $failed)
+                } catch { [IO.File]::Move($withdrawn, $item.target); throw }
             }
             if ($change.original) { [IO.File]::Move($change.original, $item.target) }
             if ((Test-InstallTransactionFile $item.target) -ne $item.existed -or
@@ -870,12 +874,12 @@ function Restore-InstallConfigSet($Plan, [string]$Directory) {
                 $local = "$($item.target).$([guid]::NewGuid().ToString('N')).tmp"
                 $change.siblings = @($held, $local)
                 # File.Replace can duplicate inherited grants. Stage under the original parent.
+                Copy-InstallPrivateFile $stage $local -RestoreAccessSddl $item.accessSddl
+                if ((Get-Acl -LiteralPath $held).Owner -cne (Get-Acl -LiteralPath $local).Owner) { throw 'Restore would change file owner.' }
+                Assert-InstallFileAccess $held $item.accessSddl
                 [IO.File]::Move($held, $previous)
                 $change.original = $previous
-                Assert-InstallFileAccess $previous $item.accessSddl
                 if ((Get-WatchdogFileSha256 $previous) -ne $item.sha256) { throw "Concurrent edit: $($item.name)" }
-                Copy-InstallPrivateFile $stage $local -RestoreAccessSddl $item.accessSddl
-                if ((Get-Acl -LiteralPath $previous).Owner -cne (Get-Acl -LiteralPath $local).Owner) { throw 'Restore would change file owner.' }
                 $stage = $local
             } else { $changes = @($change) + $changes }
             Assert-InstallFileAccess $stage $item.accessSddl
