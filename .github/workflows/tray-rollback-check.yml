@@ -22,6 +22,14 @@ jobs:
         shell: powershell
         run: |
           & scripts/windows/watchdog-native-update.test.ps1 -BaselineDirectory "$env:GITHUB_WORKSPACE\.native-baseline\scripts\windows" -WorkRoot "$env:RUNNER_TEMP\watchdog-native-update"
+      - name: Show completed recovery checkpoints
+        if: always()
+        shell: powershell
+        run: |
+          $result = Get-Content -LiteralPath "$env:RUNNER_TEMP\watchdog-native-update\result.json" -Raw | ConvertFrom-Json
+          $result.stages.name
+          $result | Select-Object passed,taskRemoved,cleanupError,supervisorRestoredFromBackup
+          if (!$result.passed) { throw 'Recovery did not complete.' }
   rollback:
     runs-on: windows-latest
     timeout-minutes: 15
@@ -56,4 +64,17 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
-      - run: npm run test:windows-watchdog
+      - name: Identify all failing Windows checks
+        shell: powershell
+        run: |
+          $checks = (Get-Content package.json -Raw | ConvertFrom-Json).scripts.'test:windows-watchdog' -split ' && '
+          $failed = @()
+          foreach ($check in $checks) {
+            $exe, $parameters = $check -split ' '
+            if ($exe -notin 'node','powershell.exe') { throw "Unexpected test launcher $exe" }
+            Write-Host "::group::$check"
+            & $exe @parameters
+            if ($LASTEXITCODE) { $failed += $check; Write-Host "::error::Failed $check" }
+            Write-Host '::endgroup::'
+          }
+          if ($failed.Count) { throw ($failed -join ', ') }
