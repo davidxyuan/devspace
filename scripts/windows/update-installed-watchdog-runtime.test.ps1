@@ -59,6 +59,11 @@ $source = [IO.File]::ReadAllText($path)
     }
     $approvalIndex = $source.IndexOf('Invoke-TrayPlanApproval $ReviewedTrayPlanSHA256')
     $zipReview = @{ReviewedArchive='test.zip'; ReviewedArchiveSHA256=('D'*64)}
+    foreach ($unsafe in @(@{GitHubBuildCommit=('a'*40)}, ($zipReview + @{GitHubBuildCommit='short'; VerifyBuildOnly=$true}),
+        ($zipReview + @{VerifyBuildOnly=$true}), ($zipReview + @{GitHubBuildCommit=('a'*40);VerifyBuildOnly=$true;Apply=$true}))) {
+        try { & $path @unsafe; throw 'Unexpected GitHub build options accepted.' }
+        catch { if ($_.Exception.Message -notlike 'GitHub build*') { throw } }
+    }
     $useReview = $opts + $zipReview + @{ApproveArchive=$true;Apply=$true}
     foreach ($invalidApproval in @($useReview, ($useReview + @{SignTrayPlan=$true}),
         ($opts + @{ApproveArchive=$true;TrayPlanSignature=$signature;Apply=$true}),
@@ -92,12 +97,20 @@ $source = [IO.File]::ReadAllText($path)
         $release = Get-TrayPlanProof @values -CatalogHash ('D'*64)
         $zipProof = Get-TrayPlanProof @values -ArchiveHash ('D'*64)
         $combined = Get-TrayPlanProof @values -ArchiveHash ('D'*64) -CatalogHash ('C'*64)
+        $attested = Get-TrayPlanProof @values -ArchiveHash ('D'*64) -BuildCommit ('a'*40)
+        if ((Get-TrayPlanProof @values -ArchiveHash ('D'*64) -BuildCommit ('a'*40) -Signature $attested) -cne $attested) {
+            throw 'Lost GitHub build approval.'
+        }
         if ((Get-TrayPlanProof @values -Signature $combined -ArchiveHash ('D'*64) -CatalogHash ('C'*64)) -cne $combined) {
             throw 'Lost catalog and archive approval.'
         }
         if ((Get-TrayPlanProof @values -Signature $zipProof -ArchiveHash ('d'*64)) -cne $zipProof) { throw 'Lost archive approval.' }
         if ((Get-TrayPlanProof @values -Signature $release -CatalogHash ('d'*64)) -cne $release) { throw 'Lost release-bound signature.' }
         foreach ($otherScope in @(
+            @{Signature=$attested; ArchiveHash=('D'*64)},
+            @{Signature=$attested; ArchiveHash=('D'*64); BuildCommit=('b'*40)},
+            @{Signature=$attested; ArchiveHash=('E'*64); BuildCommit=('a'*40)},
+            @{Signature=$zipProof; ArchiveHash=('D'*64); BuildCommit=('a'*40)},
             @{Signature=$zipProof; ArchiveHash=('D'*64); CatalogHash=('C'*64)},
             @{Signature=$combined; ArchiveHash=('D'*64); CatalogHash=('B'*64)},
             @{Signature=$combined; ArchiveHash=('D'*64)},

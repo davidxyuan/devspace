@@ -215,6 +215,10 @@ try {
   const stage = ["--stage-signing", path.join(root, "prepared")];
   const tray = [...requiredPaths, "--tray-only", "--expected-machine-slug", "fixture"];
   const personalReview = [...tray, ...review], sign = "--sign-archive-review";
+  const github = "--verify-github-build";
+  assert.equal(parseArgs([...personalReview, github]).verifyGitHubBuild, true);
+  assert.throws(() => parseArgs([...tray, github]), /GitHub build/);
+  assert.throws(() => parseArgs([...personalReview, github, github]), /Duplicate/);
   const proof = ["--archive-review-signature", Buffer.alloc(64).toString("base64")];
   assert.equal(parseArgs([...personalReview, sign]).signReview, true);
   assert.equal(parseArgs([...personalReview, ...proof]).reviewSignature, proof[1]);
@@ -230,6 +234,7 @@ try {
   assert.equal(parseArgs([...tray, ...review, ...stage]).stageSigning, stage[1]);
   const consent = ["--approve-tray-catalog-sha256", "C".repeat(64), "--reviewed-tray-plan-sha256", "A".repeat(64)];
   const reviewedApply = [...personalReview, ...proof, "--apply", ...consent.slice(2)];
+  assert.equal(parseArgs([...reviewedApply, github]).verifyGitHubBuild, true);
   assert.equal(parseArgs(reviewedApply).reviewedPlan, consent[3]);
   assert.equal(parseArgs([...reviewedApply, ...consent.slice(0, 2)]).approveCatalog, consent[1]);
   for (const bad of [[...reviewedApply, ...stage], [...reviewedApply, sign], [...reviewedApply, "--allow-hermes-busy"],
@@ -246,6 +251,12 @@ try {
   assert.equal(fs.existsSync(stage[1]), false);
   if (process.platform === "win32") {
     const sourceHashes = Object.fromEntries([...PAYLOAD_FILES, ...BACKEND_FILES].map(name => [name, sha256File(path.join(sourceDir, name))]));
+    const attested = { sourceHashes: {...sourceHashes}, verifiedGitHubBuildCommit: "e".repeat(40) };
+    for (const name of ["update-installed-watchdog-runtime.ps1", "update-installed-watchdog-runtime.cjs"]) {
+      assert.throws(() => stageSigning(stage[1], personal, attested), /Updater differs/);
+      assert.equal(fs.existsSync(stage[1]), false);
+      attested.sourceHashes[name] = sha256File(path.join(__dirname, name));
+    }
     const prepared = stageSigning(stage[1], personal, {sourceHashes});
     assert.equal(Object.keys(prepared.fileHashes).length, 16);
     assert.equal(prepared.unsignedCatalogSha256, sha256File(path.join(stage[1], "devspace-watchdog-runtime.unsigned.cat")));
@@ -330,11 +341,13 @@ async function delegationChecks() {
     vm.runInContext(updaterSource + "\nbuildPlan=fixture.plan; stableHealth=fixture.health; kasperskyEndpointSecurityActive=fixture.guarded; module.exports.main=main;", context);
     if (scenario === "child-failure") {
       const review = { installDir, sourceDir, trayOnly: true, expectedMachineSlug: "fixture",
-        reviewArchive: path.join(installDir, "test.zip"), sha256: "A".repeat(64), reviewedPlan: "B".repeat(64) };
+        reviewArchive: path.join(installDir, "test.zip"), sha256: "A".repeat(64), reviewedPlan: "B".repeat(64),
+        verifyGitHubBuild: true, commit: "e".repeat(40) };
       const reviewSignature = Buffer.alloc(64).toString("base64");
       assert.throws(() => context.module.exports.applyWithPowerShell({...review, reviewSignature,
         apply: true, approveCatalog: "C".repeat(64)}), /runtime update failed/);
       const passed = invocations.pop().args;
+      assert.equal(passed[passed.indexOf("-GitHubBuildCommit") + 1], review.commit);
       for (const flag of ["-Apply", "-ApproveArchive", "-ReviewedTrayPlanSHA256", "-ApproveTrayCatalogSHA256",
         "-ReviewedArchive", "-ReviewedArchiveSHA256", "-TrayPlanSignature"]) {
         assert.equal(passed.filter(arg => arg === flag).length, 1, flag);
@@ -344,7 +357,7 @@ async function delegationChecks() {
         assert.throws(() => context.module.exports.applyWithPowerShell({...review, ...action}), /No update was attempted/);
         const {args} = invocations.pop();
         assert.ok(!args.includes("-Apply"));
-        for (const [flag, value] of [["-ReviewedArchive", review.reviewArchive], ["-ReviewedArchiveSHA256", review.sha256],
+        for (const [flag, value] of [["-GitHubBuildCommit", review.commit], ["-ReviewedArchive", review.reviewArchive], ["-ReviewedArchiveSHA256", review.sha256],
           ["-ReviewedTrayPlanSHA256", review.reviewedPlan], ["-ExpectedMachineSlug", "fixture"]]) {
           assert.equal(args[args.indexOf(flag) + 1], value);
         }

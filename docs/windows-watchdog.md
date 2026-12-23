@@ -516,6 +516,46 @@ launcher, compares 25 runtime and Setup files (including the Setup form)
 to Git and their extracted copies, and prints the local changes. This preview
 alone cannot run with `--apply`.
 
+### Verify a GitHub build when signing a ZIP review
+
+From a trusted checkout, add `--verify-github-build` to the ZIP review
+above. Use the full commit and SHA-256 obtained independently from the
+release. Keep this option when signing, checking the signature and applying.
+Only a successful preview reports `verifiedGitHubBuildCommit`. The owner's
+signature binds this commit to the same archive, plan and any verified catalog.
+Changing the commit or omitting verification invalidates that signature.
+Offline content review remains available without this option.
+
+The Windows updater uses a GitHub-signed GitHub CLI in Program Files or
+the user's WinGet links directory. It keeps the executable, ZIP and 16
+transaction files open while verifying. It checks GitHub Actions provenance
+against the repository and owner IDs, One-Click workflow on main, manual
+dispatch, hosted runner, source and signer revisions and single ZIP hash.
+GitHub receives a query for the digest. The updater does not upload the ZIP.
+Missing or invalid evidence stops the requested operation before consent.
+
+To publish evidence, run **One-Click Fresh Windows** with **attest** enabled
+on protected `main` in `davidxyuan/devspace`. Review the actual branch rules
+and the workflow at the selected commit. The protection flag alone cannot
+prove independent review. The workflow tests the locked ZIP and checks the
+uploaded bytes in a second job. Only the isolated signing job can request
+an identity token and publish the public attestation. Wait for the final
+Windows verification job to succeed. A local ZIP cannot inherit the proof
+of another build, even if the source revision matches.
+
+For a catalog release, use the full extraction for checkout review and
+`--stage-signing`. Both checkout updaters must match the attested ZIP byte
+for byte. After catalog signing, use the native steps below in the separately
+verified 16-file release directory. Supply `-GitHubBuildCommit FULL_COMMIT`
+with the archive parameters on both signing and application. The staged
+directory contains only transaction files and cannot serve as a full checkout.
+The read-only native check uses `-VerifyBuildOnly -SourceDir DIRECTORY
+-ReviewedArchive ZIP -ReviewedArchiveSHA256 DIGEST -GitHubBuildCommit FULL_COMMIT`.
+
+Build provenance identifies the build. It grants no publisher trust or
+machine authorization. Existing endpoint checks, personal confirmation,
+backup and rollback still apply.
+
 ### Prepare the next package as a standard user
 
 After a successful archive review, use its `manifestSha256` from the pinned

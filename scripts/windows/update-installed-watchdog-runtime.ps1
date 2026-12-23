@@ -17,6 +17,8 @@ param(
     [string]$TrayPlanSignature,
     [string]$ReviewedArchive,
     [string]$ReviewedArchiveSHA256,
+    [string]$GitHubBuildCommit,
+    [switch]$VerifyBuildOnly,
     [switch]$ApproveArchive
 )
 
@@ -25,7 +27,14 @@ $signing = $PSBoundParameters.ContainsKey('SignTrayCatalogWith') -or $PSBoundPar
 $approving = $PSBoundParameters.ContainsKey('ApproveTrayCatalogSHA256')
 $verifyPlan = $PSBoundParameters.ContainsKey('TrayPlanSignature')
 $archiveReview = $PSBoundParameters.ContainsKey('ReviewedArchive') -or $PSBoundParameters.ContainsKey('ReviewedArchiveSHA256')
-if (($archiveReview -or $ApproveArchive) -and ([bool]$Apply -ne [bool]$ApproveArchive -or
+if ($VerifyBuildOnly -or $PSBoundParameters.ContainsKey('GitHubBuildCommit')) {
+    if ($GitHubBuildCommit -cnotmatch '\A[0-9a-f]{40}\z' -or !$ReviewedArchive -or
+        $ReviewedArchiveSHA256 -notmatch '\A[a-f0-9]{64}\z' -or
+        ($VerifyBuildOnly -and (!$SourceDir -or $PSBoundParameters.Count -ne 5))) {
+        throw 'GitHub build verification needs a reviewed ZIP, SHA-256 and full commit. VerifyBuildOnly accepts only those inputs and SourceDir.'
+    }
+}
+if (!$VerifyBuildOnly -and ($archiveReview -or $ApproveArchive) -and ([bool]$Apply -ne [bool]$ApproveArchive -or
     ($Apply -and (!$verifyPlan -or $SignTrayPlan)) -or !($SignTrayPlan -or $verifyPlan) -or !$ReviewedArchive -or
     $ReviewedArchiveSHA256 -notmatch '\A[a-fA-F0-9]{64}\z')) {
     throw 'Personal archive review requires the ZIP and digest. Applying requires ApproveArchive and a prior signature.'
@@ -90,7 +99,7 @@ function Confirm-TrayOwnerAction([string]$Phrase) {
     }
     if ((Read-Host "Type $Phrase to confirm") -cne $Phrase) { throw 'Owner action cancelled.' }
 }
-function Get-TrayPlanProof([Security.Cryptography.CngKey]$Key, [string]$PlanHash, [string]$ReceiptHash, [string]$ConfigHash, [string]$Signature, [string]$CatalogHash, [string]$ArchiveHash) {
+function Get-TrayPlanProof([Security.Cryptography.CngKey]$Key, [string]$PlanHash, [string]$ReceiptHash, [string]$ConfigHash, [string]$Signature, [string]$CatalogHash, [string]$ArchiveHash, [string]$BuildCommit) {
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $fields = @('DevSpace.Tray.PlanApproval.v1', [Environment]::MachineName, $sid, $PlanHash.ToUpperInvariant(), $ReceiptHash, $ConfigHash)
     if ($CatalogHash) {
@@ -100,6 +109,10 @@ function Get-TrayPlanProof([Security.Cryptography.CngKey]$Key, [string]$PlanHash
     if ($ArchiveHash) {
         if ($ArchiveHash -notmatch '\A[0-9a-fA-F]{64}\z') { throw 'Invalid archive digest.' }
         $fields += @('ArchiveReviewSHA256', $ArchiveHash.ToUpperInvariant())
+    }
+    if ($BuildCommit) {
+        if (!$ArchiveHash -or $BuildCommit -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Invalid GitHub build approval.' }
+        $fields += @('DevSpace.GitHub.OneClick.main.v1', $BuildCommit)
     }
     $message = [Text.Encoding]::UTF8.GetBytes(($fields -join [char]0))
     $signer = [Security.Cryptography.ECDsaCng]::new($Key)
@@ -112,7 +125,7 @@ function Get-TrayPlanProof([Security.Cryptography.CngKey]$Key, [string]$PlanHash
         return $Signature
     } finally { $signer.Dispose() }
 }
-function Invoke-TrayPlanApproval([string]$PlanHash, [string]$ReceiptHash, [string]$ConfigHash, [string]$Signature, [string]$CatalogHash, [string]$ArchiveHash) {
+function Invoke-TrayPlanApproval([string]$PlanHash, [string]$ReceiptHash, [string]$ConfigHash, [string]$Signature, [string]$CatalogHash, [string]$ArchiveHash, [string]$BuildCommit) {
     $computer = [Environment]::MachineName
     $keyName = 'DevSpace.Tray.PlanApproval.v1'
     if ($CatalogHash) { Write-Host "Verified release catalog SHA-256 $CatalogHash" }
@@ -138,7 +151,7 @@ function Invoke-TrayPlanApproval([string]$PlanHash, [string]$ReceiptHash, [strin
         }
         if ($key.IsMachineKey -or $key.Algorithm.Algorithm -cne 'ECDSA_P256' -or
             $key.ExportPolicy -ne 0 -or !$key.UIPolicy.ProtectionLevel) { throw 'Unexpected personal Tray key properties.' }
-        $proof = Get-TrayPlanProof $key $PlanHash $ReceiptHash $ConfigHash $Signature -CatalogHash $CatalogHash -ArchiveHash $ArchiveHash
+        $proof = Get-TrayPlanProof $key $PlanHash $ReceiptHash $ConfigHash $Signature -CatalogHash $CatalogHash -ArchiveHash $ArchiveHash -BuildCommit $BuildCommit
         if (!$Signature -and $ArchiveHash) { Write-Host "ArchiveReviewSignature $proof" }
         elseif (!$Signature) { Write-Host "TrayPlanSignature $proof" }
         Write-Host 'Personal plan signature verified. Release authorization is separate.'
@@ -293,9 +306,55 @@ function Assert-TrayArchive([string]$Path, [string]$ExpectedHash, [string]$Direc
     } finally { $zip.Dispose() }
 }
 
+function Assert-GitHubTrayBuild([string]$Path, [string]$Digest, [string]$Commit, $Handles) {
+    # The caller holds the ZIP open for reading through consent and the transaction.
+    # Never resolve an executable, trust root or verifier policy from the package.
+    $gh = Join-Path $env:ProgramFiles 'GitHub CLI\gh.exe'
+    if (![IO.File]::Exists($gh)) { $gh = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links\gh.exe' }
+    if (![IO.File]::Exists($gh)) { throw 'GitHub CLI is required to verify this build.' }
+    if ($env:GH_HOST -and $env:GH_HOST -ine 'github.com') { throw 'Expected github.com for Tray provenance.' }
+    $item = Get-Item -LiteralPath $gh -ErrorAction Stop
+    if ($item.LinkType -eq 'SymbolicLink') { $gh = @($item.Target)[0] }
+    if ($gh -notmatch '\A[A-Z]:\\' -or ([IO.File]::GetAttributes($gh) -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Expected a local GitHub CLI executable.'
+    }
+    $Handles.Add([IO.File]::OpenRead($gh))
+    Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
+    $publisher = Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $gh
+    if ($publisher.Status -ne 'Valid' -or
+        $publisher.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -cne 'GitHub, Inc.' -or
+        [Diagnostics.FileVersionInfo]::GetVersionInfo($gh).OriginalFilename -ine 'gh.exe') {
+        throw 'Expected the GitHub-signed GitHub CLI.'
+    }
+    $repo = 'davidxyuan/devspace'
+    $ref = 'refs/heads/main'
+    $identity = "https://github.com/$repo/.github/workflows/oneclick-fresh-windows.yml@$ref"
+    $options = @('attestation','verify',[IO.Path]::GetFullPath($Path),'--repo',$repo,
+        '--cert-identity',$identity,'--source-ref',$ref,'--source-digest',$Commit,'--signer-digest',$Commit,
+        '--deny-self-hosted-runners','--predicate-type','https://slsa.dev/provenance/v1','--format','json')
+    $json = & $gh @options
+    if ($LASTEXITCODE -ne 0 -or !$json) { throw 'GitHub build proof unavailable or rejected. No changes applied.' }
+    # Use the verified certificate for identity. Workflow-supplied predicate fields are not an authority.
+    foreach ($attestation in (($json -join [Environment]::NewLine) | ConvertFrom-Json -ErrorAction Stop)) {
+        $result = $attestation.verificationResult
+        $cert = $result.signature.certificate
+        if ($cert.sourceRepositoryIdentifier -ceq '1274438222' -and $cert.sourceRepositoryOwnerIdentifier -ceq '124700534' -and
+            $cert.buildConfigURI -ceq $identity -and $cert.buildTrigger -ceq 'workflow_dispatch' -and
+            $result.verifiedTimestamps -and $result.statement.subject.Count -eq 1 -and
+            $result.statement.subject[0].digest.sha256 -ieq $Digest) { return $Commit }
+    }
+    throw 'Verified GitHub evidence does not match the expected Tray build.'
+}
+
 $lease = $null
 $releaseHandles = [Collections.Generic.List[IO.FileStream]]::new()
 try {
+$verifiedBuildCommit = $null
+if ($VerifyBuildOnly) {
+    Assert-TrayArchive $ReviewedArchive $ReviewedArchiveSHA256 $SourceDir $catalogNames $releaseHandles
+    Assert-GitHubTrayBuild $ReviewedArchive $ReviewedArchiveSHA256 $GitHubBuildCommit $releaseHandles
+    return
+}
 $applyRestriction = if (Test-UpdateKasperskyEndpointSecurity) {
     'DevSpace updater rule triggered by Kaspersky installation indicators. Batch updates are disabled without an approved signed runtime catalog. No file verdict was queried. Company signing policy was not assessed.'
 }
@@ -324,6 +383,10 @@ if ($Apply) {
 }
 if ($archiveReview) {
     Assert-TrayArchive $ReviewedArchive $ReviewedArchiveSHA256 $SourceDir $catalogNames $releaseHandles
+    if ($GitHubBuildCommit) {
+        $verifiedBuildCommit = Assert-GitHubTrayBuild $ReviewedArchive $ReviewedArchiveSHA256 $GitHubBuildCommit $releaseHandles
+        Write-Host "Verified GitHub build davidxyuan/devspace main, commit $verifiedBuildCommit"
+    }
     Write-Host "Archive: $ReviewedArchive"
 }
 foreach ($name in @('watchdog-control-core.ps1','watchdog-install-transaction.ps1','stack-operation.ps1','devspace-watchdog-bootstrap.ps1')) {
@@ -725,7 +788,7 @@ if ($SignTrayPlan -or $verifyPlan) {
         if ($applyRestriction) { Write-Host "Signing will not clear this restriction. $applyRestriction" }
     }
     Write-Host "Account $([Security.Principal.WindowsIdentity]::GetCurrent().Name). Receipt $plannedRecordHash. Configuration $plannedConfigHash."
-    Invoke-TrayPlanApproval $ReviewedTrayPlanSHA256 $plannedRecordHash $plannedConfigHash $TrayPlanSignature -CatalogHash $verifiedCatalogHash -ArchiveHash $ReviewedArchiveSHA256
+    Invoke-TrayPlanApproval $ReviewedTrayPlanSHA256 $plannedRecordHash $plannedConfigHash $TrayPlanSignature -CatalogHash $verifiedCatalogHash -ArchiveHash $ReviewedArchiveSHA256 -BuildCommit $verifiedBuildCommit
 }
 }
 

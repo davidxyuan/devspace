@@ -5,6 +5,14 @@ on:
     branches:
       - codex/windows-watchdog-tray-control-center
   workflow_dispatch:
+    inputs:
+      attest:
+        description: Publish GitHub provenance for the tested OneClick ZIP from protected main
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 concurrency:
   group: oneclick-fresh-windows-${{ github.ref }}
@@ -14,12 +22,22 @@ jobs:
   fresh-oneclick:
     runs-on: windows-latest
     timeout-minutes: 30
+    outputs:
+      artifact_id: ${{ steps.candidate.outputs.artifact-id }}
+      zip_name: ${{ steps.verified.outputs.name }}
+      zip_sha256: ${{ steps.package.outputs.sha256 }}
     steps:
+      - name: Check requested release scope
+        if: inputs.attest && (github.repository != 'davidxyuan/devspace' || github.ref != 'refs/heads/main' || !github.ref_protected)
+        run: throw 'Attestation requires protected main in davidxyuan/devspace.'
+
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           cache: npm
@@ -59,23 +77,33 @@ jobs:
         run: node scripts/windows/stack-runtime-smoke.cjs
 
       - name: Build One-Click ZIP
+        id: package
         shell: powershell
         run: |
           New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\oneclick" | Out-Null
           $result = & .\scripts\windows\build-oneclick-package.ps1 -OutputDirectory "$env:RUNNER_TEMP\oneclick" | ConvertFrom-Json
           "ZIP_PATH=$($result.path)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "ZIP_SHA256=$($result.sha256)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "sha256=$($result.sha256.ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "ZIP_FINGERPRINT=$($result.fingerprint)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           $result | ConvertTo-Json -Depth 6 | Set-Content "$env:RUNNER_TEMP\oneclick\build-result.json"
 
       - name: Fresh-machine ZIP E2E
         shell: powershell
+        env:
+          ZIP_SHA256: ${{ steps.package.outputs.sha256 }}
         run: |
-          & .\scripts\windows\oneclick-fresh-vm.test.ps1 -ZipPath "$env:ZIP_PATH" -WorkRoot "$env:RUNNER_TEMP\fresh-vm" -KeepArtifacts
+          $file = [IO.File]::OpenRead($env:ZIP_PATH)
+          try {
+            if ((Get-FileHash -InputStream $file -Algorithm SHA256).Hash -ine $env:ZIP_SHA256) { throw 'ZIP changed before E2E.' }
+            & .\scripts\windows\oneclick-fresh-vm.test.ps1 -ZipPath "$env:ZIP_PATH" -WorkRoot "$env:RUNNER_TEMP\fresh-vm" -KeepArtifacts
+          } finally { $file.Dispose() }
           Get-Content "$env:RUNNER_TEMP\fresh-vm\fresh-vm-result.json"
 
       - name: Verify source commit and clean package
+        id: verified
         shell: powershell
+        env:
+          ZIP_SHA256: ${{ steps.package.outputs.sha256 }}
         run: |
           Expand-Archive -LiteralPath "$env:ZIP_PATH" -DestinationPath "$env:RUNNER_TEMP\verify-zip" -Force
           $manifest = Get-Content "$env:RUNNER_TEMP\verify-zip\package\oneclick-payload.json" -Raw | ConvertFrom-Json
@@ -86,20 +114,29 @@ jobs:
           for ($i = 1; $i -lt $paths.Count; $i++) {
             if ([StringComparer]::Ordinal.Compare($paths[$i-1], $paths[$i]) -ge 0) { throw "ZIP paths must be unique and in ordinal order." }
           }
+          $name = [IO.Path]::GetFileName($env:ZIP_PATH)
+          $hash = (Get-FileHash -LiteralPath $env:ZIP_PATH -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($name -cnotmatch '^DevSpace-OneClick-[0-9]{8}-[0-9]{6}\.zip$' -or $hash -ine $env:ZIP_SHA256) {
+            throw 'The tested ZIP changed after packaging.'
+          }
+          python -I -B .github/tests/verify_tray_archive.py $env:ZIP_PATH --commit $env:GITHUB_SHA --sha256 $hash --source-dir "$env:RUNNER_TEMP\verify-zip\package\scripts\windows"
+          if ($LASTEXITCODE) { throw 'Tray archive review failed.' }
+          "name=$name" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Upload verified candidate ZIP
+        id: candidate
         if: success()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: oneclick-fresh-windows-${{ github.sha }}
           if-no-files-found: error
           path: |
-            ${{ runner.temp }}\oneclick\*.zip
+            ${{ runner.temp }}\oneclick\${{ steps.verified.outputs.name }}
             ${{ runner.temp }}\oneclick\build-result.json
 
       - name: Upload diagnostic evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: oneclick-diagnostics-${{ github.sha }}
           if-no-files-found: ignore
@@ -111,3 +148,71 @@ jobs:
             ${{ runner.temp }}\fresh-vm\hermes-mcp-smoke.json
             ${{ runner.temp }}\fresh-vm\hermes-mcp-smoke-process.json
             ${{ runner.temp }}\fresh-vm\hermes-mcp-smoke.stderr.log
+
+  verify-upload:
+    needs: fresh-oneclick
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.attest &&
+      github.repository == 'davidxyuan/devspace' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.fresh-oneclick.outputs.artifact_id }}
+          merge-multiple: true
+      - name: Match published bytes to the tested build
+        env:
+          ZIP_NAME: ${{ needs.fresh-oneclick.outputs.zip_name }}
+          ZIP_SHA256: ${{ needs.fresh-oneclick.outputs.zip_sha256 }}
+        run: |
+          [[ "$ZIP_NAME" =~ ^DevSpace-OneClick-[0-9]{8}-[0-9]{6}\.zip$ ]]
+          [[ "$ZIP_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$ZIP_SHA256" "$ZIP_NAME" | sha256sum --check --strict
+
+  attest-oneclick:
+    needs: [fresh-oneclick, verify-upload]
+    if: needs.verify-upload.result == 'success' && github.ref_protected && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      # No checkout, dependencies, or candidate processes in the signing job.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.fresh-oneclick.outputs.zip_name }}
+          subject-digest: sha256:${{ needs.fresh-oneclick.outputs.zip_sha256 }}
+          create-storage-record: false
+
+  verify-attestation:
+    needs: [fresh-oneclick, attest-oneclick]
+    runs-on: windows-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.fresh-oneclick.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/published
+      - name: Check the published ZIP with the Windows updater
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ZIP_NAME: ${{ needs.fresh-oneclick.outputs.zip_name }}
+          ZIP_SHA256: ${{ needs.fresh-oneclick.outputs.zip_sha256 }}
+        run: |
+          $zip = Join-Path "$env:RUNNER_TEMP\published" $env:ZIP_NAME
+          if ((Get-FileHash -LiteralPath $zip).Hash -ine $env:ZIP_SHA256) { throw 'Download changed.' }
+          $root = Join-Path $env:RUNNER_TEMP 'verify-published'
+          Expand-Archive -LiteralPath $zip -DestinationPath $root
+          $verified = & .\scripts\windows\update-installed-watchdog-runtime.ps1 -VerifyBuildOnly -SourceDir "$root\package\scripts\windows" -ReviewedArchive $zip -ReviewedArchiveSHA256 $env:ZIP_SHA256 -GitHubBuildCommit $env:GITHUB_SHA
+          if ($verified -cne $env:GITHUB_SHA) { throw 'Published build proof does not match this commit.' }

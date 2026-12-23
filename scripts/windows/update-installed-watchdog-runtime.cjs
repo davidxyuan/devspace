@@ -251,6 +251,10 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const key = argv[i];
     if (key === "--apply") args.apply = true;
+    else if (key === "--verify-github-build") {
+      if (args.verifyGitHubBuild) throw new Error("Duplicate GitHub build check.");
+      args.verifyGitHubBuild = true;
+    }
     else if (key === "--sign-archive-review") args.signReview = true;
     else if (key === "--tray-only") args.trayOnly = true;
     else if (key === "--allow-hermes-busy") args.allowHermesBusy = true;
@@ -264,6 +268,7 @@ function parseArgs(argv) {
     } else throw new Error(`Unknown argument: ${key}`);
   }
   if (!args.installDir || !args.sourceDir) throw new Error("--install-dir and --source-dir are required.");
+  if (args.verifyGitHubBuild && !args.reviewArchive) throw new Error("GitHub build verification requires a ZIP review.");
   const useReview = args.apply && !!args.reviewSignature;
   if (args.signReview || args.reviewSignature) {
     if (!args.reviewArchive || !args.trayOnly || !args.expectedMachineSlug || args.allowHermesBusy || args.stageSigning ||
@@ -288,6 +293,11 @@ function parseArgs(argv) {
   }
   return args;
 }
+function archiveParameters(args) {
+  const parameters = ["-ReviewedArchive", path.resolve(args.reviewArchive), "-ReviewedArchiveSHA256", args.sha256];
+  if (args.verifyGitHubBuild) parameters.push("-GitHubBuildCommit", args.commit);
+  return parameters;
+}
 function reviewArchive(args) {
   // Run only the checkout's verifier. The extracted scripts are inputs, never commands.
   const root = path.resolve(__dirname, "../..");
@@ -304,6 +314,18 @@ function reviewArchive(args) {
   const review = JSON.parse(result.stdout);
   if (review.commit !== args.commit || review.archiveSha256 !== args.sha256.toLowerCase() || review.extractedFilesMatch !== true) {
     throw new Error("Incomplete archive review.");
+  }
+  // For owner operations the native transaction verifies provenance while holding the ZIP open.
+  if (args.verifyGitHubBuild && !args.signReview && !args.reviewSignature) {
+    const proof = spawnSync(nativePowerShell(), ["-NoProfile", "-NonInteractive", "-File",
+      path.join(__dirname, "update-installed-watchdog-runtime.ps1"), "-VerifyBuildOnly",
+      "-SourceDir", path.resolve(args.sourceDir), ...archiveParameters(args)],
+      { cwd: root, encoding: "utf8", windowsHide: true, timeout: 60000 });
+    if (proof.error) throw proof.error;
+    if (proof.status !== 0 || proof.stdout.trim() !== review.commit) {
+      throw new Error(proof.stderr.trim() || "GitHub build verification failed.");
+    }
+    review.verifiedGitHubBuildCommit = review.commit;
   }
   return review;
 }
@@ -337,6 +359,9 @@ function stageSigning(directory, plan, review) {
     const data = fs.readFileSync(file);
     const sha256 = crypto.createHash("sha256").update(data).digest("hex");
     if (runtime && sha256 !== review.sourceHashes[name]?.toLowerCase()) throw new Error("Reviewed file changed: " + name);
+    if (!runtime && review.verifiedGitHubBuildCommit && sha256 !== review.sourceHashes[name]?.toLowerCase()) {
+      throw new Error("Use the trusted checkout matching the attested ZIP. Updater differs: " + name);
+    }
     return {name, data, sha256};
   });
   fs.mkdirSync(dest, {mode: 0o700}); // exclusive, never replace a previous release
@@ -356,8 +381,11 @@ function stageSigning(directory, plan, review) {
   return {directory: dest, unsignedCatalogSha256: digest, updaterSource: "trusted checkout",
     fileHashes: Object.fromEntries(sources.map(({name, sha256}) => [name, sha256]))};
 }
+function nativePowerShell() {
+  return path.join(process.env.WINDIR || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+}
 function applyWithPowerShell(args) {
-  const powershell = path.join(process.env.WINDIR || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const powershell = nativePowerShell();
   const parameters = ["-NoProfile", "-File", path.join(__dirname, "update-installed-watchdog-runtime.ps1"),
     "-InstallDir", path.resolve(args.installDir), "-SourceDir", path.resolve(args.sourceDir)];
   if (args.apply) parameters.push("-Apply");
@@ -366,7 +394,7 @@ function applyWithPowerShell(args) {
   if (args.approveCatalog) parameters.push("-ApproveTrayCatalogSHA256", args.approveCatalog);
   if (args.reviewedPlan) parameters.push("-ReviewedTrayPlanSHA256", args.reviewedPlan);
   if (args.signReview || args.reviewSignature) {
-    parameters.push("-ReviewedArchive", path.resolve(args.reviewArchive), "-ReviewedArchiveSHA256", args.sha256);
+    parameters.push(...archiveParameters(args));
     if (args.apply) parameters.push("-ApproveArchive");
     if (args.signReview) parameters.push("-SignTrayPlan");
     else parameters.push("-TrayPlanSignature", args.reviewSignature);
